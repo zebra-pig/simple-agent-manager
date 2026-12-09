@@ -4,7 +4,7 @@ import pathlib
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 PROJECTS = [
     {"id": "atlas", "name": "Atlas", "repository": "example/atlas", "activeSessionCount": 1},
@@ -86,7 +86,14 @@ def make_server(port=0):
                 body = {"enabled": False, "available": False}
             elif path == "/api/projects":
                 time.sleep(0.5)  # Exercise a notification while its sidebar data is still arriving.
-                body = {"projects": PROJECTS, "nextCursor": None}
+                if options.get("paginationProjects"):
+                    if parse_qs(urlsplit(self.path).query).get("cursor") == ["older"]:
+                        time.sleep(2)
+                        body = {"projects": PROJECTS[1:], "nextCursor": None}
+                    else:
+                        body = {"projects": PROJECTS[:1], "nextCursor": "older"}
+                else:
+                    body = {"projects": PROJECTS, "nextCursor": None}
             elif path == "/api/notifications":
                 body = {"notifications": [], "nextCursor": None}
             elif path == "/api/report-issue/config":
@@ -102,6 +109,12 @@ def make_server(port=0):
                     if project in submitted and options.get("slowRefresh"):
                         time.sleep(10)
                     body = {"sessions": [session(project)] if project in TOPICS else []}
+                    if project == "atlas" and options.get("paginationSessions"):
+                        if parse_qs(urlsplit(self.path).query).get("offset") == ["50"]:
+                            time.sleep(2)
+                            body = {"sessions": [{"id": "atlas-older", "topic": "Older pagination agent", "startedAt": 1}], "hasMore": False}
+                        else:
+                            body["hasMore"] = True
                     if project == "atlas" and options.get("spawned"):
                         body["sessions"].insert(0, {
                             "id": "atlas-child", "topic": "New delegated agent", "status": "active",

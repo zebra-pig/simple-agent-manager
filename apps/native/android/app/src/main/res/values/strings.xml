@@ -3,6 +3,7 @@
      The Rust core sends no wording, only values such as UserError. app_name comes
      from the build (SAM_APP_NAME, see app/build.gradle.kts). -->
 <resources>
+    <string name="load_more">Load more</string>
     <string name="tagline">Your coding agents, at hand.</string>
     <string name="approve_code">Approve this code in the browser</string>
     <string name="open_again">Open again</string>

@@ -6,10 +6,11 @@
 use crate::agent_profiles::{self, AgentList, AgentOption, AgentProfile, PickerState, ProfileDraft, ProfileList};
 use crate::api::{ChatSession, SessionPage, SubmitTask, SubmittedTask};
 use crate::attachments::{self, Attachment};
-use crate::error::{CoreError, Result, UserError};
+use crate::error::{Result, UserError};
 use crate::session::seg;
 
 mod refresh;
+use crate::pagination::{append_unique, Pager, PaginationState};
 
 #[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
 pub struct ProjectState {
@@ -28,6 +29,7 @@ pub struct ProjectState {
     /// The agents a profile can run, for the editor (`load_agents`).
     pub agents: Vec<AgentOption>,
     pub loading: bool,
+    pub pagination: PaginationState,
     pub submitting: bool,
     /// Accepted submission awaiting the shell's draft-clear/navigation handoff.
     pub submitted_session_id: Option<String>,
@@ -64,7 +66,7 @@ pub struct DerivedTask {
 }
 
 // Session reads share a generation so older responses cannot replace newer data.
-observable!(ProjectViewModel, ProjectState, ProjectObserver, u64);
+observable!(ProjectViewModel, ProjectState, ProjectObserver, Pager<usize>);
 observable_attachments!(ProjectViewModel);
 
 const SESSION_PAGE_SIZE: usize = 50;
@@ -75,23 +77,28 @@ impl ProjectViewModel {
     pub async fn load(&self, project_id: String) {
         let mut request_generation = 0;
         self.update_data(|s, generation| {
-            *generation += 1;
-            request_generation = *generation;
+            request_generation = generation.restart();
+            s.pagination.loading_more = false;
             if s.project_id != project_id {
+                generation.next = None;
                 *s = ProjectState { project_id: project_id.clone(), ..Default::default() };
             }
             s.loading = true;
         });
-        let (sessions, profiles) = tokio::join!(self.fetch_sessions(&project_id), self.fetch_profiles(&project_id));
+        let (sessions, profiles) = tokio::join!(self.fetch_session_page(&project_id, 0), self.fetch_profiles(&project_id));
         self.update_data(|s, generation| {
-            if *generation != request_generation || s.project_id != project_id {
+            if s.project_id != project_id || !generation.finish(request_generation) {
                 return; // a newer read or another project superseded this request
             }
             s.loading = false;
             s.error = None;
             match sessions {
-                Ok(sessions) => {
-                    s.sessions = sessions;
+                Ok(page) => {
+                    generation.next = page.has_more.then(|| SESSION_PAGE_SIZE);
+                    s.pagination.has_more = page.has_more;
+                    s.sessions.clear();
+                    append_unique(&mut s.sessions, page.sessions, |r| &r.id);
+                    s.sessions.sort_by(|a, b| b.last_activity().cmp(&a.last_activity()).then_with(|| a.id.cmp(&b.id)));
                     s.filter_sessions();
                 }
                 Err(e) => s.error = Some(UserError::from(&e)),
@@ -109,7 +116,40 @@ impl ProjectViewModel {
         self.refresh_sessions().await;
     }
 
-    /// Search titles and session IDs without discarding the complete list.
+    /// Read one older window. Concurrent calls coalesce; failed pages remain retryable.
+    pub async fn load_more(&self) {
+        let mut request = None;
+        self.update_data(|s, pager| {
+            if !s.loading {
+                request = pager.begin().map(|(g, offset)| (g, offset, s.project_id.clone()));
+                if request.is_some() {
+                    s.pagination.loading_more = true;
+                }
+            }
+        });
+        let Some((generation, offset, project_id)) = request else { return };
+        let result = self.fetch_session_page(&project_id, offset).await;
+        self.update_data(|s, pager| {
+            if s.project_id != project_id || !pager.finish(generation) {
+                return;
+            }
+            s.pagination.loading_more = false;
+            match result {
+                Ok(page) => {
+                    // Advance by the server window, even when malformed rows were omitted.
+                    pager.next = page.has_more.then(|| offset + SESSION_PAGE_SIZE);
+                    s.pagination.has_more = page.has_more;
+                    append_unique(&mut s.sessions, page.sessions, |r| &r.id);
+                    s.sessions.sort_by(|a, b| b.last_activity().cmp(&a.last_activity()).then_with(|| a.id.cmp(&b.id)));
+                    s.filter_sessions();
+                    s.error = None;
+                }
+                Err(e) => s.error = Some(UserError::from(&e)),
+            }
+        });
+    }
+
+    /// Search loaded titles and session IDs. Older pages can be loaded without clearing the query.
     pub fn search_sessions(&self, query: String) {
         self.update(|s| {
             s.search_query = query;
@@ -300,37 +340,12 @@ impl ProjectViewModel {
 }
 
 impl ProjectViewModel {
-    /// Read every recency page so older chats remain searchable. Commit the
-    /// snapshot only after all pages succeed, preserving visible data on error.
-    async fn fetch_sessions(&self, project_id: &str) -> Result<Vec<ChatSession>> {
-        let mut sessions = Vec::new();
-        let mut offset = 0;
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            let path = if offset == 0 {
-                format!("/api/projects/{}/sessions?limit={SESSION_PAGE_SIZE}", seg(project_id))
-            } else {
-                format!("/api/projects/{}/sessions?limit={SESSION_PAGE_SIZE}&offset={offset}", seg(project_id))
-            };
-            let page: SessionPage = self.app.get(&path).await?;
-            // The server may skip malformed rows after applying LIMIT/OFFSET.
-            // Advance by the requested window, not the valid row count.
-            offset += SESSION_PAGE_SIZE;
-            let before = sessions.len();
-            sessions.extend(page.sessions.into_iter().filter(|s| seen.insert(s.id.clone())));
-            if !page.has_more {
-                break;
-            }
-            if sessions.len() == before {
-                return Err(CoreError::Unexpected("session pagination made no progress".into()));
-            }
-            // Stop work if the model has moved to another project.
-            if self.state().project_id != project_id {
-                return Ok(Vec::new());
-            }
+    async fn fetch_session_page(&self, project_id: &str, offset: usize) -> Result<SessionPage> {
+        let mut path = format!("/api/projects/{}/sessions?limit={SESSION_PAGE_SIZE}", seg(project_id));
+        if offset > 0 {
+            path.push_str(&format!("&offset={offset}"));
         }
-        sessions.sort_by(|a, b| b.last_activity().cmp(&a.last_activity()).then_with(|| a.id.cmp(&b.id)));
-        Ok(sessions)
+        self.app.get(&path).await
     }
 
     /// The project's profiles in picker order. The picker state (recent,

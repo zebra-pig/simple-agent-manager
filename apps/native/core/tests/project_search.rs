@@ -7,7 +7,7 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]
-async fn searches_all_pages_and_preserves_query_on_refresh() {
+async fn loads_one_page_then_searches_older_pages_and_retries_without_losing_rows() {
     let fail = Arc::new(Mutex::new(false));
     let fail_route = fail.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -44,11 +44,15 @@ async fn searches_all_pages_and_preserves_query_on_refresh() {
     let vm = ProjectViewModel::new(app);
     vm.load("p1".into()).await;
     assert!(vm.state().error.is_none());
+    assert_eq!(vm.state().matching_sessions.len(), 2);
+    assert!(vm.state().pagination.has_more);
+    assert!(!requests.lock().unwrap().iter().any(|p| p.ends_with("offset=50")));
+    vm.load_more().await;
     assert_eq!(vm.state().matching_sessions.len(), 3);
     assert_eq!(vm.state().sessions[0].id, "ABC-123");
     vm.search_sessions("  CAFÉ  ".into());
     assert_eq!(vm.state().matching_sessions[0].id, "old");
-    vm.load("p1".into()).await;
+    vm.refresh().await;
     assert_eq!(vm.state().matching_sessions.len(), 1);
     assert_eq!(vm.state().matching_sessions[0].id, "old");
     vm.search_sessions("abc-123".into());
@@ -60,16 +64,22 @@ async fn searches_all_pages_and_preserves_query_on_refresh() {
     assert_eq!(vm.state().sessions.len(), 3);
     vm.search_sessions(" \n ".into());
     assert_eq!(vm.state().matching_sessions.len(), 3);
-    *fail.lock().unwrap() = true;
     vm.load("p1".into()).await;
+    *fail.lock().unwrap() = true;
+    vm.load_more().await;
     assert!(vm.state().error.is_some());
     assert!(!vm.state().loading);
-    assert_eq!(vm.state().matching_sessions.len(), 3, "failed refresh retains the full list");
+    assert_eq!(vm.state().matching_sessions.len(), 2, "failed page retains visible rows");
+    assert!(vm.state().pagination.has_more);
+    *fail.lock().unwrap() = false;
+    vm.load_more().await;
+    assert_eq!(vm.state().sessions.len(), 3);
+    assert!(!vm.state().pagination.has_more);
     assert!(requests.lock().unwrap().iter().any(|p| p.ends_with("offset=50")));
 }
 
 #[tokio::test]
-async fn repeated_page_fails_instead_of_looping_or_claiming_complete_results() {
+async fn overlapping_page_is_deduplicated_and_does_not_block_older_windows() {
     let server = serve(Arc::new(|r| {
         if r.path.contains("/sessions?") {
             (200, json!({"sessions":[{"id":"same"}], "hasMore":true}).to_string())
@@ -86,9 +96,12 @@ async fn repeated_page_fails_instead_of_looping_or_claiming_complete_results() {
     );
     let vm = ProjectViewModel::new(app);
     vm.load("p1".into()).await;
-    assert!(vm.state().error.is_some());
-    assert!(!vm.state().loading);
-    assert!(vm.state().sessions.is_empty());
+    assert!(vm.state().error.is_none());
+    vm.load_more().await;
+    assert!(vm.state().error.is_none());
+    assert!(!vm.state().pagination.loading_more);
+    assert!(vm.state().pagination.has_more);
+    assert_eq!(vm.state().sessions.len(), 1);
 }
 
 #[tokio::test]
@@ -222,6 +235,7 @@ async fn recent_refresh_is_one_page_and_keeps_older_searchable_sessions() {
     );
     let vm = ProjectViewModel::new(app);
     vm.load("p1".into()).await;
+    vm.load_more().await;
     vm.search_sessions("older".into());
     reads.lock().unwrap().clear();
     *refreshed.lock().unwrap() = true;

@@ -8,22 +8,29 @@ impl ProjectViewModel {
     pub(super) async fn refresh_sessions(&self) {
         let mut request = None;
         self.update_data(|s, generation| {
-            if !s.project_id.is_empty() && !s.loading {
-                *generation += 1;
-                request = Some((s.project_id.clone(), *generation));
+            if !s.project_id.is_empty() && !s.loading && generation.idle() {
+                request = Some((s.project_id.clone(), generation.restart()));
             }
         });
         let Some((project_id, request_generation)) = request else { return };
         // Poll only the recent window: one bounded request regardless of history
-        // size. Explicit loads still enumerate all pages for complete search.
+        // size. Retain the paging offset: new activity can overlap a later page.
         let page: Result<SessionPage> =
             self.app.get(&format!("/api/projects/{}/sessions?limit={SESSION_PAGE_SIZE}", seg(&project_id))).await;
         self.update_data(|s, generation| {
-            if *generation != request_generation || s.project_id != project_id {
+            if s.project_id != project_id || !generation.finish(request_generation) {
                 return;
             }
             match page {
                 Ok(page) => {
+                    if page.has_more && generation.next.is_none() {
+                        generation.next = Some(SESSION_PAGE_SIZE);
+                        s.pagination.has_more = true;
+                    }
+                    if !page.has_more {
+                        generation.next = None;
+                        s.pagination.has_more = false;
+                    }
                     let mut sessions = page.sessions;
                     if page.has_more {
                         let recent: std::collections::HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();

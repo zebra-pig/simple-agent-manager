@@ -87,6 +87,7 @@ class ProjectListModel(application: Application) : AndroidViewModel(application)
     }
 
     fun load() = viewModelScope.launch { vm.load() }
+    fun loadMore() = viewModelScope.launch { vm.loadMore() }
 
     override fun onCleared() {
         vm.clearObserver()
@@ -106,6 +107,7 @@ class ProjectModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun load(projectId: String) = viewModelScope.launch { vm.load(projectId) }
+    fun loadMore() = viewModelScope.launch { vm.loadMore() }
 
     /** Attaches picked or dropped files to the next task; each uploads right away. */
     fun attach(uris: List<Uri>) = uris.forEach { uri ->

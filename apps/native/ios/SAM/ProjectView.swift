@@ -43,18 +43,21 @@ struct ProjectView: View {
                 .tag(session.id)
                 .accessibilityIdentifier("session-\(session.id)")
             }
+            ListPagination(pagination: model.state.pagination, loading: model.state.loading) {
+                await model.core.loadMore()
+            }
         }
         .overlay {
             if !model.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               model.state.matchingSessions.isEmpty, model.state.error == nil, !model.state.loading {
+               model.state.matchingSessions.isEmpty, model.state.error == nil, !model.state.loading, !model.state.pagination.hasMore {
                 ContentUnavailableView.search
-            } else if model.state.sessions.isEmpty && model.state.error == nil {
+            } else if model.state.sessions.isEmpty && model.state.error == nil && !model.state.pagination.hasMore {
                 ContentUnavailableView("No sessions yet", systemImage: "bubble.left.and.bubble.right",
                                        description: Text("Describe a task below and an agent picks it up."))
             }
         }
         .initialLoading(model.state.loading)
-        .searchable(text: $search, prompt: "Search chat titles or IDs")
+        .searchable(text: $search, prompt: "Search loaded chat titles or IDs")
         .onChange(of: search) { _, query in model.core.searchSessions(query: query) }
         .navigationTitle(project.name)
         .inlineTitle()
