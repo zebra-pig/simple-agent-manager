@@ -23,7 +23,11 @@ impl ProjectViewModel {
             }
             match page {
                 Ok(page) => {
-                    if page.has_more && generation.next.is_none() {
+                    // Reopen an exhausted traversal only when this window adds
+                    // unknown IDs. An unchanged poll must not resurrect Load more.
+                    let discovered =
+                        s.sessions.is_empty() || page.sessions.iter().any(|row| !s.sessions.iter().any(|old| old.id == row.id));
+                    if page.has_more && generation.next.is_none() && discovered {
                         generation.next = Some(SESSION_PAGE_SIZE);
                         s.pagination.has_more = true;
                     }

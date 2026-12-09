@@ -44,6 +44,10 @@ async fn ten_thousand_sessions_are_available_in_windows_without_delaying_first_l
     assert!(!vm.state().pagination.has_more);
     vm.load_more().await;
     assert_eq!(reads.lock().unwrap().len(), 200);
+    vm.refresh().await;
+    assert!(!vm.state().pagination.has_more, "an unchanged poll must preserve exhaustion");
+    vm.load_more().await;
+    assert_eq!(reads.lock().unwrap().len(), 201, "refresh must not restart an exhausted traversal");
 }
 
 #[tokio::test]
