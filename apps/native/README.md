@@ -47,13 +47,29 @@ flowchart LR
   S -- Cookie --> API["SAM API /api/*"]
 ```
 
+## Incremental lists
+
+Projects and project agents publish one page per load. Use **Load more** at the
+end of either list to append another page; older rows remain usable during the
+request and after failures. Pull to refresh replaces the loaded window. Background
+agent refresh reads only the newest window and retains older loaded rows.
+
+The shared `pagination::Pager<C>` owns request admission and generation checks,
+with typed offset/cursor continuations. `PaginationState` exposes `has_more` and
+`loading_more` to both shells. An append failure retains its continuation for
+retry; a replacement load supersedes outstanding responses. Project cursor cycles
+report an error rather than claiming the list is complete. Session offsets advance
+by the requested 50-row window even if the server omits malformed rows; overlapping
+rows are deduplicated by ID. There is no total page-count cap.
+
 ## Project chat search (Apple)
 
 Use the standard search field in a project's chat list to find chats by title or
 session ID. `ProjectViewModel::search_sessions` trims whitespace and matches
-case-insensitively; clearing the query restores the list. `fetch_sessions` follows
-all session-list pages, so older chats are included. A failed refresh preserves
-the previous list and shows an error instead of replacing it with partial results.
+case-insensitively; clearing the query restores the loaded list. Search filters
+loaded pages. **Load more** stays available even when no loaded chat matches;
+appending older pages includes them in the same query. A failed page retains the
+previous list and shows an error so the user can retry.
 Search filters chat metadata locally; it does not search message bodies.
 
 ## Sign-in

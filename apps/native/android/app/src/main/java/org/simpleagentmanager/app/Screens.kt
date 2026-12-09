@@ -270,10 +270,15 @@ private fun ProjectsScreen(model: ProjectListModel, onOpen: (Project) -> Unit, o
                     )
                     HorizontalDivider()
                 }
+                if (state.pagination.hasMore) {
+                    item {
+                        ListPagination(state.pagination, state.loading) { model.loadMore() }
+                    }
+                }
             }
             Empty(
                 loading = state.loading && state.projects.isEmpty(),
-                empty = state.projects.isEmpty() && state.error == null,
+                empty = state.projects.isEmpty() && state.error == null && !state.pagination.hasMore,
                 text = stringResource(R.string.no_projects),
             )
         }
@@ -323,10 +328,15 @@ private fun ProjectScreen(
                     )
                     HorizontalDivider()
                 }
+                if (state.pagination.hasMore) {
+                    item {
+                        ListPagination(state.pagination, state.loading) { model.loadMore() }
+                    }
+                }
             }
             Empty(
                 loading = state.loading && sessions.isEmpty(),
-                empty = sessions.isEmpty() && state.error == null,
+                empty = sessions.isEmpty() && state.error == null && !state.pagination.hasMore,
                 text = stringResource(R.string.no_sessions),
             )
         }

@@ -100,9 +100,12 @@ struct ProjectsView: View {
                 .accessibilityIdentifier("project-\(project.id)")
                 .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
             }
+            ListPagination(pagination: list.state.pagination, loading: list.state.loading) {
+                await list.core.loadMore()
+            }
         }
         .overlay {
-            if list.state.projects.isEmpty && list.state.error == nil {
+            if list.state.projects.isEmpty && list.state.error == nil && !list.state.pagination.hasMore {
                 ContentUnavailableView("No projects", systemImage: "folder",
                                        description: Text("Tap + to create your first project."))
             }
