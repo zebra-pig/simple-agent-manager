@@ -77,7 +77,9 @@ app-lock, split-view and ports. split-view runs twice: on an iPhone for compact 
 and on an iPad for the three-column (Projects, Agents, Conversation), rotation and notification-route cases.
 The split-view suite also changes the server's session list after opening a
 conversation and asserts the new agent appears beside it without navigation or
-manual refresh. The iOS agent list refreshes every five seconds while visible in
+manual refresh. It also holds the SAM settings response until a project or
+conversation is open, then checks compact tab-bar hiding and regular-width tab
+availability as the SAM tab is inserted. The iOS agent list refreshes every five seconds while visible in
 an active scene; background refresh retains search, selection and composer state.
 `apple-all` also runs host, integration, project-loading and slash-commands.
 Attachment-picker tests require a seeded photo library and Files content; follow

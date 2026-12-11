@@ -66,6 +66,12 @@ struct ProjectsView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .environment(\.hidesTabBar, collapsed)
+        #if os(iOS)
+        // A late settings response can insert the SAM tab and rebuild the tab
+        // bar. Keep its visibility on this stable tab root, not only on the
+        // currently pushed column. The compact column also follows back swipes.
+        .toolbar(collapsed && preferredCompactColumn != .sidebar ? .hidden : .automatic, for: .tabBar)
+        #endif
         .onChange(of: selectedProjectId) { _, id in
             // A push selects its project and session together; keep that route.
             if selectedSession?.projectId != id { selectedSession = nil }

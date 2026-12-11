@@ -9,8 +9,8 @@ import Security
     let core: App
     private(set) var state: AppState
 
-    init() {
-        core = App(store: KeychainCredentialStore(), baseDomain: Brand.baseDomain)
+    init(core: App = App(store: KeychainCredentialStore(), baseDomain: Brand.baseDomain)) {
+        self.core = core
         state = core.state()
         Push.core = core
         core.setObserver(observer: Relay { [weak self] in self?.state = $0 })

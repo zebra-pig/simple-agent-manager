@@ -3,6 +3,7 @@ import json
 import pathlib
 import sys
 import time
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
@@ -25,6 +26,8 @@ def make_server(port=0):
     reads = []
     submitted = {}
     options = {}
+    assistant_release = threading.Event()
+    assistant_requested = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -39,7 +42,16 @@ def make_server(port=0):
                 REPLIES.pop("research", None)
                 options.clear()
                 options.update(body)
+                assistant_requested.clear()
+                assistant_release.clear()
                 self.respond(200, {})
+                return
+            if path == "/fixture/release-assistant":
+                assistant_release.set()
+                self.respond(200, {})
+                return
+            if path == "/fixture/assert-assistant-requested":
+                self.respond(200 if assistant_requested.wait(5) else 409, {})
                 return
             if path == "/fixture/spawn":
                 options["spawned"] = True
@@ -83,7 +95,10 @@ def make_server(port=0):
             elif path == "/api/auth/get-session":
                 body = {"user": {"id": "fixture-user", "name": "Sample User", "email": "sample@example.com"}}
             elif path == "/api/sam/settings":
-                body = {"enabled": False, "available": False}
+                assistant_requested.set()
+                if options.get("holdAssistant"):
+                    assistant_release.wait(60)
+                body = {"enabled": options.get("holdAssistant", False), "available": True}
             elif path == "/api/projects":
                 time.sleep(0.5)  # Exercise a notification while its sidebar data is still arriving.
                 if options.get("paginationProjects"):
