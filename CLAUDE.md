@@ -119,12 +119,12 @@ Full local-development guide: `apps/www/src/content/docs/docs/guides/local-devel
 
 ## Deployment
 
-Merging to `main` in the canonical repository automatically deploys to production after CI succeeds. The **Create Release** workflow (`release.yml`) tags the latest successful production deployment with a daily CalVer tag (`vYYYY.MM.DD`). Self-host forks do not update from a push alone; operators run the **Update Self-Hosted Instance** workflow to sync the latest upstream release and deploy, or manually run **Deploy Production** on `main` (the `target_commit_sha` input is optional and defaults to the current `main` tip).
+Merging to `main` in the canonical repository automatically deploys to production after CI succeeds. The **Create Release** workflow (`release.yml`) tags the newest green `main` commit with a daily CalVer tag (`vYYYY.MM.DD`). Self-host forks do not update from a push alone; operators run the **Update Self-Hosted Instance** workflow to sync the latest upstream release and deploy, or manually run **Deploy Production** on `main` (the `target_commit_sha` input is optional and defaults to the current `main` tip).
 
 - **CI** (`ci.yml`): lint, typecheck, test, build on pull requests and canonical `main` pushes; fork `main` pushes are intentionally skipped. Draft PRs run only quick checks; marking a PR ready (`ready_for_review`) starts the full suite, in which each test suite runs only if its package or a dependency changed (main pushes run every suite; see `scripts/quality/README.md`). The one required check, `Durable Object Workers`, gates the whole suite
 - **Deploy Staging** (`deploy-staging.yml`): manual trigger only (`workflow_dispatch`) — agents trigger this explicitly during `/do` Phase 6
 - **Deploy Production** (`deploy.yml`): full Pulumi + Wrangler deployment after successful canonical `main` CI, or manual `workflow_dispatch` for self-host forks (`target_commit_sha` is optional; defaults to current `main` tip)
-- **Create Release** (`release.yml`): daily CalVer tagging of the latest successful production deploy (canonical repo only)
+- **Create Release** (`release.yml`): daily CalVer tagging of the newest green `main` commit (canonical repo only)
 - **Update Self-Hosted Instance** (`update-self-hosted.yml`): syncs a fork to an upstream release and triggers Deploy Production (fork repos only)
 - **Production Environment branch policy**: GitHub's `production` Environment must allow deployments from the selected `main` branch only. This external secret boundary is required because a workflow dispatched from another ref could remove in-repository branch checks.
 - **Teardown** (`teardown.yml`): manual only — destroys all resources
@@ -281,7 +281,7 @@ Tasks tracked as markdown in `tasks/` (backlog -> active -> archive). See `tasks
 
 ## Active Technologies
 
-- TypeScript 5.x (Worker/Web), Go 1.26.11+ (VM Agent + CLI toolchain)
+- TypeScript 5.x (Worker/Web), Go 1.26.12+ (VM Agent + CLI toolchain)
 - Hono (API framework), Drizzle ORM (D1), React 19 + Vite (Web)
 - Cloudflare Workers SDK (Durable Objects, D1, KV, R2, Workers AI)
 - Tailwind CSS v4 (Web), Astro + Starlight (Marketing site)
