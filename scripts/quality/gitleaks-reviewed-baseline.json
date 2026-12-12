@@ -159,11 +159,27 @@
       ]
     },
     {
+      "classification": "code-identifier",
+      "reason": "PR #3081 aligned Vitest migration task line 5 contains the original public Git commit identifier, independently verified against GitHub by the local security reviewer with pinned Gitleaks 8.30.1. A code-search keyword elsewhere in the task activates the detector for this ordinary 40-character hexadecimal commit identifier. Exact rule, task path, line and match bytes only; no credential and no scanner or broad-ignore change.",
+      "owner": "security",
+      "reviewedAt": "2026-12-09T14:43:00.000Z",
+      "expiresAt": "2027-01-08T14:43:00.000Z",
+      "digests": ["c47e3e23f4927ed557b1cc5bee0f897856f0201288c1eed6e2e31a7142d248fe"]
+    },
+    {
+      "classification": "documented-example",
+      "reason": "Independent security review of the archived GitHub refresh repair validation record: one committed sentence contains only public test counts and outcome words. The current prose is rewritten as ordinary sentences; this exact historical rule/path/line/content remains in the bounded PR-range scan. No credential material. No scanner policy or default changes.",
+      "owner": "security",
+      "reviewedAt": "2026-12-11T05:42:00.000Z",
+      "expiresAt": "2027-01-10T05:42:00.000Z",
+      "digests": ["173376acc2a32841f0331bcd4c3291890aea1b2657c5a43bff3ce6d42b3378e0"]
+    },
+    {
       "classification": "synthetic-test-fixture",
       "reason": "Fork-only iOS UI test fixture: apps/native/ios/tests/ui/chat-scroll/server.py builds an unbroken layout-stress token by repeating the literal \"a1b2c3d4e5f6\" to test wide chat rows. Not a credential. Exact rule/path/line/bytes only.",
       "owner": "security",
-      "reviewedAt": "2026-11-21T19:00:00.000Z",
-      "expiresAt": "2026-12-21T19:00:00.000Z",
+      "reviewedAt": "2026-12-12T08:00:00.000Z",
+      "expiresAt": "2027-01-11T08:00:00.000Z",
       "digests": ["27749e8dfc238183299e7648078716f94d4dbe207814fd945229dbfe5c8eb528"]
     }
   ]
