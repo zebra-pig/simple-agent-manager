@@ -160,11 +160,14 @@
     },
     {
       "classification": "code-identifier",
-      "reason": "PR #3081 aligned Vitest migration task line 5 contains the original public Git commit identifier, independently verified against GitHub by the local security reviewer with pinned Gitleaks 8.30.1. A code-search keyword elsewhere in the task activates the detector for this ordinary 40-character hexadecimal commit identifier. Exact rule, task path, line and match bytes only; no credential and no scanner or broad-ignore change. 2026-12-14: the weekly reconciliation moved the task file from tasks/active/ to tasks/archive/ with line 5 byte-identical; the digest was re-pinned to the archive path and the old path digest removed.",
+      "reason": "PR #3081 aligned Vitest migration task line 5 contains the original public Git commit identifier, independently verified against GitHub by the local security reviewer with pinned Gitleaks 8.30.1. A code-search keyword elsewhere in the task activates the detector for this ordinary 40-character hexadecimal commit identifier. Exact rule, task path, line and match bytes only; no credential and no scanner or broad-ignore change. 2026-12-14: the weekly reconciliation moved the task file from tasks/active/ to tasks/archive/ with line 5 byte-identical; the digest was re-pinned to the archive path and the old path digest removed. Fork: the old tasks/active/ digest is kept because the fork's sync PR range still contains the commit that added the file there.",
       "owner": "security",
       "reviewedAt": "2026-12-14T06:11:00.000Z",
       "expiresAt": "2027-01-13T06:11:00.000Z",
-      "digests": ["7128faa25e4bf7b1171e8bbca5f458c319beab707ad71b4b086ff612e16d82f4"]
+      "digests": [
+        "7128faa25e4bf7b1171e8bbca5f458c319beab707ad71b4b086ff612e16d82f4",
+        "c47e3e23f4927ed557b1cc5bee0f897856f0201288c1eed6e2e31a7142d248fe"
+      ]
     },
     {
       "classification": "synthetic-test-fixture",
