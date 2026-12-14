@@ -1,0 +1,1713 @@
+From 798193a117ae8dc6a9fcd5c3e699bf2e2a5447e3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9once=20Aklin?=
+ <18514574+leonceaklin@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 08:13:10 +0000
+Subject: [PATCH] ci: sync workflows with upstream 745c5c422
+
+Cumulative patch: upstream workflow changes up to 745c5c422 (includes the
+2026-12-12 patch for 2b708adb3), keeping the fork's APNs/FCM secrets and
+INFOMANIAK_NETWORK_NAME. Removes deploy-staging.yml and adds
+staging-github-trigger-audit.yml as upstream did (#3126).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .github/workflows/acp-codex-review-build.yml  |   4 +-
+ .github/workflows/ci.yml                      |  82 ++--
+ .github/workflows/claude.yml                  |   2 +-
+ .github/workflows/codspeed.yml                |   4 +-
+ .github/workflows/d1-restore.yml              |   2 +-
+ .github/workflows/deploy-installer.yml        |  46 ++-
+ .github/workflows/deploy-reusable.yml         |  94 ++---
+ .github/workflows/deploy-staging.yml          | 360 ------------------
+ .github/workflows/deploy-www.yml              |   4 +-
+ .github/workflows/deploy.yml                  |   4 +-
+ .../devcontainer-cache-experiments.yml        |   6 +-
+ .github/workflows/do-wall-time.yml            |   2 +-
+ .github/workflows/e2e-smoke.yml               |   6 +-
+ .../github-trigger-production-audit.yml       |   5 +-
+ .github/workflows/installer-artifacts.yml     |  10 +-
+ .github/workflows/installer-build-proof.yml   |   3 +-
+ .github/workflows/provision-www.yml           |   2 +-
+ .github/workflows/pulumi-state-repair.yml     |   2 +-
+ .github/workflows/release.yml                 | 141 +++++--
+ .../reliability-storage-activation.yml        |   5 +-
+ .github/workflows/scheduler-lifecycle.yml     |   2 +-
+ .github/workflows/selfhost-email-tests.yml    |   6 +-
+ .../staging-github-trigger-audit.yml          |  45 +++
+ .github/workflows/teardown-www.yml            |   2 +-
+ .github/workflows/teardown.yml                |   2 +-
+ 25 files changed, 312 insertions(+), 529 deletions(-)
+ delete mode 100644 .github/workflows/deploy-staging.yml
+ create mode 100644 .github/workflows/staging-github-trigger-audit.yml
+
+diff --git a/.github/workflows/acp-codex-review-build.yml b/.github/workflows/acp-codex-review-build.yml
+index 332ae82f4..9ead47e30 100644
+--- a/.github/workflows/acp-codex-review-build.yml
++++ b/.github/workflows/acp-codex-review-build.yml
+@@ -23,7 +23,7 @@ jobs:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+           persist-credentials: false
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+       - name: Record disk and remove unused hosted-runner toolchains
+@@ -33,7 +33,7 @@ jobs:
+           df -h "$RUNNER_TEMP"
+       - name: Install pinned Rust and build dependencies
+         run: |
+-          rustup toolchain install 1.95.0 --profile minimal
++          rustup toolchain install 1.99.1 --profile minimal
+           sudo apt-get update
+           sudo apt-get install -y pkg-config libssl-dev clang cmake protobuf-compiler python3-tomli
+       - name: Build exact source patches for review
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 115d3a5eb..239dcae69 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -15,7 +15,7 @@ on:
+ env:
+   DEVCONTAINERS_CLI_VERSION: 0.80.2
+   GITLEAKS_VERSION: 8.30.1
+-  GO_VERSION: '1.26.11'
++  GO_VERSION: '1.26.12'
+ 
+ permissions:
+   contents: read
+@@ -161,6 +161,7 @@ jobs:
+               - 'tests/fixtures/acp-activity-report-v1.json'
+               - 'tests/fixtures/deploy-release/**'
+               - 'tests/fixtures/durable-execution-protocol-v1.json'
++              - 'tests/fixtures/session-snapshot-agent-contract-v1.json'
+               - 'tests/fixtures/session-snapshot-restore-transcript-only-v1.json'
+             web:
+               - *workspace-root
+@@ -207,15 +208,19 @@ jobs:
+               - 'packages/worker-core/**'
+               # apps/installer reads the installer protocol and source cache.
+               - 'scripts/deploy/installer-*'
++              # Its Artifacts fill smoke runs the VM agent release resolver on the clone.
++              - 'scripts/deploy/resolve-vm-agent-release.sh'
+               # The www integrations catalog test checks the app's agent sign-in matrix.
+               - 'apps/web/src/components/AgentSettingsCard.tsx'
+             vm-agent:
+               - 'packages/vm-agent/**'
+               # Shared with the Worker tests; a fixture-only edit must run the Go half too.
++              - 'tests/fixtures/session-snapshot-agent-contract-v1.json'
+               - 'tests/fixtures/session-snapshot-restore-transcript-only-v1.json'
+               - 'apps/api/Dockerfile.vm-agent-container'
+               - 'scripts/ci/verify-codex-runtime-image.sh'
+               - 'scripts/deploy/prepare-codex-runtime-artifact.sh'
++              - 'scripts/ci/verify-vm-agent-reproducible-build.sh'
+             cli:
+               - 'packages/cli/**'
+               - 'packages/vm-agent/internal/config/**'
+@@ -393,7 +398,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -446,7 +451,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -488,7 +493,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -504,6 +509,14 @@ jobs:
+       - name: No secret readback in CI code (policy 795e72a6)
+         run: pnpm quality:no-secret-readback
+ 
++      # Rejects binaries a PR adds or grows above the threshold, and any binary under an
++      # evidence path (screenshots belong in the SAM project Library). Here, not in a
++      # path-filtered job, so every PR runs it. Blocking from the start: across 400 main
++      # commits every finding was evidence or an oversized website PNG (scripts/quality/README.md).
++      - name: No large or evidence binaries
++        if: github.event_name == 'pull_request'
++        run: pnpm quality:large-binaries
++
+       - name: Install verified Gitleaks release
+         env:
+           GH_TOKEN: ${{ github.token }}
+@@ -541,7 +554,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -577,7 +590,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -608,7 +621,7 @@ jobs:
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+         with:
+           name: test-blob-api-${{ matrix.shard }}
+-          path: apps/api/.vitest-reports/
++          path: apps/api/.vitest/blob/
+           # The blob directory is a dot-directory, which upload-artifact skips by default.
+           include-hidden-files: true
+           if-no-files-found: error
+@@ -629,7 +642,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -655,7 +668,7 @@ jobs:
+         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+         with:
+           name: test-blob-web-${{ matrix.shard }}
+-          path: apps/web/.vitest-reports/
++          path: apps/web/.vitest/blob/
+           # The blob directory is a dot-directory, which upload-artifact skips by default.
+           include-hidden-files: true
+           if-no-files-found: error
+@@ -674,7 +687,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -720,7 +733,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -733,7 +746,7 @@ jobs:
+         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+         with:
+           pattern: test-blob-api-*
+-          path: apps/api/.vitest-reports/
++          path: apps/api/.vitest/blob/
+           merge-multiple: true
+ 
+       - name: Download web blob reports
+@@ -741,7 +754,7 @@ jobs:
+         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+         with:
+           pattern: test-blob-web-*
+-          path: apps/web/.vitest-reports/
++          path: apps/web/.vitest/blob/
+           merge-multiple: true
+ 
+       # A missing blob would only lower coverage, so require the exact count first.
+@@ -749,14 +762,14 @@ jobs:
+         if: needs.changes.outputs.api-unit == 'true'
+         working-directory: apps/api
+         run: |
+-          test "$(find .vitest-reports -name 'blob-*.json' | wc -l)" -eq 3
++          test "$(find .vitest/blob -name 'blob-*.json' | wc -l)" -eq 3
+           pnpm exec vitest run --merge-reports --coverage
+ 
+       - name: Merge web shards and enforce web coverage thresholds
+         if: ${{ !cancelled() && needs.changes.outputs.web == 'true' }}
+         working-directory: apps/web
+         run: |
+-          test "$(find .vitest-reports -name 'blob-*.json' | wc -l)" -eq 2
++          test "$(find .vitest/blob -name 'blob-*.json' | wc -l)" -eq 2
+           pnpm exec vitest run --merge-reports --coverage
+ 
+   # The only job that runs the public-site browser tests and the Storybook audit. It
+@@ -777,7 +790,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -841,7 +854,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -898,7 +911,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -962,7 +975,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1059,11 +1072,11 @@ jobs:
+           go-version: ${{ env.GO_VERSION }}
+ 
+       - name: Assert Go version
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1104,7 +1117,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1218,7 +1231,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1238,7 +1251,7 @@ jobs:
+     name: VM Agent Test
+     needs: [changes]
+     if: needs.changes.outputs.vm-agent == 'true' && !github.event.pull_request.draft
+-    timeout-minutes: 15
++    timeout-minutes: 20
+     runs-on: ubuntu-latest
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+@@ -1250,7 +1263,7 @@ jobs:
+           cache-dependency-path: packages/vm-agent/go.sum
+ 
+       - name: Assert Go version
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       # The real Instant collect route resolves its canonical /workspaces mount.
+       - name: Prepare Instant workspace mountpoint
+@@ -1260,6 +1273,11 @@ jobs:
+         working-directory: packages/vm-agent
+         run: go test -race ./...
+ 
++      # Static, host-independent release bytes: the deploy refuses to overwrite an immutable
++      # release key with different bytes, so Actions and the installer must agree.
++      - name: Verify reproducible static VM Agent build
++        run: bash scripts/ci/verify-vm-agent-reproducible-build.sh
++
+   selfhost-email:
+     name: Self-host Email
+     needs: [changes]
+@@ -1293,7 +1311,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1336,7 +1354,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1395,7 +1413,7 @@ jobs:
+           go-version: ${{ env.GO_VERSION }}
+ 
+       - name: Assert Go version
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       - name: Run CLI tests
+         working-directory: packages/cli
+@@ -1403,7 +1421,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -1462,7 +1480,7 @@ jobs:
+           cache-dependency-path: packages/vm-agent/go.sum
+ 
+       - name: Assert Go version
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       - name: Install devcontainers CLI
+         run: npm install -g --ignore-scripts "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}"
+@@ -1490,7 +1508,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+ 
+@@ -1701,7 +1719,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+ 
+diff --git a/.github/workflows/claude.yml b/.github/workflows/claude.yml
+index dbc3fb110..232ab4fb8 100644
+--- a/.github/workflows/claude.yml
++++ b/.github/workflows/claude.yml
+@@ -34,7 +34,7 @@ jobs:
+ 
+       - name: Run Claude Code
+         id: claude
+-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
++        uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1
+         with:
+           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+           allowed_bots: 'simple-agent-manager'
+diff --git a/.github/workflows/codspeed.yml b/.github/workflows/codspeed.yml
+index b05a11d99..cf5dad55e 100644
+--- a/.github/workflows/codspeed.yml
++++ b/.github/workflows/codspeed.yml
+@@ -35,7 +35,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -49,7 +49,7 @@ jobs:
+         run: bash scripts/ci/run-with-apt-mirror-fallback.sh sudo apt-get update -o APT::Update::Error-Mode=any
+ 
+       - name: Run benchmarks
+-        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
++        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+         with:
+           mode: simulation
+           run: pnpm --filter @simple-agent-manager/shared exec vitest bench --run
+diff --git a/.github/workflows/d1-restore.yml b/.github/workflows/d1-restore.yml
+index 2ad51e4e5..3663c0d94 100644
+--- a/.github/workflows/d1-restore.yml
++++ b/.github/workflows/d1-restore.yml
+@@ -68,7 +68,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+diff --git a/.github/workflows/deploy-installer.yml b/.github/workflows/deploy-installer.yml
+index 715e66bf6..cac58d766 100644
+--- a/.github/workflows/deploy-installer.yml
++++ b/.github/workflows/deploy-installer.yml
+@@ -2,7 +2,9 @@ name: Deploy Installer
+ 
+ on:
+   push:
+-    branches: [main, 'sam/**']
++    # main only. Branch pushes used to redeploy the staging installer, whose pinned commit is what
++    # a new takeover approves; redeploy staging from a branch with workflow_dispatch instead.
++    branches: [main]
+     paths:
+       - 'apps/installer/**'
+       - 'apps/www/public/fonts/Chillax-Variable.woff*'
+@@ -22,18 +24,23 @@ on:
+         type: choice
+         options: [preserve, bootstrap, full]
+         default: preserve
++      artifacts_full_fill:
++        description: 'Only fill a throwaway internal repo with SAM main and check it (staging; deploys nothing)'
++        type: boolean
++        default: false
+ 
+ permissions:
+   contents: read
+ 
+ concurrency:
+-  group: installer-${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}
++  # The full fill deploys nothing, so it does not hold up installer deploys.
++  group: installer-${{ inputs.artifacts_full_fill && 'artifacts-fill' || (github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging')) }}
+   cancel-in-progress: false
+ 
+ jobs:
+   deploy:
+     if: >-
+-      github.repository == 'raphaeltm/simple-agent-manager' &&
++      github.repository == 'raphaeltm/simple-agent-manager' && !inputs.artifacts_full_fill &&
+       (github.event_name != 'workflow_dispatch' || inputs.environment != 'production' || github.ref == 'refs/heads/main')
+     environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}
+     # Pinned: Playwright cannot install Chromium on ubuntu-26.04 (ubuntu-latest since 2026-11-14).
+@@ -42,7 +49,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: pnpm
+@@ -69,7 +76,7 @@ jobs:
+           path: .codex/tmp/playwright-screenshots/installer-*.png
+           retention-days: 14
+       - name: Verify and clean up staging bootstrap
+-        if: (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging') || (github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main')
++        if: github.event_name == 'workflow_dispatch' && inputs.environment == 'staging'
+         run: pnpm --filter @simple-agent-manager/installer exec tsx scripts/staging-smoke.ts
+         env:
+           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+@@ -84,7 +91,7 @@ jobs:
+           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+           INSTALLER_ENVIRONMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}
+           # Automatic pushes use the environment's INSTALLER_MODE variable when set
+-          # (staging opts in to full mode for live proofs), otherwise preserve.
++          # (pushes are main only, so production), otherwise preserve.
+           INSTALLER_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || vars.INSTALLER_MODE || 'preserve' }}
+           OAUTH_REGISTRATION_TOKEN: ${{ secrets.OAUTH_REGISTRATION_TOKEN }}
+           # Release download URL for prebuilt artifacts (installer-artifacts.yml).
+@@ -112,3 +119,30 @@ jobs:
+           }
+           console.log('Installer health and deployed commit verified');
+           JS
++
++  # The internal repo fill at full size (apps/installer/scripts/artifacts-fill-smoke.ts): a
++  # throwaway Artifacts repo in the staging account, filled with SAM main by the service's own
++  # sync program, cloned in full and checked with resolve-vm-agent-release.sh, then deleted.
++  artifacts-full-fill:
++    if: >-
++      github.repository == 'raphaeltm/simple-agent-manager' &&
++      github.event_name == 'workflow_dispatch' && inputs.artifacts_full_fill && inputs.environment == 'staging'
++    environment: staging
++    runs-on: ubuntu-24.04
++    timeout-minutes: 75
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
++        with:
++          node-version: '22'
++          cache: pnpm
++      - run: pnpm install --frozen-lockfile --ignore-scripts
++      - name: Fill a throwaway internal repo with SAM main
++        run: pnpm --filter @simple-agent-manager/installer exec tsx scripts/artifacts-fill-smoke.ts
++        env:
++          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
++          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
++          INSTALLER_ENVIRONMENT: staging
+diff --git a/.github/workflows/deploy-reusable.yml b/.github/workflows/deploy-reusable.yml
+index 630e92f07..98cb3c1fb 100644
+--- a/.github/workflows/deploy-reusable.yml
++++ b/.github/workflows/deploy-reusable.yml
+@@ -39,7 +39,7 @@ on:
+ 
+ env:
+   NODE_VERSION: '22'
+-  GO_VERSION: '1.26.11'
++  GO_VERSION: '1.26.12'
+ 
+ jobs:
+   validate:
+@@ -119,11 +119,13 @@ jobs:
+ 
+   deploy:
+     name: Deploy to Cloudflare
+-    # Pinned, not ubuntu-latest: the VM-agent amd64 binary is published under an immutable,
+-    # content-keyed release path (scripts/deploy/publish-vm-agent-artifacts.sh) and must rebuild
+-    # byte-identically. The native amd64 build is cgo-enabled, so its bytes follow the runner's
+-    # toolchain; when ubuntu-latest moved to ubuntu-26.04 (2026-11-14) every deploy was refused.
+-    # Move this only together with a new VM-agent release key (or a CGO_ENABLED=0 build).
++    # Pinned, not ubuntu-latest. VM-agent binaries are published under an immutable, content-keyed
++    # release path (scripts/deploy/publish-vm-agent-artifacts.sh) and must rebuild byte-identically.
++    # The Makefile now builds them with CGO_ENABLED=0, so they are static and no longer follow the
++    # runner's C toolchain (scripts/ci/verify-vm-agent-reproducible-build.sh proves this in CI).
++    # The pin is kept because other inputs still come from the image (the Go toolchain is pinned
++    # separately; codex runtime and CLI artifacts are not covered by that check): moving it is
++    # now a routine change, not a forced release rotation.
+     runs-on: ubuntu-24.04
+     needs: validate
+     environment: ${{ inputs.environment }}
+@@ -144,13 +146,8 @@ jobs:
+         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+           ref: ${{ inputs.target_commit_sha || github.sha }}
+-          # resolve-vm-agent-release.sh needs real history to find the last commit
+-          # that changed packages/vm-agent, and fails closed on a shallow clone.
+-          # blob:none keeps the commit and tree graph that a path-limited rev-list
+-          # walks while leaving blob transfer at working-tree size, so the full
+-          # history costs little more than the previous depth-1 clone.
+-          fetch-depth: 0
+-          filter: blob:none
++          # Depth 1 is enough: resolve-vm-agent-release.sh hashes the agent's build
++          # inputs in this commit's tree and reads no history.
+ 
+       - name: Resolve and Verify Deployment SHA
+         id: deploy-sha
+@@ -166,8 +163,9 @@ jobs:
+           echo "value=$ACTUAL_DEPLOY_SHA" >> "$GITHUB_OUTPUT"
+           # The VM-agent release tracks agent CONTENT, not the deployment commit:
+           # a Worker-only deploy must not make every running node ineligible for
+-          # reuse. `release` and `build_date` come from the same commit so an
+-          # unchanged agent rebuilds byte-identically under one immutable key.
++          # reuse. `release` is a content hash of the agent's build inputs and
++          # `build_date` is constant, so an unchanged agent rebuilds
++          # byte-identically under one immutable key.
+           # Explicit rather than relying on the runner's default `bash -e`, so the
+           # step aborts identically however it is invoked. A silent fallback to
+           # the deployment commit would restore the bug this resolver removes.
+@@ -191,7 +189,7 @@ jobs:
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: ${{ env.NODE_VERSION }}
+           cache: 'pnpm'
+@@ -1246,13 +1244,13 @@ jobs:
+ 
+       - name: Assert Go version
+         if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true) }}
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       - name: Prepare Versioned VM Agent Container Artifact
+         if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true) }}
+         # The container-baked binary must report the same version as the R2
+         # release, so both take VERSION/BUILD_DATE from the VM-agent release
+-        # commit rather than from the deployment commit.
++        # (a content hash of its build inputs), not from the deployment commit.
+         run: |
+           make -C packages/vm-agent prepare-container VERSION="$VM_AGENT_RELEASE" BUILD_DATE="$VM_AGENT_BUILD_DATE"
+           cat apps/api/container-artifacts/vm-agent-version.json
+@@ -1283,6 +1281,7 @@ jobs:
+           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+           DEPLOY_ENV: ${{ steps.deploy_resources.outputs.environment }}
+           D1_MIGRATION_CHURNING_TABLES: ${{ vars.D1_MIGRATION_CHURNING_TABLES }}
++          D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_ROWS: ${{ vars.D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_ROWS }}
+           D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_PERCENT: ${{ vars.D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_PERCENT }}
+           D1_MIGRATION_READ_ATTEMPTS: ${{ vars.D1_MIGRATION_READ_ATTEMPTS }}
+           D1_MIGRATION_READ_RETRY_DELAY_MS: ${{ vars.D1_MIGRATION_READ_RETRY_DELAY_MS }}
+@@ -1310,7 +1309,7 @@ jobs:
+       # not drained for binaries this deployment intentionally did not publish.
+       - name: Build VM Agent
+         if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true && inputs.skip_agent != true) }}
+-        # Pin VERSION to the VM-agent release commit so R2 binaries report the
++        # Pin VERSION to the VM-agent release so R2 binaries report the
+         # same version string as the container-baked binary (prepare-container
+         # above), and so unchanged agent source rebuilds byte-identically under
+         # the immutable release key that publish-vm-agent-artifacts.sh enforces.
+@@ -2082,20 +2081,6 @@ jobs:
+           DEPLOY_ENV: ${{ steps.deploy_resources.outputs.environment }}
+           ARTIFACTS_BINDING_ENABLED: ${{ vars.ARTIFACTS_BINDING_ENABLED }}
+ 
+-      # Staging only: the test-only fake AI upstream on workers.dev plus its AI Gateway custom
+-      # provider (scripts/deploy/fake-ai-upstream.ts; the script refuses any other stack). It fails
+-      # the deploy like every other step: a half-configured fake must not pass silently.
+-      - name: Deploy staging fake AI upstream
+-        if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true) && inputs.environment == 'staging' }}
+-        run: pnpm tsx scripts/deploy/fake-ai-upstream.ts
+-        env:
+-          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+-          CREDENTIAL_ENVIRONMENT: ${{ inputs.environment }}
+-          DEPLOY_STACK: ${{ steps.deploy_resources.outputs.stack }}
+-          RESOURCE_PREFIX: ${{ steps.deploy_resources.outputs.prefix }}
+-          AI_GATEWAY_ID: ${{ steps.deploy_resources.outputs.ai_gateway }}
+-
+       # Wrangler starts gradual rollouts before returning; both deployment paths
+       # must wait for the exact targets to finish before reporting success.
+       - name: Wait for container rollout completion
+@@ -2132,37 +2117,24 @@ jobs:
+       # ========================================
+       # Phase 5: Validation
+       # ========================================
+-      - name: Health Check
++      # Runs after every deploy, and is the final check. The deployed commit is read from
++      # Cloudflare's account API, which a runner can reach even when the installation's own
++      # protections block it. The public /health request is best effort here: only SAM answering
++      # degraded, or answers that are all server errors, fail the deploy
++      # (scripts/deploy/verify-deployment.ts).
++      - name: Verify deployed commit
+         if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true) }}
+-        run: |
+-          echo "Waiting for API to be ready at $API_URL..."
+-
+-          for i in {1..30}; do
+-            RESPONSE=$(curl -sf "$API_URL/health" 2>/dev/null) || {
+-              echo "Waiting for API... ($i/30)"
+-              sleep 10
+-              continue
+-            }
+-
+-            STATUS=$(echo "$RESPONSE" | jq -r '.status // empty')
+-            if [ "$STATUS" = "healthy" ]; then
+-              echo "API is healthy"
+-              echo "$RESPONSE" | jq .
+-              exit 0
+-            elif [ "$STATUS" = "degraded" ]; then
+-              echo "::error::API reports degraded status -- missing bindings detected"
+-              echo "$RESPONSE" | jq .
+-              exit 1
+-            fi
+-
+-            echo "Waiting for API... ($i/30)"
+-            sleep 10
+-          done
+-
+-          echo "Health check timed out"
+-          exit 1
++        run: pnpm tsx scripts/deploy/verify-deployment.ts
+         env:
++          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
++          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
++          API_WORKER_NAME: ${{ steps.deploy_resources.outputs.api_worker }}
++          DEPLOY_COMMIT_SHA: ${{ steps.deploy-sha.outputs.value }}
+           API_URL: ${{ steps.deploy_resources.outputs.api_url }}
++          DEPLOY_VERIFY_TIMEOUT_MS: ${{ vars.DEPLOY_VERIFY_TIMEOUT_MS }}
++          DEPLOY_VERIFY_POLL_INTERVAL_MS: ${{ vars.DEPLOY_VERIFY_POLL_INTERVAL_MS }}
++          DEPLOY_HEALTH_ATTEMPTS: ${{ vars.DEPLOY_HEALTH_ATTEMPTS }}
++          DEPLOY_HEALTH_REQUEST_TIMEOUT_MS: ${{ vars.DEPLOY_HEALTH_REQUEST_TIMEOUT_MS }}
+ 
+       # Secondary installations only (never production; the script re-checks the allowlist):
+       # seed the two agent test users. No secret value is read, decrypted or copied here; an admin
+diff --git a/.github/workflows/deploy-staging.yml b/.github/workflows/deploy-staging.yml
+deleted file mode 100644
+index bdf07cf86..000000000
+--- a/.github/workflows/deploy-staging.yml
++++ /dev/null
+@@ -1,360 +0,0 @@
+-name: Deploy Staging
+-
+-on:
+-  workflow_dispatch:
+-    inputs:
+-      environment:
+-        description: 'Staging installation to deploy and lease: staging (sammy.party) or staging2 (sammy2.party). Both use the staging credentials.'
+-        type: string
+-        default: staging
+-      sam_task_id:
+-        description: 'SAM task holding the live verification slot (optional)'
+-        type: string
+-      lease_action:
+-        description: 'deploy (queue, then deploy and hold), reserve (queue only), acquire (queue, then hold without deploying), release (give up hold or place)'
+-        type: choice
+-        options: [deploy, reserve, acquire, release]
+-        default: deploy
+-      lease_hold_minutes:
+-        description: 'Live verification hold in minutes (default/cap from environment variables)'
+-        type: string
+-      performance_audit:
+-        description: 'Run bounded admin/Runtime browser timings and screenshots with the staging smoke account'
+-        type: boolean
+-        default: false
+-      performance_audit_only:
+-        description: 'Audit the current staging deployment without redeploying (requires performance_audit)'
+-        type: boolean
+-        default: false
+-      activation_only:
+-        description: 'Run C storage activation on the already deployed candidate; skip deployment'
+-        type: boolean
+-        default: false
+-      activation_expected_sha:
+-        description: 'Exact deployed candidate SHA for C activation'
+-        type: string
+-      activation_expected_version:
+-        description: 'Expected live Cloudflare Worker version at 100%'
+-        type: string
+-      activation_cutover_at:
+-        description: 'Future aligned Unix second; retain on retries'
+-        type: string
+-      activation_publish:
+-        description: 'Publish immutable activation; false is read-only preflight'
+-        type: boolean
+-        default: false
+-      activation_verify_workspace_id:
+-        description: 'Optional own release workspace ID for fixed read-only DO evidence (publish must be false)'
+-        type: string
+-      activation_verify_rate_identity:
+-        description: 'Optional own release MCP identity for fixed read-only DO evidence'
+-        type: string
+-      use_shared_engine:
+-        description: 'Opt in to shared-engine deployment for staging equivalence verification'
+-        required: false
+-        type: boolean
+-        default: false
+-      dry_run:
+-        description: 'Preview changes without applying'
+-        required: false
+-        type: boolean
+-        default: false
+-      agent_email_dns_audit:
+-        description: 'Verify provider preserves merged SPF, then restore staging DNS'
+-        type: boolean
+-        default: false
+-      github_trigger_audit:
+-        description: 'Run one bounded signed GitHub-trigger staging admission audit'
+-        required: false
+-        type: boolean
+-        default: false
+-      github_trigger_audit_send_only:
+-        description: 'Send the prepared audit fixture on the already deployed candidate; skip deployment'
+-        required: false
+-        type: boolean
+-        default: false
+-      github_trigger_audit_fixture:
+-        description: 'Nonsecret prepared fixture JSON; no tokens or signatures'
+-        required: false
+-        type: string
+-
+-# No workflow-level concurrency group: GitHub keeps one pending run per group and cancels the
+-# previous pending run, which silently lost waiting agents their place. The `queue` job records
+-# places outside any group; only runs that hold the lease, have their turn, or have something to
+-# release enter the serialized `lease` job (group staging-lease-<installation>; deliberately not
+-# the deploy-<installation> name older workflow copies use, so their runs cannot displace an
+-# entitled pending run), and mutating jobs share staging-apply-<installation>. See scripts/deploy/staging-lease-queue.mjs.
+-
+-env:
+-  PLAYWRIGHT_VERSION: 1.65.0
+-
+-permissions:
+-  contents: read
+-  deployments: none
+-  id-token: none
+-
+-jobs:
+-  # Records this branch's place in the queue. Deliberately outside every concurrency group: a
+-  # reservation is an append-only record, so no later dispatch can cancel it. Refuses here, with
+-  # the queue in the run summary, when it is not this branch's turn.
+-  queue:
+-    runs-on: ubuntu-24.04
+-    # Every installation this workflow may target runs with the staging credentials, so the
+-    # lease jobs never enter another Environment (the installation is validated in the first
+-    # step against scripts/deploy/staging-installations.mjs).
+-    environment: staging
+-    timeout-minutes: 2
+-    permissions:
+-      contents: read
+-      deployments: write
+-      id-token: none
+-    outputs:
+-      proceed: ${{ steps.queue.outputs.proceed }}
+-      checked_at: ${{ steps.queue.outputs.checked_at }}
+-      credential_environment: ${{ steps.target.outputs.credential_environment }}
+-      installation: ${{ steps.target.outputs.installation }}
+-      base_domain: ${{ steps.target.outputs.base_domain }}
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-      # The lease is keyed by installation. A secondary installation (staging2) has no GitHub
+-      # Environment secrets of its own: its jobs run with the environment the allowlist names
+-      # (scripts/deploy/staging-installations.mjs), whose AGENT_SIGN_IN_TRUST_STAGING2 secret is its
+-      # sign-in trust, and it is deployed to its own domain, stack and prefix.
+-      - name: Resolve installation target
+-        id: target
+-        env:
+-          INSTALLATION: ${{ inputs.environment || 'staging' }}
+-          PRIMARY_BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+-        run: node scripts/deploy/staging-installations.mjs workflow-target
+-      # A branch that adds a Durable Object migration tag main lacks would leave primary staging
+-      # ahead of main (migrations only move forward), so every main-based deploy there fails the
+-      # migration preflight until it merges. Refused before a place is reserved; use staging2.
+-      - name: Keep new Durable Object migrations off primary staging
+-        if: ${{ (inputs.environment || 'staging') == 'staging' && (inputs.lease_action == 'deploy' || inputs.lease_action == '') && !inputs.github_trigger_audit_send_only && !inputs.activation_only && !inputs.performance_audit_only }}
+-        env:
+-          LEASE_ENVIRONMENT: ${{ inputs.environment || 'staging' }}
+-          LEASE_ACTION: ${{ inputs.lease_action || 'deploy' }}
+-        run: node scripts/deploy/staging-migration-guard.mjs
+-      - name: Reserve a place or confirm this branch's turn
+-        id: queue
+-        env:
+-          GH_TOKEN: ${{ github.token }}
+-          LEASE_ENVIRONMENT: ${{ inputs.environment || 'staging' }}
+-          LEASE_ACTION: ${{ inputs.lease_action || 'deploy' }}
+-          LEASE_PRIMARY_ONLY_AUDIT: ${{ inputs.activation_only || inputs.agent_email_dns_audit || inputs.github_trigger_audit }}
+-          SAM_TASK_ID: ${{ inputs.sam_task_id }}
+-          LEASE_HOLD_MINUTES: ${{ inputs.lease_hold_minutes }}
+-          LEASE_DEFAULT_HOLD_MINUTES: ${{ vars.STAGING_LEASE_DEFAULT_HOLD_MINUTES || '30' }}
+-          LEASE_MAX_HOLD_MINUTES: ${{ vars.STAGING_LEASE_MAX_HOLD_MINUTES || '120' }}
+-          LEASE_GRACE_MINUTES: ${{ vars.STAGING_LEASE_GRACE_MINUTES || '10' }}
+-          LEASE_RESERVATION_MINUTES: ${{ vars.STAGING_LEASE_RESERVATION_MINUTES || '480' }}
+-          # Acquire-only holds do not need a deploy-time allowance.
+-          LEASE_EXPECTED_DEPLOY_MINUTES: ${{ inputs.lease_action == 'acquire' && '0' || vars.STAGING_LEASE_EXPECTED_DEPLOY_MINUTES || '30' }}
+-        run: node scripts/deploy/staging-lease.mjs queue
+-
+-  # Serialized per installation. Only runs that hold the lease, have their turn, or have something
+-  # to release get here, so a pending run in this group can only be displaced by another run of a
+-  # branch that is itself the holder or in the queue.
+-  lease:
+-    needs: queue
+-    if: ${{ needs.queue.outputs.proceed == 'true' }}
+-    runs-on: ubuntu-24.04
+-    environment: staging
+-    timeout-minutes: 2
+-    concurrency:
+-      group: staging-lease-${{ inputs.environment || 'staging' }}
+-      cancel-in-progress: false
+-    permissions:
+-      contents: read
+-      deployments: write
+-      id-token: none
+-    outputs:
+-      credential_environment: ${{ needs.queue.outputs.credential_environment }}
+-      installation: ${{ needs.queue.outputs.installation }}
+-      base_domain: ${{ needs.queue.outputs.base_domain }}
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-      - name: Acquire, renew or release the verification lease
+-        env:
+-          LEASE_TURN_CHECKED_AT: ${{ needs.queue.outputs.checked_at }}
+-          GH_TOKEN: ${{ github.token }}
+-          LEASE_ENVIRONMENT: ${{ inputs.environment || 'staging' }}
+-          LEASE_ACTION: ${{ inputs.lease_action || 'deploy' }}
+-          LEASE_PRIMARY_ONLY_AUDIT: ${{ inputs.activation_only || inputs.agent_email_dns_audit || inputs.github_trigger_audit }}
+-          SAM_TASK_ID: ${{ inputs.sam_task_id }}
+-          LEASE_HOLD_MINUTES: ${{ inputs.lease_hold_minutes }}
+-          LEASE_DEFAULT_HOLD_MINUTES: ${{ vars.STAGING_LEASE_DEFAULT_HOLD_MINUTES || '30' }}
+-          LEASE_MAX_HOLD_MINUTES: ${{ vars.STAGING_LEASE_MAX_HOLD_MINUTES || '120' }}
+-          LEASE_GRACE_MINUTES: ${{ vars.STAGING_LEASE_GRACE_MINUTES || '10' }}
+-          LEASE_RESERVATION_MINUTES: ${{ vars.STAGING_LEASE_RESERVATION_MINUTES || '480' }}
+-          # Acquire-only holds do not need a deploy-time allowance.
+-          LEASE_EXPECTED_DEPLOY_MINUTES: ${{ inputs.lease_action == 'acquire' && '0' || vars.STAGING_LEASE_EXPECTED_DEPLOY_MINUTES || '30' }}
+-        run: node scripts/deploy/staging-lease.mjs lease
+-
+-  deploy:
+-    needs: lease
+-    if: ${{ (inputs.lease_action == 'deploy' || inputs.lease_action == '') && !inputs.github_trigger_audit_send_only && !inputs.activation_only && !inputs.performance_audit_only }}
+-    concurrency:
+-      group: staging-apply-${{ inputs.environment || 'staging' }}
+-      cancel-in-progress: false
+-    uses: ./.github/workflows/deploy-reusable.yml
+-    with:
+-      environment: ${{ needs.lease.outputs.credential_environment }}
+-      installation: ${{ needs.lease.outputs.installation }}
+-      use_shared_engine: ${{ inputs.use_shared_engine || false }}
+-      skip_agent: false # Required: staging VMs need the agent binary in R2
+-      dry_run: ${{ inputs.dry_run || false }}
+-    secrets: inherit
+-
+-  # Smoke tests run after successful staging deployment.
+-  # Requires SMOKE_TEST_TOKEN secret in the staging environment.
+-  # Skipped if the token is not configured (new deployments before token setup).
+-  smoke-tests:
+-    needs: [lease, deploy]
+-    if: ${{ always() && needs.lease.result == 'success' && (inputs.lease_action == 'deploy' || inputs.lease_action == '') && !inputs.activation_only && !inputs.dry_run && (needs.deploy.result == 'success' || (inputs.performance_audit && inputs.performance_audit_only) || (inputs.github_trigger_audit && inputs.github_trigger_audit_send_only)) }}
+-    # Pinned: Playwright cannot install Chromium on ubuntu-26.04 (ubuntu-latest since 2026-11-14).
+-    # Unpin with tasks/backlog/2026-11-15-vm-agent-reproducible-build-across-runners.md follow-ups.
+-    runs-on: ubuntu-24.04
+-    environment: ${{ needs.lease.outputs.credential_environment }}
+-    env:
+-      SMOKE_TEST_TOKEN: ${{ !inputs.github_trigger_audit_send_only && secrets.SMOKE_TEST_TOKEN || '' }}
+-      SMOKE_TEST_URL: https://app.${{ needs.lease.outputs.base_domain }}
+-      SMOKE_TEST_API_URL: https://api.${{ needs.lease.outputs.base_domain }}
+-      SAM_PERFORMANCE_AUDIT: ${{ inputs.performance_audit && 'true' || 'false' }}
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+-        with:
+-          node-version: '22'
+-
+-      - name: Install Playwright
+-        if: ${{ !inputs.github_trigger_audit_send_only }}
+-        run: |
+-          mkdir -p /tmp/pw && cd /tmp/pw
+-          npm init -y > /dev/null 2>&1
+-          npm install --ignore-scripts "@playwright/test@${PLAYWRIGHT_VERSION}"
+-          node node_modules/@playwright/test/cli.js install chromium
+-          mkdir -p $GITHUB_WORKSPACE/node_modules/.bin
+-          ln -sf /tmp/pw/node_modules/@playwright $GITHUB_WORKSPACE/node_modules/@playwright
+-          ln -sf /tmp/pw/node_modules/playwright $GITHUB_WORKSPACE/node_modules/playwright
+-          ln -sf /tmp/pw/node_modules/playwright-core $GITHUB_WORKSPACE/node_modules/playwright-core
+-          ln -sf /tmp/pw/node_modules/.bin/playwright $GITHUB_WORKSPACE/node_modules/.bin/playwright
+-
+-      - name: Require credentials for an explicit performance audit
+-        if: ${{ inputs.performance_audit && env.SMOKE_TEST_TOKEN == '' }}
+-        run: |
+-          echo '::error::SMOKE_TEST_TOKEN is required for the requested staging performance audit'
+-          exit 1
+-
+-      # Deploys never register the smoke token on a secondary installation: that needs the
+-      # installation's ENCRYPTION_KEY in the runner (policy 795e72a6). Where it was registered by
+-      # earlier deploys or by hand it works; where the installation refuses it, skip with a warning.
+-      # The token goes from the GitHub secret straight to the request body on stdin.
+-      - name: Check smoke token on a secondary installation
+-        id: smoke_token
+-        # `installation` is empty for the primary installation (workflowTargetFor), so this never
+-        # runs there: on the primary a refused token must fail the smoke tests, not skip them.
+-        if: ${{ needs.lease.outputs.installation != '' && !inputs.github_trigger_audit_send_only && env.SMOKE_TEST_TOKEN != '' }}
+-        run: |
+-          status="$(node -e 'process.stdout.write(JSON.stringify({ token: process.env.SMOKE_TEST_TOKEN }))' |
+-            curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+-              --data-binary @- "$SMOKE_TEST_API_URL/api/auth/token-login")" || status="request failed"
+-          # Only a refusal skips: any other failure (5xx, network) still runs the tests, which then
+-          # report the broken installation.
+-          if [ "$status" = "401" ]; then
+-            echo "::warning::The smoke token is not registered on $INSTALLATION; smoke tests skipped (see 'Two Staging Installations')."
+-            echo "skip=true" >> "$GITHUB_OUTPUT"
+-          else
+-            echo "Smoke token check on $INSTALLATION: HTTP $status"
+-          fi
+-        env:
+-          INSTALLATION: ${{ needs.lease.outputs.installation }}
+-
+-      - name: Run smoke tests
+-        if: ${{ !inputs.github_trigger_audit_send_only && !inputs.performance_audit_only && env.SMOKE_TEST_TOKEN != '' && steps.smoke_token.outputs.skip != 'true' }}
+-        run: node node_modules/@playwright/test/cli.js test --config=tests/smoke/playwright.config.ts
+-
+-      - name: Run current-deployment performance audit only
+-        if: ${{ inputs.performance_audit && inputs.performance_audit_only && env.SMOKE_TEST_TOKEN != '' && steps.smoke_token.outputs.skip != 'true' }}
+-        run: node node_modules/@playwright/test/cli.js test --config=tests/smoke/playwright.config.ts admin-runtime-performance.spec.ts
+-
+-      - name: Upload bounded performance audit
+-        if: ${{ always() && inputs.performance_audit && steps.smoke_token.outputs.skip != 'true' }}
+-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+-        with:
+-          name: admin-runtime-performance-${{ github.run_id }}
+-          if-no-files-found: error
+-          path: .codex/tmp/smoke-test-results/**/performance/
+-          retention-days: 7
+-
+-      - name: Skip notice (no token configured)
+-        if: ${{ !inputs.github_trigger_audit_send_only && env.SMOKE_TEST_TOKEN == '' }}
+-        run: echo "⚠ Smoke tests skipped — SMOKE_TEST_TOKEN not configured in staging environment secrets"
+-
+-      - name: Send prepared signed GitHub trigger fixture (opt-in)
+-        if: ${{ inputs.github_trigger_audit && inputs.github_trigger_audit_send_only }}
+-        env:
+-          GH_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
+-          GH_APP_ID: ${{ secrets.GH_APP_ID }}
+-          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+-          GITHUB_TRIGGER_AUDIT_FIXTURE: ${{ inputs.github_trigger_audit_fixture }}
+-        run: node scripts/e2e/github-trigger-staging.mjs --phase=send
+-
+-  storage-activation:
+-    needs: lease
+-    # Primary installation only (also refused in the lease preflight).
+-    if: ${{ (inputs.lease_action == 'deploy' || inputs.lease_action == '') && inputs.activation_only && needs.lease.outputs.installation == '' }}
+-    concurrency:
+-      group: staging-apply-${{ inputs.environment || 'staging' }}
+-      cancel-in-progress: false
+-    runs-on: ubuntu-latest
+-    environment: ${{ needs.lease.outputs.credential_environment }}
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+-        with:
+-          node-version: '22'
+-      - name: Verify candidate and activate storage
+-        env:
+-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+-          RESOURCE_PREFIX: ${{ vars.RESOURCE_PREFIX }}
+-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+-          DEPLOY_ENVIRONMENT: ${{ inputs.environment || 'staging' }}
+-          EXPECTED_SHA: ${{ inputs.activation_expected_sha }}
+-          EXPECTED_VERSION: ${{ inputs.activation_expected_version }}
+-          CUTOVER_AT: ${{ inputs.activation_cutover_at }}
+-          PUBLISH_ACTIVATION: ${{ inputs.activation_publish }}
+-          VERIFY_WORKSPACE_ID: ${{ inputs.activation_verify_workspace_id }}
+-          VERIFY_RATE_IDENTITY: ${{ inputs.activation_verify_rate_identity }}
+-        run: node scripts/deploy/reliability-storage-activation.mjs
+-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+-        if: ${{ always() }}
+-        with:
+-          name: reliability-storage-activation-staging
+-          path: reliability-storage-activation.json
+-          if-no-files-found: ignore
+-
+-  agent-email-dns-audit:
+-    needs: [lease, deploy]
+-    # Primary installation only (also refused in the lease preflight).
+-    if: ${{ (inputs.lease_action == 'deploy' || inputs.lease_action == '') && inputs.agent_email_dns_audit && !inputs.dry_run && needs.lease.outputs.installation == '' }}
+-    concurrency:
+-      group: staging-apply-${{ inputs.environment || 'staging' }}
+-      cancel-in-progress: false
+-    runs-on: ubuntu-latest
+-    environment: ${{ needs.lease.outputs.credential_environment }}
+-    timeout-minutes: 5
+-    steps:
+-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+-        with:
+-          node-version: '22'
+-      - name: Verify merged SPF compatibility and restore original DNS
+-        env:
+-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+-          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+-          DEPLOY_ENVIRONMENT: ${{ inputs.environment || 'staging' }}
+-        run: node scripts/e2e/agent-email-dns-staging.mjs
+diff --git a/.github/workflows/deploy-www.yml b/.github/workflows/deploy-www.yml
+index 686692ae7..2c23cedf0 100644
+--- a/.github/workflows/deploy-www.yml
++++ b/.github/workflows/deploy-www.yml
+@@ -11,7 +11,7 @@ on:
+       - 'packages/ui/src/brand/**'
+       - 'packages/ui/package.json'
+   # Daily rebuild so build-time dates take effect without a push: a blog post's `pinnedUntil`
+-  # (which also hides the homepage security notice) expires within a day of its date.
++  # expires within a day of its date. GitHub often starts scheduled runs hours after the cron time.
+   schedule:
+     - cron: '17 4 * * *'
+   workflow_dispatch:
+@@ -43,7 +43,7 @@ jobs:
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: ${{ env.NODE_VERSION }}
+           cache: 'pnpm'
+diff --git a/.github/workflows/deploy.yml b/.github/workflows/deploy.yml
+index b3161d3b2..003e47230 100644
+--- a/.github/workflows/deploy.yml
++++ b/.github/workflows/deploy.yml
+@@ -64,7 +64,7 @@ jobs:
+       - name: Setup pnpm
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -107,7 +107,7 @@ jobs:
+       - name: Setup pnpm
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+diff --git a/.github/workflows/devcontainer-cache-experiments.yml b/.github/workflows/devcontainer-cache-experiments.yml
+index 7d869fdd4..5bb704852 100644
+--- a/.github/workflows/devcontainer-cache-experiments.yml
++++ b/.github/workflows/devcontainer-cache-experiments.yml
+@@ -51,7 +51,7 @@ jobs:
+         with:
+           version: 9.15.9
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+         with:
+           node-version: 22
+           cache: pnpm
+@@ -118,7 +118,7 @@ jobs:
+         with:
+           version: 9.15.9
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+         with:
+           node-version: 22
+           cache: pnpm
+@@ -213,7 +213,7 @@ jobs:
+         with:
+           version: 9.15.9
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+         with:
+           node-version: 22
+           cache: pnpm
+diff --git a/.github/workflows/do-wall-time.yml b/.github/workflows/do-wall-time.yml
+index 4fc6577f3..356ef9023 100644
+--- a/.github/workflows/do-wall-time.yml
++++ b/.github/workflows/do-wall-time.yml
+@@ -30,7 +30,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+diff --git a/.github/workflows/e2e-smoke.yml b/.github/workflows/e2e-smoke.yml
+index 29b1e639d..596d282e1 100644
+--- a/.github/workflows/e2e-smoke.yml
++++ b/.github/workflows/e2e-smoke.yml
+@@ -23,7 +23,7 @@ permissions:
+   contents: read
+ 
+ env:
+-  GO_VERSION: '1.26.11'
++  GO_VERSION: '1.26.12'
+ 
+ jobs:
+   vm-agent-smoke:
+@@ -44,7 +44,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -54,7 +54,7 @@ jobs:
+           go-version: ${{ env.GO_VERSION }}
+ 
+       - name: Assert Go version
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       - name: Install dependencies
+         run: pnpm install --frozen-lockfile
+diff --git a/.github/workflows/github-trigger-production-audit.yml b/.github/workflows/github-trigger-production-audit.yml
+index 48a5a4dbc..c28d6d74c 100644
+--- a/.github/workflows/github-trigger-production-audit.yml
++++ b/.github/workflows/github-trigger-production-audit.yml
+@@ -37,7 +37,7 @@ jobs:
+       - name: Setup pnpm
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+@@ -77,12 +77,13 @@ jobs:
+             exit 1
+           fi
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+       - name: Send prepared signed fixture
+         env:
+           GH_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
++          DEPLOY_CHECK_HEADER_VALUE: ${{ secrets.DEPLOY_CHECK_HEADER_VALUE }}
+           GH_APP_ID: ${{ secrets.GH_APP_ID }}
+           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+           GITHUB_TRIGGER_AUDIT_FIXTURE: ${{ inputs.github_trigger_audit_fixture }}
+diff --git a/.github/workflows/installer-artifacts.yml b/.github/workflows/installer-artifacts.yml
+index 71284e9fd..5f37f8150 100644
+--- a/.github/workflows/installer-artifacts.yml
++++ b/.github/workflows/installer-artifacts.yml
+@@ -35,9 +35,9 @@ concurrency:
+ 
+ env:
+   # Must match the Go toolchain installations pin (installer-engine.ts preflight).
+-  # Not named GO_VERSION: packages/vm-agent/Makefile embeds GO_VERSION in the
+-  # binary, and an installation builds with the Makefile's own default.
+-  GO_TOOLCHAIN_VERSION: '1.26.11'
++  # Not named GO_VERSION, for clarity: packages/vm-agent/Makefile once embedded an
++  # inherited GO_VERSION in the binary. It now reads `go env GOVERSION` only.
++  GO_TOOLCHAIN_VERSION: '1.26.12'
+ 
+ jobs:
+   publish:
+@@ -58,8 +58,6 @@ jobs:
+         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+           ref: ${{ inputs.tag || github.sha }}
+-          # resolve-vm-agent-release.sh needs real history.
+-          fetch-depth: 0
+ 
+       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+         with:
+@@ -74,7 +72,7 @@ jobs:
+           echo "version=$version" >> "$GITHUB_OUTPUT"
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: pnpm
+diff --git a/.github/workflows/installer-build-proof.yml b/.github/workflows/installer-build-proof.yml
+index c09d50c8e..06d009095 100644
+--- a/.github/workflows/installer-build-proof.yml
++++ b/.github/workflows/installer-build-proof.yml
+@@ -33,9 +33,8 @@ jobs:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+           ref: ${{ inputs.source_commit }}
+-          fetch-depth: 0
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: pnpm
+diff --git a/.github/workflows/provision-www.yml b/.github/workflows/provision-www.yml
+index 8def96cae..d7026beaf 100644
+--- a/.github/workflows/provision-www.yml
++++ b/.github/workflows/provision-www.yml
+@@ -38,7 +38,7 @@ jobs:
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: ${{ env.NODE_VERSION }}
+           # Only provision installs dependencies; caching a store that plan/apply
+diff --git a/.github/workflows/pulumi-state-repair.yml b/.github/workflows/pulumi-state-repair.yml
+index d67e00568..cbdaaa069 100644
+--- a/.github/workflows/pulumi-state-repair.yml
++++ b/.github/workflows/pulumi-state-repair.yml
+@@ -45,7 +45,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 0e4618461..088070941 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -5,17 +5,23 @@ on:
+     # Daily at 06:00 UTC
+     - cron: '0 6 * * *'
+   workflow_dispatch:
++    inputs:
++      dry_run:
++        description: 'Report the commit and tag that would be released, without creating anything'
++        required: false
++        type: boolean
++        default: false
+ 
+ permissions: {}
+ 
+ jobs:
+   release:
+-    name: Tag and release the latest production deploy
++    name: Tag and release the latest green main commit
+     if: github.repository == 'raphaeltm/simple-agent-manager'
+     runs-on: ubuntu-latest
+     permissions:
+       contents: write
+-      deployments: read
++      actions: read
+     outputs:
+       tag_name: ${{ steps.tag.outputs.tag_name }}
+       created: ${{ steps.create.outputs.created }}
+@@ -30,40 +36,101 @@ jobs:
+           git config user.name "github-actions[bot]"
+           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+ 
+-      - name: Find latest successful production deploy SHA
+-        id: deploy
++      # A release is the newest commit on main whose own CI run succeeded. It does not depend on
++      # a production deploy: installations update themselves from releases, so a release has to
++      # exist before the installation that would have proven it.
++      - name: Find the release commit
++        id: source
+         env:
+           GH_TOKEN: ${{ github.token }}
+           GH_REPOSITORY: ${{ github.repository }}
++          DRY_RUN: ${{ inputs.dry_run }}
++          # How many of the most recent successful main CI runs to consider.
++          RELEASE_CI_RUN_LOOKBACK: ${{ vars.RELEASE_CI_RUN_LOOKBACK || '30' }}
+         run: |
+-          deployments=$(gh api --paginate "repos/${GH_REPOSITORY}/deployments?environment=production&per_page=100")
+-          DEPLOY_SHA=$(
+-            jq -r '.[] | select((.payload | type) == "object" and .payload.workflow == "deploy.yml" and .payload.dry_run == false) | [.id, .sha] | @tsv' <<< "$deployments" |
+-              while IFS=$'\t' read -r deployment_id deployment_sha; do
+-                latest_state=$(gh api "repos/${GH_REPOSITORY}/deployments/${deployment_id}/statuses?per_page=1" --jq '.[0].state // empty')
+-                if [ "$latest_state" = "success" ]; then
+-                  echo "$deployment_sha"
+-                  break
+-                fi
+-              done
++          case "$RELEASE_CI_RUN_LOOKBACK" in
++            '' | *[!0-9]*)
++              echo "::error::RELEASE_CI_RUN_LOOKBACK must be a whole number from 1 to 100 (got: '$RELEASE_CI_RUN_LOOKBACK')"
++              exit 1
++              ;;
++          esac
++          if [ "$RELEASE_CI_RUN_LOOKBACK" -lt 1 ] || [ "$RELEASE_CI_RUN_LOOKBACK" -gt 100 ]; then
++            echo "::error::RELEASE_CI_RUN_LOOKBACK must be a whole number from 1 to 100 (got: '$RELEASE_CI_RUN_LOOKBACK')"
++            exit 1
++          fi
++
++          # A dispatch from another ref runs that ref's copy of this workflow.
++          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
++            echo "::error::Releases are created from main only. Dispatch from another ref with dry_run enabled."
++            exit 1
++          fi
++
++          git fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main'
++
++          candidates=$(
++            gh api "repos/${GH_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=${RELEASE_CI_RUN_LOOKBACK}" \
++              --jq '.workflow_runs[].head_sha'
+           )
+ 
+-          if [ -z "$DEPLOY_SHA" ]; then
+-            echo "No successful non-dry-run production deployment marker found. Skipping release."
++          # The API lists runs by creation time, and a re-run keeps its original place, so pick
++          # by position on main instead: the green commit closest to the tip.
++          RELEASE_SHA=""
++          closest=""
++          while IFS= read -r sha; do
++            case "$sha" in *[!0-9a-f]*) continue ;; esac
++            [ "${#sha}" -eq 40 ] || continue
++            git cat-file -e "${sha}^{commit}" 2>/dev/null || continue
++            git merge-base --is-ancestor "$sha" refs/remotes/origin/main || continue
++            behind=$(git rev-list --count "${sha}..refs/remotes/origin/main")
++            if [ -z "$closest" ] || [ "$behind" -lt "$closest" ]; then
++              closest="$behind"
++              RELEASE_SHA="$sha"
++            fi
++          done <<< "$candidates"
++
++          if [ -z "$RELEASE_SHA" ]; then
++            echo "No main commit with a successful CI run found. Skipping release."
+             echo "skip=true" >> "$GITHUB_OUTPUT"
+             exit 0
+           fi
+ 
+-          echo "sha=$DEPLOY_SHA" >> "$GITHUB_OUTPUT"
++          # Installations only update forward, so a release never repeats or precedes the last one.
++          # The last one is the newest published CalVer release: this repository also publishes
++          # toolchain and runtime pre-releases, which are not SAM releases.
++          PREVIOUS_TAG=$(
++            gh release list --repo "$GH_REPOSITORY" --limit 100 --json tagName,isDraft,isPrerelease |
++              jq -r '[.[] | select((.isDraft | not) and (.isPrerelease | not)) | .tagName
++                | select(test("^v[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}(\\.[0-9]+)?$"))][0] // empty'
++          )
++          echo "previous_tag=$PREVIOUS_TAG" >> "$GITHUB_OUTPUT"
++          if [ -n "$PREVIOUS_TAG" ]; then
++            if ! git rev-parse -q --verify "refs/tags/${PREVIOUS_TAG}^{commit}" >/dev/null; then
++              echo "::error::Release $PREVIOUS_TAG has no tag in this checkout, so a forward-only release cannot be verified."
++              exit 1
++            fi
++            PREVIOUS_SHA=$(git rev-list -n 1 "refs/tags/${PREVIOUS_TAG}")
++            if [ "$PREVIOUS_SHA" = "$RELEASE_SHA" ]; then
++              echo "Release $PREVIOUS_TAG already covers $RELEASE_SHA. Skipping."
++              echo "skip=true" >> "$GITHUB_OUTPUT"
++              exit 0
++            fi
++            if ! git merge-base --is-ancestor "$PREVIOUS_SHA" "$RELEASE_SHA"; then
++              echo "::warning::Newest green main commit $RELEASE_SHA does not contain release $PREVIOUS_TAG ($PREVIOUS_SHA). Skipping release."
++              echo "skip=true" >> "$GITHUB_OUTPUT"
++              exit 0
++            fi
++          fi
++
++          echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+           echo "skip=false" >> "$GITHUB_OUTPUT"
+-          echo "Latest deployed SHA: $DEPLOY_SHA"
++          echo "Release commit: $RELEASE_SHA ($closest behind main)"
+ 
+       - name: Determine tag name
+-        if: steps.deploy.outputs.skip != 'true'
++        if: steps.source.outputs.skip != 'true'
+         id: tag
+         env:
+           GH_TOKEN: ${{ github.token }}
+-          DEPLOY_SHA: ${{ steps.deploy.outputs.sha }}
++          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+         run: |
+           TODAY=$(date -u +%Y.%m.%d)
+           BASE_TAG="v${TODAY}"
+@@ -72,14 +139,14 @@ jobs:
+           SUFFIX=0
+           while git rev-parse "$TAG_NAME" >/dev/null 2>&1; do
+             TAG_SHA=$(git rev-list -n 1 "$TAG_NAME")
+-            if [ "$TAG_SHA" = "$DEPLOY_SHA" ]; then
++            if [ "$TAG_SHA" = "$RELEASE_SHA" ]; then
+               if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+-                echo "Release $TAG_NAME already exists for $DEPLOY_SHA. Skipping."
++                echo "Release $TAG_NAME already exists for $RELEASE_SHA. Skipping."
+                 echo "skip=true" >> "$GITHUB_OUTPUT"
+                 exit 0
+               fi
+ 
+-              echo "Tag $TAG_NAME already exists for $DEPLOY_SHA without a published release."
++              echo "Tag $TAG_NAME already exists for $RELEASE_SHA without a published release."
+               echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+               echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+               echo "skip=false" >> "$GITHUB_OUTPUT"
+@@ -95,16 +162,27 @@ jobs:
+           echo "skip=false" >> "$GITHUB_OUTPUT"
+           echo "Will create tag: $TAG_NAME"
+ 
++      - name: Report dry run
++        if: steps.source.outputs.skip != 'true' && steps.tag.outputs.skip != 'true' && inputs.dry_run == true
++        env:
++          TAG_NAME: ${{ steps.tag.outputs.tag_name }}
++          RELEASE_SHA: ${{ steps.source.outputs.sha }}
++        run: |
++          echo "Dry run: would release $RELEASE_SHA as $TAG_NAME. Nothing was created."
++          echo "Dry run: would release \`$RELEASE_SHA\` as \`$TAG_NAME\`. Nothing was created." >> "$GITHUB_STEP_SUMMARY"
++
+       - name: Create tag and release
+         id: create
+-        if: steps.deploy.outputs.skip != 'true' && steps.tag.outputs.skip != 'true'
++        if: steps.source.outputs.skip != 'true' && steps.tag.outputs.skip != 'true' && inputs.dry_run != true
+         env:
+           GH_TOKEN: ${{ github.token }}
+           GH_REPOSITORY: ${{ github.repository }}
+           GH_SERVER_URL: ${{ github.server_url }}
+           TAG_NAME: ${{ steps.tag.outputs.tag_name }}
+           TAG_EXISTS: ${{ steps.tag.outputs.tag_exists }}
+-          DEPLOY_SHA: ${{ steps.deploy.outputs.sha }}
++          RELEASE_SHA: ${{ steps.source.outputs.sha }}
++          # The newest published CalVer release, chosen by "Find the release commit".
++          PREVIOUS_TAG: ${{ steps.source.outputs.previous_tag }}
+           # GitHub rejects a release body over 125,000 characters with HTTP 422.
+           # Stay under it with headroom for the fallback text below.
+           RELEASE_NOTES_MAX_BYTES: ${{ vars.RELEASE_NOTES_MAX_BYTES || '120000' }}
+@@ -125,14 +203,11 @@ jobs:
+           fi
+ 
+           if [ "$TAG_EXISTS" != "true" ]; then
+-            git tag -a "$TAG_NAME" "$DEPLOY_SHA" -m "Release $TAG_NAME"
++            git tag -a "$TAG_NAME" "$RELEASE_SHA" -m "Release $TAG_NAME"
+             git push origin "$TAG_NAME"
+           fi
+ 
+           NOTES_FILE="${RUNNER_TEMP:-/tmp}/release-notes.md"
+-          PREVIOUS_TAG=$(
+-            gh release list --repo "$GH_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // empty'
+-          )
+ 
+           # Bound the generated notes to the previous release when there is one.
+           # Without previous_tag_name GitHub summarises the ENTIRE history, which
+@@ -141,7 +216,7 @@ jobs:
+             --method POST
+             "repos/${GH_REPOSITORY}/releases/generate-notes"
+             -f "tag_name=${TAG_NAME}"
+-            -f "target_commitish=${DEPLOY_SHA}"
++            -f "target_commitish=${RELEASE_SHA}"
+           )
+           if [ -n "$PREVIOUS_TAG" ]; then
+             generate_notes_args+=(-f "previous_tag_name=${PREVIOUS_TAG}")
+@@ -157,7 +232,7 @@ jobs:
+           if [ "$(wc -c < "$NOTES_FILE")" -gt "$RELEASE_NOTES_MAX_BYTES" ]; then
+             echo "Generated notes exceed ${RELEASE_NOTES_MAX_BYTES} bytes; substituting a changelog link."
+             {
+-              echo "Production deploy \`${DEPLOY_SHA}\`."
++              echo "Release commit \`${RELEASE_SHA}\`."
+               echo
+               echo "Generated release notes exceeded GitHub's release body limit and were omitted."
+               echo
+@@ -166,13 +241,13 @@ jobs:
+           fi
+ 
+           gh release create "$TAG_NAME" \
+-            --target "$DEPLOY_SHA" \
++            --target "$RELEASE_SHA" \
+             --verify-tag \
+             --notes-file "$NOTES_FILE" \
+             --latest=false \
+             --title "$TAG_NAME"
+ 
+-          echo "Created release $TAG_NAME at $DEPLOY_SHA"
++          echo "Created release $TAG_NAME at $RELEASE_SHA"
+           echo "created=true" >> "$GITHUB_OUTPUT"
+ 
+   # Prebuilt VM-agent binaries and container images for user-owned installations.
+diff --git a/.github/workflows/reliability-storage-activation.yml b/.github/workflows/reliability-storage-activation.yml
+index 178c99e19..918daa864 100644
+--- a/.github/workflows/reliability-storage-activation.yml
++++ b/.github/workflows/reliability-storage-activation.yml
+@@ -36,7 +36,8 @@ on:
+ permissions:
+   contents: read
+ 
+-# Shares the ordinary deployment lock; activation never cancels a deployment.
++# Production shares the production deployment lock; activation never cancels a deployment. Staging
++# deploys run through the installation service, so the staging group only serializes activations.
+ concurrency:
+   group: ${{ inputs.environment == 'production' && 'deploy-production' || 'deploy-staging' }}
+   cancel-in-progress: false
+@@ -48,7 +49,7 @@ jobs:
+     environment: ${{ inputs.environment }}
+     steps:
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+       - name: Verify live candidate and publish immutable activation
+diff --git a/.github/workflows/scheduler-lifecycle.yml b/.github/workflows/scheduler-lifecycle.yml
+index 5ecd288d8..8e8806bb2 100644
+--- a/.github/workflows/scheduler-lifecycle.yml
++++ b/.github/workflows/scheduler-lifecycle.yml
+@@ -22,7 +22,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+diff --git a/.github/workflows/selfhost-email-tests.yml b/.github/workflows/selfhost-email-tests.yml
+index 3ad624cf2..e520f92e3 100644
+--- a/.github/workflows/selfhost-email-tests.yml
++++ b/.github/workflows/selfhost-email-tests.yml
+@@ -14,7 +14,7 @@ permissions:
+   contents: read
+ 
+ env:
+-  GO_VERSION: '1.26.11'
++  GO_VERSION: '1.26.12'
+ 
+ jobs:
+   selfhost-email:
+@@ -33,7 +33,7 @@ jobs:
+           cache-dependency-path: deploy/selfhost/sam-mx/go.sum
+ 
+       - name: Assert Go version
+-        run: go version | grep -E '^go version go1\.26\.11 '
++        run: go version | grep -E '^go version go1\.26\.12 '
+ 
+       - name: Vet sam-mx
+         working-directory: deploy/selfhost/sam-mx
+@@ -45,7 +45,7 @@ jobs:
+ 
+       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+           cache: 'pnpm'
+diff --git a/.github/workflows/staging-github-trigger-audit.yml b/.github/workflows/staging-github-trigger-audit.yml
+new file mode 100644
+index 000000000..e5066ee1c
+--- /dev/null
++++ b/.github/workflows/staging-github-trigger-audit.yml
+@@ -0,0 +1,45 @@
++name: Staging GitHub trigger audit
++
++# Sends a prepared GitHub-trigger audit fixture to primary staging (sammy.party): the signed
++# webhook fixture, or a real GitHub-originated issue event (scripts/e2e/github-originated-audit.mjs).
++# Both need the staging GitHub App key or webhook secret, which exist only in the `staging`
++# Environment, so this one step stays in Actions. It deploys nothing: deploy the branch first
++# through the installation service and hold its slot while the audit runs (rule 13). Prepare and
++# verify run locally (`node scripts/e2e/github-trigger-staging.mjs --phase=prepare|verify`).
++on:
++  workflow_dispatch:
++    inputs:
++      github_trigger_audit_fixture:
++        description: 'Nonsecret prepared fixture JSON; no tokens or signatures'
++        required: true
++        type: string
++
++permissions:
++  contents: read
++
++jobs:
++  send:
++    name: Send prepared staging GitHub audit fixture
++    if: ${{ github.repository == 'raphaeltm/simple-agent-manager' }}
++    runs-on: ubuntu-latest
++    environment: staging
++    timeout-minutes: 10
++    permissions:
++      contents: read
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
++        with:
++          node-version: '22'
++      # Secrets go straight from the Environment to the script through env (rule 83).
++      - name: Send prepared fixture
++        env:
++          GH_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
++          DEPLOY_CHECK_HEADER_VALUE: ${{ secrets.DEPLOY_CHECK_HEADER_VALUE }}
++          GH_APP_ID: ${{ secrets.GH_APP_ID }}
++          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
++          GITHUB_TRIGGER_AUDIT_FIXTURE: ${{ inputs.github_trigger_audit_fixture }}
++          SMOKE_TEST_API_URL: https://api.${{ vars.BASE_DOMAIN }}
++        run: node scripts/e2e/github-trigger-staging.mjs --phase=send
+diff --git a/.github/workflows/teardown-www.yml b/.github/workflows/teardown-www.yml
+index 4fb6652c2..bf22345ee 100644
+--- a/.github/workflows/teardown-www.yml
++++ b/.github/workflows/teardown-www.yml
+@@ -27,7 +27,7 @@ jobs:
+         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: '22'
+ 
+diff --git a/.github/workflows/teardown.yml b/.github/workflows/teardown.yml
+index bc2bcec2a..aa6f8f641 100644
+--- a/.github/workflows/teardown.yml
++++ b/.github/workflows/teardown.yml
+@@ -80,7 +80,7 @@ jobs:
+         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+ 
+       - name: Setup Node.js
+-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+         with:
+           node-version: ${{ env.NODE_VERSION }}
+           cache: 'pnpm'
+-- 
+2.56.1
+
