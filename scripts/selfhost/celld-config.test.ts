@@ -193,13 +193,7 @@ describe('buildCelldConfig failure modes', () => {
   const base = (): WranglerToml => loadToml();
 
   it('fails loudly on a top-level key it has no rule for', () => {
-    for (const key of [
-      'routes',
-      'tail_consumers',
-      'env',
-      'send_email',
-      'workers_dev',
-    ]) {
+    for (const key of ['routes', 'tail_consumers', 'env', 'send_email', 'workers_dev']) {
       const source = { ...base(), [key]: [] };
       expect(() => buildCelldConfig(source, options)).toThrow(
         new RegExp(`no self-host translation: ${key}`)
