@@ -12,8 +12,8 @@
 - [x] Tail transport feedback guard with mixed-batch regression coverage
 - [x] Sample only successful request summaries; retain failed requests
 - [x] Telephony order/take tests, merge and normal deploy
-- [ ] Targeted API/tail/config tests, lint and typecheck
-- [ ] Local specialist and task-completion review
+- [x] Targeted API/tail/config tests, lint and typecheck
+- [x] Local specialist and task-completion review
 - [ ] CI, CodeRabbit request and staging verification
 - [ ] Merge and normal production deployment
 - [ ] Verify deployed settings and one-hour post-deploy rates for both services; >=80% reduction per service
@@ -25,3 +25,6 @@ Cost audit succeeds using the existing managed Cloudflare token mapped to CF_PRO
 
 ## Acceptance
 Retain all application errors/exceptions, prevent ingest feedback, pass call/order/number policy coverage, deploy via normal workflows, and measure >=80% less stored observability volume per service over a full hour. No UI changes, workflow edits or FreeSWITCH restarts.
+
+## CI compatibility follow-up
+The full CI run caught the self-host translator's fail-closed rejection of the new top-level observability section, affecting self-host packaging and hosted-git bundle tests. Added an explicit drop rule with its Cloudflare-only reason and real-config regression coverage. Hosted-git bundle tests: 2 passed. Self-host translator regression suite: 22 passed; hosted-git bundle tests: 2 passed. Independent specialist re-review PASS. Full packaging suite is running. PR Evidence failure was missing body markers, now corrected. No staging exception answer yet; normal staging failed before deployment because the fork has no configured domain. Isolated live changed-source validation passed and temporary Worker was removed (details in PR body).
