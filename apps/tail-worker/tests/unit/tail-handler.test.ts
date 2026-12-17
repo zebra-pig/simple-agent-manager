@@ -26,7 +26,7 @@ interface TraceItemFixture {
   scriptName: string;
   logs?: TraceLogFixture[];
   exceptions: [];
-  event: null;
+  event: TraceItem['event'];
   eventTimestamp: unknown;
   outcome: 'ok';
 }
@@ -50,6 +50,28 @@ describe('Tail Worker handler', () => {
       TAIL_SUBSCRIBER_CACHE_MS: '0',
     };
   });
+
+  it.each(['https://internal/api/admin/observability/logs/ingest', 'https://do-internal/ingest'])(
+    'does not forward transport errors from %s, but keeps other errors in the batch',
+    async (url) => {
+      const log = { level: 'error', message: ['transport failed'], timestamp: Date.now() };
+      const ingest = createTraceItem({
+        event: { request: { url, method: 'POST', headers: {} } },
+        logs: [log],
+      });
+      const application = createTraceItem({
+        event: { request: { url: 'https://api.example.com/ingest', method: 'POST', headers: {} } },
+        logs: [{ ...log, message: ['application failed'] }],
+      });
+      await handler.tail([ingest], env as Env);
+      expect(mockFetch).not.toHaveBeenCalled();
+      await handler.tail([ingest, application], env as Env);
+      expect(mockFetch).toHaveBeenCalledOnce();
+      const payload = JSON.parse(mockFetch.mock.calls[0]![1].body);
+      expect(payload.logs).toHaveLength(1);
+      expect(payload.logs[0].entry.message).toBe('application failed');
+    }
+  );
 
   function createTraceItem(overrides: Partial<TraceItemFixture> = {}): TraceItem {
     return {
