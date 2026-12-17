@@ -197,6 +197,8 @@ async function postActivity(
 
 describe('agent activity callback', () => {
   beforeEach(async () => {
+    // Exercise the sampled telemetry branch while checking callback contracts.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
     const { resetAcpActivityAdmissionForTests } =
       await import('../../../src/services/acp-activity-admission');
     resetAcpActivityAdmissionForTests();
@@ -225,6 +227,7 @@ describe('agent activity callback', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 

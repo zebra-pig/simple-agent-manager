@@ -38,8 +38,7 @@ const ACP_HEARTBEAT_WORKSPACE_ACTIVE_STATUSES = new Set<string>(
 type AppDb = ReturnType<typeof drizzle<typeof schema>>;
 
 type TerminalCallbackResource =
-  | { kind: 'node'; status: string }
-  | { kind: 'workspace'; workspaceId: string; status: string };
+  { kind: 'node'; status: string } | { kind: 'workspace'; workspaceId: string; status: string };
 
 /**
  * What a node-level ACP heartbeat is allowed to do. `nothing_to_refresh` is not
@@ -288,12 +287,7 @@ nodeAcpHeartbeatRoute.post(
       return await terminalResourceResponse(c, projectId, body.nodeId, verdict.resource);
     }
     if (verdict.outcome === 'nothing_to_refresh') {
-      return await nothingToRefreshResponse(
-        c,
-        projectId,
-        body.nodeId,
-        verdict.stoppingWorkspaceId
-      );
+      return await nothingToRefreshResponse(c, projectId, body.nodeId, verdict.stoppingWorkspaceId);
     }
 
     const activeNodeStatus = await loadNodeStatus(db, body.nodeId);
@@ -304,9 +298,8 @@ nodeAcpHeartbeatRoute.post(
       });
     }
 
-    let updated: number;
     try {
-      updated = await projectDataService.updateNodeHeartbeats(c.env, projectId, body.nodeId);
+      await projectDataService.updateNodeHeartbeats(c.env, projectId, body.nodeId);
     } catch (error) {
       log.error('acp_heartbeat.update_failed', {
         projectId,
@@ -316,11 +309,6 @@ nodeAcpHeartbeatRoute.post(
       });
       throw error;
     }
-    log.debug('acp_heartbeat.node_level', {
-      projectId,
-      nodeId: body.nodeId,
-      updatedSessions: updated,
-    });
     return c.body(null, 204);
   }
 );

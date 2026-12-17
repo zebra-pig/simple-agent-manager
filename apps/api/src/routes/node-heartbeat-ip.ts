@@ -42,11 +42,7 @@ type HeartbeatIpParams = {
   updatePayload: Record<string, unknown>;
 };
 
-function selectHeartbeatIp(
-  node: Node,
-  nodeId: string,
-  connectingIp: string | undefined
-): string | undefined {
+function selectHeartbeatIp(node: Node, connectingIp: string | undefined): string | undefined {
   // Tunnel-transport nodes are reached via a proxied CNAME → cloudflared, NOT a public-IP A record,
   // and their CF-Connecting-IP is the tunnel/NAT egress. Suppress ALL IP/A-record backfill for them
   // server-side (keyed on stored transport or tunnelId, NOT nodeClass — a future public-IP BYO mode still wants
@@ -63,9 +59,6 @@ function selectHeartbeatIp(
     node.nodeRole === 'deployment' &&
     node.nodeClass === 'managed' &&
     !node.ipAddress;
-  if (hasTunnelIngress && !deploymentTunnelIpBackfill) {
-    log.debug('heartbeat.ip_backfill_skipped_tunnel_node', { nodeId, action: 'skipped' });
-  }
   // Backend records are A records, so only an IPv4 egress can stand in for the node's address.
   // Dual-stack VMs (Infomaniak) heartbeat over IPv6; recording that address stored a value no A
   // record accepts and failed backend DNS on every heartbeat (fork production 2026-11-13).
@@ -146,7 +139,7 @@ export async function applyHeartbeatIp(params: HeartbeatIpParams): Promise<void>
     updatePayload.errorMessage = sql`NULL`;
   }
   const connectingIp = clientIpFromHeaders((name) => c.req.header(name)) ?? undefined;
-  const heartbeatIp = selectHeartbeatIp(node, nodeId, connectingIp);
+  const heartbeatIp = selectHeartbeatIp(node, connectingIp);
   backfillNodeIp(node, nodeId, heartbeatIp, updatePayload);
   // A tunnel's app-route IP may be recorded, but its CNAME must never get a backend A record.
   const tunnelIngress = nodeHasTunnelIngress(node);
