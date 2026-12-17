@@ -187,5 +187,9 @@ export function recordAcpActivityCallbackMetric(
   metric: AcpActivityCallbackMetric,
   _env: Env
 ): void {
+  // Successful callbacks arrive continuously. Keep every rejection/recovery;
+  // sample routine admitted/coalesced summaries without sampling request errors.
+  if ((metric.outcome === 'admitted' || metric.outcome === 'coalesced') && Math.random() >= 0.01)
+    return;
   log.info('acp_activity.telemetry', { ...metric });
 }

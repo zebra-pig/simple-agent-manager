@@ -269,7 +269,11 @@ nodeLifecycleRoutes.post('/:id/origin-ca-certificate', async (c) => {
   if (!nodeRow || nodeStatusTerminatesCallbacks(nodeRow.status)) {
     rejectTerminalNodeCallback(nodeId, nodeRow?.status, 'origin_ca_certificate');
   }
-  if (isUserOwnedNodeClass(nodeRow.nodeClass) || (nodeRow.transport === 'cloudflare-tunnel' || nodeRow.transport === 'reverse-tunnel')) {
+  if (
+    isUserOwnedNodeClass(nodeRow.nodeClass) ||
+    nodeRow.transport === 'cloudflare-tunnel' ||
+    nodeRow.transport === 'reverse-tunnel'
+  ) {
     log.error('node_origin_ca_certificate.denied_user_owned', {
       nodeId,
       nodeClass: nodeRow.nodeClass,
@@ -398,26 +402,16 @@ nodeLifecycleRoutes.post('/:id/heartbeat', jsonValidator(NodeHeartbeatSchema), a
         const projectIds = [
           ...new Set(workspaces.map((w) => w.projectId).filter(Boolean)),
         ] as string[];
-        log.debug('heartbeat.acp_sweep', {
-          nodeId,
-          workspaces: workspaces.length,
-          projects: projectIds.length,
-        });
 
         await Promise.all(
           projectIds.map(async (projectId) => {
             try {
-              const updated = await Promise.race([
+              await Promise.race([
                 projectDataService.updateNodeHeartbeats(c.env, projectId, nodeId),
                 new Promise<never>((_, reject) =>
                   setTimeout(() => reject(new Error('acp_sweep_timeout')), acpSweepTimeoutMs)
                 ),
               ]);
-              log.debug('heartbeat.acp_sweep_updated', {
-                nodeId,
-                projectId,
-                updatedSessions: updated,
-              });
             } catch (err) {
               log.warn('heartbeat.acp_session_update_failed', {
                 nodeId,

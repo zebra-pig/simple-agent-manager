@@ -63,9 +63,6 @@ function selectHeartbeatIp(
     node.nodeRole === 'deployment' &&
     node.nodeClass === 'managed' &&
     !node.ipAddress;
-  if (hasTunnelIngress && !deploymentTunnelIpBackfill) {
-    log.debug('heartbeat.ip_backfill_skipped_tunnel_node', { nodeId, action: 'skipped' });
-  }
   // Backend records are A records, so only an IPv4 egress can stand in for the node's address.
   // Dual-stack VMs (Infomaniak) heartbeat over IPv6; recording that address stored a value no A
   // record accepts and failed backend DNS on every heartbeat (fork production 2026-11-13).
