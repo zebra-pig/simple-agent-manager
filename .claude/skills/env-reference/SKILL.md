@@ -550,7 +550,7 @@ by the read-only cron-liveness check.
 - `CLI_RECEIPT_REQUEST_MAX_BYTES` — Bounded keyed-intent buffer (default: `262144` bytes)
 - `CLI_RECEIPT_RESPONSE_MAX_BYTES` — Bounded completed receipt cache (default: `65536` bytes); oversized replies leave reconciliation pending
 
-- `MAX_NODES_PER_USER` — Runtime node cap (default 20; counts running/creating/recovery managed workspace nodes, warm ones included)
+- `MAX_NODES_PER_USER` — Runtime node cap (default 30; counts running/creating/recovery managed workspace nodes, warm ones included)
 - `MAX_AGENT_SESSIONS_PER_WORKSPACE` — Runtime session cap
 - `VM_ADMISSION_CONTROL_MODE` — VM task/session admission mode for node-packing backpressure (`off`, `shadow`, `enforce`; default: `enforce`)
 - `VM_ADMISSION_LEASE_TTL_MS` — Fenced VM provisioning claim lease duration (default: `1200000`)

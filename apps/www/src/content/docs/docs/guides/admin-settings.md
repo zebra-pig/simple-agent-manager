@@ -398,7 +398,7 @@ started is never cut or repeated: if it outlives the attempt, the next attempt (
 `operations.vmProvisioningConcurrency` sets how many new VMs may be created and booting at the
 same time for one user and cloud account (default 3, range 1–20). Before this setting existed only
 one VM booted at a time, so queued tasks whose workspace fills a whole VM waited for each other's
-boots even when the node cap had room. The node cap (`MAX_NODES_PER_USER`, 20) still holds:
+boots even when the node cap had room. The node cap (`MAX_NODES_PER_USER`, 30) still holds:
 after a task wins a slot, SAM counts running nodes plus the slots won earlier that have no node yet
 (`enforceUserNodeLimitAfterLease`), and later winners wait.
 
