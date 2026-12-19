@@ -46,7 +46,7 @@ describe('provider-limit capacity sweep', () => {
     createAllSchemaTables(sqlite, schema);
     sqlite.exec(
       readFileSync(
-        new URL('../../src/db/migrations/0271_provider_limit_parked_index.sql', import.meta.url),
+        new URL('../../src/db/migrations/0273_provider_limit_parked_index.sql', import.meta.url),
         'utf8'
       )
     );
