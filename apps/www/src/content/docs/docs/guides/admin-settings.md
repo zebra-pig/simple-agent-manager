@@ -305,16 +305,32 @@ items agents file (`packages/operations/src/inbox-settings-definition.ts`).
 A question an agent asks with `request_human_input` is an inbox item, and these settings set its
 schedule (`apps/api/src/services/inbox/sweep.ts`, every five minutes):
 
-| Setting                                 | Default | Range   | What it controls                                                                     |
-| --------------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------ |
-| `inbox.questionTimeoutMinutes`          | 120     | 1–1,440 | Minutes a question stays open once its notification reached you; then the task stops |
-| `inbox.questionFirstReminderPercent`    | 25      | 0–99    | Point in that window (percent) where the push is sent again; 0 turns it off          |
-| `inbox.questionSecondReminderPercent`   | 75      | 0–99    | Point in that window (percent) where the push is sent a last time; 0 turns it off    |
-| `inbox.questionUndeliveredGraceMinutes` | 120     | 1–1,440 | Extra minutes, with the push resent, when no device confirmed the notification       |
-| `inbox.questionMaxWaitMinutes`          | 1,440   | 1–4,320 | Most minutes a question stays open even when its notification never arrived          |
+| Setting                                 | Default | Range   | What it controls                                                                      |
+| --------------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------- |
+| `inbox.questionTimeoutMinutes`          | 120     | 1–1,440 | Minutes a question stays open once its notification reached you; then the task stops  |
+| `inbox.questionFirstReminderPercent`    | 25      | 0–99    | Point in that window (percent) where the push is sent again; 0 turns it off           |
+| `inbox.questionSecondReminderPercent`   | 75      | 0–99    | Point in that window (percent) where the push is sent a last time; 0 turns it off     |
+| `inbox.questionUndeliveredGraceMinutes` | 120     | 1–1,440 | Extra minutes, with the push resent, when no device confirmed the notification        |
+| `inbox.questionMaxWaitMinutes`          | 1,440   | 1–4,320 | Most minutes a question stays open even when its notification never arrived           |
+| `inbox.openQuestionReminderMinutes`     | 180     | 0–2,880 | Minutes before a non-blocking question (no deadline) gets its push once more; 0 = off |
 
 A changed setting applies to questions asked afterwards; an open question keeps the deadline it was
 given, and its reminders follow the current percentages.
+
+## Stalled-task watch
+
+Listed under **Operations**. A task-mode task that went to sleep without finishing and without
+registering a wait (event subscription, schedule, subtask wait or inbox item) is woken with a
+continue prompt; after the wakes are used up, or when SAM's automatic check-ins already gave up,
+its owner gets one inbox item with a push notification
+(`apps/api/src/scheduled/stalled-task-watch.ts`, every five minutes).
+
+| Setting                    | Default | Range   | What it controls                                                                            |
+| -------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------- |
+| `stallWatch.quietMinutes`  | 30      | 0–1,440 | Minutes without chat activity before a sleeping, unfinished task counts as stopped; 0 = off |
+| `stallWatch.maxWakes`      | 2       | 0–10    | Continue prompts SAM sends before it files the inbox item instead                           |
+| `stallWatch.batchSize`     | 10      | 1–50    | Stopped tasks one sweep wakes or reports at most                                            |
+| `stallWatch.lookbackHours` | 48      | 1–336   | How long after it went to sleep a task is still watched                                     |
 
 ## Run receipt
 

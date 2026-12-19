@@ -274,7 +274,9 @@ describe('inbox_write ask', () => {
   it('files a non-blocking ask that never expires and does not pause the chat', async () => {
     const filed = await ask(chat1, { title: 'Prefer tabs or spaces?', blocking: false });
     const row = askRow(filed.id);
-    expect(row).toMatchObject({ blocking: 0, expires_at: null, next_escalation_at: null });
+    expect(row).toMatchObject({ blocking: 0, expires_at: null });
+    // Its single reminder (`inbox.openQuestionReminderMinutes`, default 3 h) is not a deadline.
+    expect(Number(row.next_escalation_at) - Number(row.created_at)).toBe(180 * 60_000);
     expect(edges.recordQuestionAsked).not.toHaveBeenCalled();
     // It still reaches the person.
     expect(edges.createNotification).toHaveBeenCalledOnce();

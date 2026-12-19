@@ -1,8 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-import {
-  newProviderLimitWait,
-} from '@simple-agent-manager/scheduler-core';
+import { newProviderLimitWait } from '@simple-agent-manager/scheduler-core';
 import { eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/d1';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -158,6 +156,37 @@ describe('provider admission through the TaskRunner alarm', () => {
         .get()
     ).toMatchObject({ value: expect.stringContaining('released') });
     expect(getSelectedAgentCredentialReference).toHaveBeenCalled();
+  });
+  it('releases a held dispatch before its planned retry once fresh samples show capacity', async () => {
+    const reset = Date.now() + 4 * 24 * 60 * 60_000;
+    rejected(reset);
+    const run = runner();
+    await run.runner.alarm();
+    expect(
+      fixture.sqlite.prepare("SELECT admission_state FROM tasks WHERE id='task-1'").get()
+    ).toEqual({ admission_state: 'provider_limit_waiting' });
+    // An hour later the usage probe samples the window again: it is open.
+    vi.advanceTimersByTime(60 * 60_000);
+    fixture.sqlite
+      .prepare(
+        `UPDATE credential_limit_windows SET status='allowed',resets_at=NULL,observed_at=?,updated_at=? WHERE credential_reference='cc_credentials:quota-key' AND window_type='codex.primary'`
+      )
+      .run(Date.now(), Date.now());
+    // Something wakes the runner early (the capacity sweep nudges it): it no longer re-arms the
+    // far-future retry but releases the wait and proceeds.
+    await run.runner.alarm();
+    expect(run.state().currentStep).not.toBe('node_selection');
+    expect(
+      fixture.sqlite
+        .prepare(
+          "SELECT admission_state, admission_reason, provider_limit_wait_json AS value FROM tasks WHERE id='task-1'"
+        )
+        .get()
+    ).toMatchObject({
+      admission_state: null,
+      admission_reason: null,
+      value: expect.stringContaining('released'),
+    });
   });
   it('rechecks a rejection observed after provisioning before the sole initial start', async () => {
     const run = runner('agent_session');

@@ -10,7 +10,15 @@ export function freshRuntimeWorkProgressAt(
   after = 0
 ): number | null {
   if (state.runtimeWorkState !== 'active' && state.runtimeWorkState !== 'settling') return null;
-  const fresh = [state.runtimeWorkProgressAt, state.runtimeWorkUpdatedAt].filter(
+  // `runtimeWorkUpdatedAt` is when the report arrived, and the VM agent re-reports live work
+  // every minute with an unchanged `runtimeWorkProgressAt`. Counting the receipt as progress
+  // kept a stalled turn "fresh" forever, so its hard-stall cancel never fired (a task hung for
+  // 267 minutes, 2026-12). The receipt stands in only for an agent that reports no progress clock.
+  const progress =
+    typeof state.runtimeWorkProgressAt === 'number' && state.runtimeWorkProgressAt > 0
+      ? state.runtimeWorkProgressAt
+      : state.runtimeWorkUpdatedAt;
+  const fresh = [progress].filter(
     (value): value is number =>
       typeof value === 'number' &&
       Number.isFinite(value) &&

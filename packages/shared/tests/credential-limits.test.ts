@@ -8,6 +8,7 @@ import {
   credentialLimitWindowLabel,
   credentialLimitWindowSortMinutes,
   formatCredentialLimitWindowMinutes,
+  isRejectionSupersededByFreshQuota,
   worstCredentialLimitLevel,
 } from '../src/credential-limits';
 import type {
@@ -180,5 +181,43 @@ describe('credential limit windows as of now', () => {
     expect(current.windows.map((w) => w.utilizationPercent)).toEqual([0, 81]);
     // Nothing to change returns the same object, so memoized callers stay stable.
     expect(credentialLimitSummaryAsOf(current, NOW)).toBe(current);
+  });
+});
+
+describe('isRejectionSupersededByFreshQuota', () => {
+  const window = (windowType: string, status: string, observedAt: number) => ({
+    windowType,
+    status,
+    observedAt,
+  });
+
+  it('is superseded when every quota window was sampled allowed after the rejection', () => {
+    expect(
+      isRejectionSupersededByFreshQuota(100, [
+        window('provider.prompt_rejection', 'rejected', 100),
+        window('codex.primary', 'allowed', 200),
+        window('codex.secondary', 'allowed', 150),
+      ])
+    ).toBe(true);
+  });
+
+  it('stays in force when one quota window is older than the rejection, rejected, or there is none', () => {
+    expect(
+      isRejectionSupersededByFreshQuota(100, [
+        window('codex.primary', 'allowed', 200),
+        window('codex.secondary', 'allowed', 90),
+      ])
+    ).toBe(false);
+    expect(
+      isRejectionSupersededByFreshQuota(100, [
+        window('codex.primary', 'rejected', 200),
+        window('codex.secondary', 'allowed', 200),
+      ])
+    ).toBe(false);
+    // Request-rate headers are not plan quota evidence.
+    expect(
+      isRejectionSupersededByFreshQuota(100, [window('openai.requests', 'allowed', 200)])
+    ).toBe(false);
+    expect(isRejectionSupersededByFreshQuota(100, [])).toBe(false);
   });
 });

@@ -28,7 +28,7 @@ import {
   findSimilarAsks,
 } from './inbox-agent-reads';
 import { createAsk } from './inbox-ask-create-core';
-import { questionSchedule } from './inbox-question-schedule';
+import { openQuestionReminderAt, questionSchedule } from './inbox-question-schedule';
 import { inboxObservedReplyId } from './inbox-reply-core';
 import { inboxTitle } from './inbox-rows';
 import { getInboxLimits, type InboxLimits } from './inbox-settings';
@@ -187,6 +187,9 @@ async function file(
   const now = Date.now();
   // A blocking question keeps today's window, reminders and expiry; anything else never expires.
   const schedule = item.kind === 'question' && item.blocking ? questionSchedule(limits, now) : null;
+  // A non-blocking question has no deadline but still gets one reminder while it stays open.
+  const openReminderAt =
+    item.kind === 'question' && !item.blocking ? openQuestionReminderAt(limits, now) : null;
   const created = await createAsk(
     ctx,
     {
@@ -211,7 +214,7 @@ async function file(
         ? `agent:${source.sessionId}:${item.idempotencyKey}`
         : undefined,
       expiresAt: schedule?.expiresAt,
-      nextEscalationAt: schedule?.nextEscalationAt ?? undefined,
+      nextEscalationAt: schedule?.nextEscalationAt ?? openReminderAt ?? undefined,
       maxExpiresAt: schedule?.maxExpiresAt,
     },
     now

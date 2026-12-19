@@ -37,6 +37,25 @@ interface FailureCardProps {
   isSessionCreator?: boolean;
 }
 
+/** Prefix of a failed status event whose reason carries the agent's own failure detail. */
+const PROMPT_FAILURE_REASON_PREFIX = 'Agent prompt failed: ';
+
+/**
+ * The cause the agent reported for the newest failure (`task_status_events.reason`, written by
+ * the VM-agent callback as "Agent prompt failed: <redacted detail>"); null when none was reported.
+ */
+export function reportedFailureCause(events: readonly TaskStatusEvent[]): string | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.toStatus !== 'failed') continue;
+    const reason = event.reason ?? '';
+    return reason.startsWith(PROMPT_FAILURE_REASON_PREFIX)
+      ? reason.slice(PROMPT_FAILURE_REASON_PREFIX.length).trim() || null
+      : null;
+  }
+  return null;
+}
+
 function authSettingsAction(code: FailureClassification['code']) {
   switch (code) {
     case 'model-credential-missing':
@@ -104,6 +123,7 @@ export function FailureCard({
   );
 
   const style = useMemo(() => getClassificationStyle(classification), [classification]);
+  const reportedCause = useMemo(() => reportedFailureCause(events), [events]);
   // The session can continue, but "send another message to retry" is wrong when retrying
   // cannot help (for example SAM's AI usage limit).
   const retryInSession = recoverable && classification.retryable;
@@ -252,6 +272,27 @@ export function FailureCard({
                 }}
               >
                 {taskEmbed.errorMessage}
+              </pre>
+            </div>
+          )}
+
+          {/* Cause the agent reported (redacted by the VM agent) */}
+          {reportedCause && (
+            <div className="flex flex-col gap-1" data-testid="failure-reported-cause">
+              <span className="text-[10px] font-medium text-fg-muted uppercase">
+                Reported cause
+              </span>
+              <pre
+                className="text-[11px] font-mono m-0 p-2 rounded-md break-words whitespace-pre-wrap leading-snug"
+                style={{
+                  overflowWrap: 'anywhere',
+                  backgroundColor:
+                    'color-mix(in srgb, var(--sam-color-bg-canvas) 60%, transparent)',
+                  color: 'var(--sam-color-fg-secondary)',
+                  border: '1px solid var(--sam-form-border)',
+                }}
+              >
+                {reportedCause}
               </pre>
             </div>
           )}

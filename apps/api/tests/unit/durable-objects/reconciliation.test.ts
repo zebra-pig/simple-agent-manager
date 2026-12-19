@@ -852,8 +852,8 @@ describe('Task Reconciliation Module', () => {
       expect(candidates[0].promptAgeMs).toBe(THIRTY_MINUTES + 1000);
     });
 
-    it('marks prompts beyond the hard threshold for cancellation', async () => {
-      setupTaskSession({ lastActivityAt: now - FIVE_MINUTES - 1000 });
+    it('marks a long prompt that has been silent past the soft stall for cancellation', async () => {
+      setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
       setSessionActivity({ promptStartedAt: now - TWO_HOURS - 1000 });
 
       const candidates = await getReconciliationCandidates(sql, {
@@ -884,6 +884,176 @@ describe('Task Reconciliation Module', () => {
       } as ProjectDataEnv);
 
       expect(candidates[0]?.action).toBe('observe_prompt');
+    });
+
+    describe('a finished turn that is waiting on something gets no check-in (2026-12 false positives)', () => {
+      const env = () =>
+        ({
+          ...envWithRows({ 'task-1': { task_mode: 'task', status: 'in_progress' } }),
+          TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS: String(THIRTY_MINUTES),
+          TASK_RECONCILIATION_PROMPT_HARD_STALL_MS: String(TWO_HOURS),
+        }) as ProjectDataEnv;
+
+      it('control: an idle finished turn with nothing registered gets the check-in', async () => {
+        setupTaskSession({ lastActivityAt: now - 10 * 60 * 1000 });
+        setSessionActivity({ activity: 'idle', activityAt: now - 10 * 60 * 1000 });
+
+        expect((await getReconciliationCandidates(sql, env()))[0]?.action).toBe('checkin');
+      });
+
+      it('an active CI event subscription for the chat is waiting, not stalled', async () => {
+        setupTaskSession({ lastActivityAt: now - 10 * 60 * 1000 });
+        setSessionActivity({ activity: 'idle', activityAt: now - 10 * 60 * 1000 });
+        db.prepare(
+          `INSERT INTO project_event_subscriptions (id, project_id, owner_type, owner_id,
+             idempotency_key, idempotency_fingerprint, filter_json, filter_fingerprint,
+             match_key_count, requested_delivery, resolved_delivery, target_session_id,
+             lifecycle_state, created_at, updated_at, expires_at)
+           VALUES ('sub-ci', 'project-1', 'agent', 'agent-1', 'k', 'f', '{}', 'ff', 1,
+             'runtime_steer', 'runtime_steer', 'session-1', 'active', ?, ?, ?)`
+        ).run(now - 12 * 60 * 1000, now - 12 * 60 * 1000, now + 60 * 60 * 1000);
+
+        expect(await getReconciliationCandidates(sql, env())).toEqual([]);
+      });
+
+      it('a pending wake-up schedule for the chat is waiting, not stalled', async () => {
+        setupTaskSession({ lastActivityAt: now - 10 * 60 * 1000 });
+        setSessionActivity({ activity: 'idle', activityAt: now - 10 * 60 * 1000 });
+        db.prepare(
+          `INSERT INTO project_schedules (id, project_id, creator_user_id, creator_chat_session_id,
+             target_session_id, action_json, fingerprint, state, due_at, display_timezone,
+             expires_at, version, idempotency_key, created_at, updated_at)
+           VALUES ('sch-ci', 'project-1', 'user-1', 'session-1', 'session-1', '{}', 'f',
+             'pending', ?, 'UTC', ?, 1, 'k', ?, ?)`
+        ).run(
+          now + 20 * 60 * 1000,
+          now + 80 * 60 * 1000,
+          now - 12 * 60 * 1000,
+          now - 12 * 60 * 1000
+        );
+
+        expect(await getReconciliationCandidates(sql, env())).toEqual([]);
+      });
+
+      it('background work left running after the turn (a CI watch loop) waits up to the active-work ceiling', async () => {
+        setupTaskSession({ lastActivityAt: now - 10 * 60 * 1000 });
+        setSessionActivity({ activity: 'idle', activityAt: now - 10 * 60 * 1000 });
+        db.prepare(
+          `UPDATE session_state SET runtime_work_state = 'active', runtime_work_progress_at = ?
+            WHERE session_id = 'acp-1'`
+        ).run(now - 10 * 60 * 1000);
+        expect(await getReconciliationCandidates(sql, env())).toEqual([]);
+
+        // Past the ceiling the background work no longer holds it off.
+        db.prepare(`DELETE FROM do_meta`).run();
+        setSessionActivity({ activity: 'idle', activityAt: now - TWO_HOURS - 1000 });
+        db.prepare(
+          `UPDATE session_state SET runtime_work_state = 'active' WHERE session_id = 'acp-1'`
+        ).run();
+        expect((await getReconciliationCandidates(sql, env()))[0]?.action).toBe('checkin');
+      });
+    });
+
+    describe('silence-based stall of an open turn (2026-12 silent hangs)', () => {
+      const env = () =>
+        ({
+          ...envWithRows({ 'task-1': { task_mode: 'task', status: 'in_progress' } }),
+          TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS: String(THIRTY_MINUTES),
+          TASK_RECONCILIATION_PROMPT_HARD_STALL_MS: String(TWO_HOURS),
+        }) as ProjectDataEnv;
+
+      function toolRow(
+        status: string,
+        createdAt: number,
+        id = `tool-${status}-${createdAt}`,
+        toolCallId = 'call-1'
+      ) {
+        db.prepare(
+          `INSERT INTO chat_messages (id, session_id, role, content, tool_metadata, created_at)
+           VALUES (?, 'session-1', 'tool', '(tool call)', ?, ?)`
+        ).run(id, JSON.stringify({ toolCallId, status }), createdAt);
+      }
+
+      it('a long tool call stays in flight when a parallel short call finished after it', async () => {
+        setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
+        setSessionActivity({ promptStartedAt: now - 50 * 60 * 1000 });
+        toolRow('in_progress', now - 45 * 60 * 1000, 'build', 'call-build');
+        toolRow('pending', now - 44 * 60 * 1000, 'read-start', 'call-read');
+        toolRow('completed', now - 44 * 60 * 1000 + 500, 'read-done', 'call-read');
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'observe_prompt' });
+      });
+
+      it('cancels a turn silent for the soft stall with nothing in flight, not two hours later', async () => {
+        setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
+        setSessionActivity({ promptStartedAt: now - 45 * 60 * 1000 });
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'cancel_prompt' });
+      });
+
+      it('observes a turn silent for the soft stall while a tool call is still open (long build)', async () => {
+        setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
+        setSessionActivity({ promptStartedAt: now - 45 * 60 * 1000 });
+        toolRow('in_progress', now - 40 * 60 * 1000);
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({
+          action: 'observe_prompt',
+          stallDeadlineAt: now - THIRTY_MINUTES - 1000 + TWO_HOURS,
+        });
+      });
+
+      it('a completed last tool call is not work in flight', async () => {
+        setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
+        setSessionActivity({ promptStartedAt: now - 45 * 60 * 1000 });
+        toolRow('in_progress', now - 40 * 60 * 1000, 'a');
+        toolRow('completed', now - 35 * 60 * 1000, 'b');
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'cancel_prompt' });
+      });
+
+      it('cancels an open tool call silent past the active-work ceiling', async () => {
+        setupTaskSession({ lastActivityAt: now - TWO_HOURS - 1000 });
+        setSessionActivity({ promptStartedAt: now - TWO_HOURS - 60_000 });
+        toolRow('in_progress', now - TWO_HOURS - 30_000);
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'cancel_prompt' });
+      });
+
+      it('a heartbeat re-report of unchanged work is not progress (receipt clock ignored)', async () => {
+        setupTaskSession({ lastActivityAt: now - TWO_HOURS - 1000 });
+        setSessionActivity({ promptStartedAt: now - TWO_HOURS - 60_000 });
+        // The VM re-reports live harness work every minute with the same progress time.
+        db.prepare(
+          `UPDATE session_state SET runtime_work_state = 'active',
+            runtime_work_progress_at = ?, runtime_work_updated_at = ? WHERE session_id = 'acp-1'`
+        ).run(now - TWO_HOURS - 30_000, now - 30_000);
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'cancel_prompt' });
+      });
+
+      it('a person opening the stuck chat (terminal token) does not reset the silence clock', async () => {
+        setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
+        setSessionActivity({ promptStartedAt: now - 45 * 60 * 1000 });
+        db.prepare(
+          `UPDATE workspace_activity SET last_terminal_activity_at = ? WHERE workspace_id = 'ws-1'`
+        ).run(now - 6 * 60 * 1000);
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'cancel_prompt' });
+      });
     });
 
     // REGRESSION (rule 50): session_state.activity_at has INTEGER affinity but
@@ -1078,6 +1248,12 @@ describe('Task Reconciliation Module', () => {
         lastActivityAt: promptStartedAt,
       });
       setSessionActivity({ acpSessionId, activityAt: promptStartedAt, promptStartedAt });
+      // A tool call is in flight (the incident's long command), so the silent turn is observed
+      // under the active-work ceiling rather than cancelled at the soft stall.
+      db.prepare(
+        `UPDATE session_state SET runtime_work_state = 'active',
+          runtime_work_progress_at = ? WHERE session_id = ?`
+      ).run(promptStartedAt, acpSessionId);
       setAcpHeartbeat(acpSessionId, nodeHeartbeatAt);
 
       const taskRows = {
@@ -1197,6 +1373,12 @@ describe('Task Reconciliation Module', () => {
         lastActivityAt: promptStartedAt,
       });
       setSessionActivity({ acpSessionId, activityAt: promptStartedAt, promptStartedAt });
+      // A tool call is in flight (the incident's long command), so the silent turn is observed
+      // under the active-work ceiling rather than cancelled at the soft stall.
+      db.prepare(
+        `UPDATE session_state SET runtime_work_state = 'active',
+          runtime_work_progress_at = ? WHERE session_id = ?`
+      ).run(promptStartedAt, acpSessionId);
       const taskRows = {
         [taskId]: {
           task_mode: 'task',
@@ -1718,6 +1900,7 @@ describe('Task Reconciliation Module', () => {
         workspaceId: 'cancel-ws',
         taskId: 'cancel-task',
         acpSessionId: 'cancel-acp',
+        lastActivityAt: now - THIRTY_MINUTES - 1000,
       });
       setSessionActivity({
         acpSessionId: 'cancel-acp',
@@ -1933,6 +2116,7 @@ describe('Task Reconciliation Module', () => {
           workspaceId: `ws-${i}`,
           taskId: `task-${i}`,
           acpSessionId: `acp-${i}`,
+          lastActivityAt: now - THIRTY_MINUTES - 1000,
         });
         setSessionActivity({ acpSessionId: `acp-${i}`, promptStartedAt: now - TWO_HOURS - 1000 });
         taskRows[`task-${i}`] = { task_mode: 'task', status: 'in_progress' };
@@ -1996,7 +2180,7 @@ describe('Task Reconciliation Module', () => {
     it('requests prompt cancellation before creating any check-in marker for hard-stalled prompts', async () => {
       const { cancelAgentSessionOnNode, sendPromptToAgentOnNode } =
         await import('../../../src/services/node-agent');
-      setupTaskSession({ lastActivityAt: now - FIVE_MINUTES - 1000 });
+      setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
       setSessionActivity({ promptStartedAt: now - TWO_HOURS - 1000 });
       const env = {
         ...envWithRows(
@@ -2042,7 +2226,7 @@ describe('Task Reconciliation Module', () => {
       const { cancelAgentSessionOnNode, sendPromptToAgentOnNode } =
         await import('../../../src/services/node-agent');
       vi.mocked(cancelAgentSessionOnNode).mockResolvedValue({ success: false, status: 503 });
-      setupTaskSession();
+      setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
       setSessionActivity({ promptStartedAt: now - TWO_HOURS - 1000 });
       const env = {
         ...envWithRows(
@@ -2099,7 +2283,7 @@ describe('Task Reconciliation Module', () => {
       const { cancelAgentSessionOnNode, sendPromptToAgentOnNode } =
         await import('../../../src/services/node-agent');
       vi.mocked(cancelAgentSessionOnNode).mockResolvedValueOnce({ success: false, status: 409 });
-      setupTaskSession({ lastActivityAt: now - FIVE_MINUTES - 1000 });
+      setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
       setSessionActivity({ promptStartedAt: now - TWO_HOURS - 1000 });
       const env = {
         ...envWithRows(
@@ -2252,9 +2436,9 @@ describe('Task Reconciliation Module', () => {
       expect(time).toBe(now - 10 * 60 * 1000 + THIRTY_MINUTES);
     });
 
-    it('schedules observed prompt-in-flight sessions at the hard threshold', () => {
-      setupTaskSession({ lastActivityAt: now - 40 * 60 * 1000 });
-      setSessionActivity({ promptStartedAt: now - 40 * 60 * 1000 });
+    it('schedules an open turn once it is idle and as old as the soft stall', () => {
+      setupTaskSession({ lastActivityAt: now - 20 * 60 * 1000 });
+      setSessionActivity({ promptStartedAt: now - 20 * 60 * 1000 });
       const env = {
         DATABASE: createMockD1(),
         TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS: String(THIRTY_MINUTES),
@@ -2263,7 +2447,7 @@ describe('Task Reconciliation Module', () => {
 
       const time = computeReconciliationAlarmTime(sql, env);
 
-      expect(time).toBe(now - 40 * 60 * 1000 + TWO_HOURS);
+      expect(time).toBe(now - 20 * 60 * 1000 + THIRTY_MINUTES);
     });
   });
 
