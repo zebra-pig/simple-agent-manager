@@ -70,3 +70,18 @@ func TestTaskCallbackRequestErrorDetailOmitsData(t *testing.T) {
 		t.Fatalf("errorDetail = %q", detail)
 	}
 }
+
+func TestTaskCallbackMarksAgentStartFailureFatal(t *testing.T) {
+	t.Parallel()
+
+	// A start failure is reported with stopReason "error", but there is no agent
+	// session to continue, so it must never be offered for a transient retry.
+	startErr := &agentStartFailure{err: fmt.Errorf("Agent failed to start for task-driven session: agent status is error: %w", errors.New("credential fetch timed out: 503"))}
+	body := runTaskCompletionCallback(t, config.TaskModeTask, "error", startErr)
+	if body["promptFailureFatal"] != true {
+		t.Fatalf("promptFailureFatal = %v, want true", body["promptFailureFatal"])
+	}
+	if detail, _ := body["errorDetail"].(string); !strings.Contains(detail, "credential fetch timed out") {
+		t.Fatalf("errorDetail = %q", detail)
+	}
+}

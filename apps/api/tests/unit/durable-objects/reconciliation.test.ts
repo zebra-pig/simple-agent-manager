@@ -894,12 +894,29 @@ describe('Task Reconciliation Module', () => {
           TASK_RECONCILIATION_PROMPT_HARD_STALL_MS: String(TWO_HOURS),
         }) as ProjectDataEnv;
 
-      function toolRow(status: string, createdAt: number, id = `tool-${status}-${createdAt}`) {
+      function toolRow(
+        status: string,
+        createdAt: number,
+        id = `tool-${status}-${createdAt}`,
+        toolCallId = 'call-1'
+      ) {
         db.prepare(
           `INSERT INTO chat_messages (id, session_id, role, content, tool_metadata, created_at)
            VALUES (?, 'session-1', 'tool', '(tool call)', ?, ?)`
-        ).run(id, JSON.stringify({ toolCallId: 'call-1', status }), createdAt);
+        ).run(id, JSON.stringify({ toolCallId, status }), createdAt);
       }
+
+      it('a long tool call stays in flight when a parallel short call finished after it', async () => {
+        setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });
+        setSessionActivity({ promptStartedAt: now - 50 * 60 * 1000 });
+        toolRow('in_progress', now - 45 * 60 * 1000, 'build', 'call-build');
+        toolRow('pending', now - 44 * 60 * 1000, 'read-start', 'call-read');
+        toolRow('completed', now - 44 * 60 * 1000 + 500, 'read-done', 'call-read');
+
+        const candidates = await getReconciliationCandidates(sql, env());
+
+        expect(candidates[0]).toMatchObject({ action: 'observe_prompt' });
+      });
 
       it('cancels a turn silent for the soft stall with nothing in flight, not two hours later', async () => {
         setupTaskSession({ lastActivityAt: now - THIRTY_MINUTES - 1000 });

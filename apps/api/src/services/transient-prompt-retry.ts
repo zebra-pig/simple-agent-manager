@@ -91,11 +91,10 @@ export async function queueTransientPromptRetry(
     });
     if (accepted.transcriptInserted) return 'queued';
     // The delivery id was used before. While it is still waiting to be delivered this report is
-    // a repeat of the failure that queued it; once delivered, the task has had its retry.
+    // a repeat of the failure that queued it. Once it is being delivered (or was), a new failure
+    // is the retry's own: the task has had its one retry and fails as before.
     const state = accepted.message.deliveryState;
-    return state === 'queued' || state === 'retry_wait' || state === 'delivering'
-      ? 'pending'
-      : 'unavailable';
+    return state === 'queued' || state === 'retry_wait' ? 'pending' : 'unavailable';
   } catch (error) {
     log.error('task.transient_retry_queue_failed', {
       projectId: input.projectId,

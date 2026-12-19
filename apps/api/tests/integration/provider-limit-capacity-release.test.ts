@@ -62,7 +62,13 @@ describe('provider-limit capacity sweep', () => {
 
   function park(
     id: string,
-    input: { status: string; phase?: 'waiting' | 'blocked'; reason?: string; resetsAt?: number }
+    input: {
+      status: string;
+      phase?: 'waiting' | 'blocked';
+      reason?: string;
+      resetsAt?: number;
+      automaticResumes?: number;
+    }
   ) {
     const base = newProviderLimitWait({
       taskId: id,
@@ -77,6 +83,7 @@ describe('provider-limit capacity sweep', () => {
       ...base,
       phase: input.phase ?? 'waiting',
       ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.automaticResumes ? { automaticResumes: input.automaticResumes } : {}),
     };
     sqlite
       .prepare(
@@ -155,6 +162,22 @@ describe('provider-limit capacity sweep', () => {
     expect(after.wait?.phase).toBe('released');
     // Not an owner Resume: admission still blocks for review if the credential changed.
     expect(after.wait?.scheduleKey).toMatch(/^provider-limit:sleeper:capacity:/);
+  });
+
+  it('keeps the wait budget on an automatic resume and stops after the cap, leaving it to the person', async () => {
+    park('refusing', { status: 'sleeping', automaticResumes: 2 });
+    sample('codex.primary', 'allowed', NOW - 60_000);
+    sample('codex.secondary', 'allowed', NOW - 60_000);
+    await releaseProviderLimitWaitsWithCapacity(env, NOW);
+    const after = task('refusing');
+    expect(after.wait).toMatchObject({ phase: 'released', attempts: 1, automaticResumes: 3 });
+
+    park('capped', { status: 'sleeping', automaticResumes: 3 });
+    edges.ensureSessionRecovery.mockClear();
+    const stats = await releaseProviderLimitWaitsWithCapacity(env, NOW);
+    expect(stats.resumed).toBe(0);
+    expect(edges.ensureSessionRecovery).not.toHaveBeenCalled();
+    expect(task('capped')).toMatchObject({ admission_state: 'provider_limit_waiting' });
   });
 
   it('nudges a dispatch held at admission instead of waking it', async () => {

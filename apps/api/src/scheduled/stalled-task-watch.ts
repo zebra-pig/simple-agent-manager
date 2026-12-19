@@ -16,7 +16,8 @@
  * check-ins already gave up, its owner gets one inbox item with a push. The item closes when the
  * task leaves `sleeping`.
  *
- * Budget (rule 47): one indexed read of at most `4 × stallWatch.batchSize` sleeping tasks, one
+ * Budget (rule 47): one read over a partial index (migration 0274) returning a random sample of
+ * at most `4 × stallWatch.batchSize` sleeping task-mode tasks, one
  * ProjectData call per row, at most `stallWatch.batchSize` wakes or reports, then one UPDATE for
  * the closes. Settings: `stallWatch.*` (`admin-settings-stall-watch-definitions.ts`).
  */
@@ -65,8 +66,9 @@ export function stallContinuePrompt(quietMinutes: number): string {
   ].join('\n');
 }
 
-export function stallContinueDeliveryId(taskId: string, attempt: number): string {
-  return `stall-continue-${taskId}-${attempt}`;
+/** One id per wake ever (`sequence` never resets), so every wake queues a new prompt. */
+export function stallContinueDeliveryId(taskId: string, sequence: number): string {
+  return `stall-continue-${taskId}-${sequence}`;
 }
 
 interface CandidateRow {
@@ -89,17 +91,13 @@ export interface StallWatchStats {
 async function wake(
   env: Env,
   row: CandidateRow,
-  attempt: number,
+  sequence: number,
   config: StallWatchConfig
 ): Promise<boolean> {
   const delivery = resolveDurableExecutionConfig(env);
-  if (!delivery.deliveryEnabled) {
-    log.warn('stall_watch.delivery_disabled', { taskId: row.id, projectId: row.project_id });
-    return false;
-  }
   const prompt = stallContinuePrompt(config.quietMinutes);
-  await projectDataService.acceptPromptDelivery(env, row.project_id, {
-    deliveryId: stallContinueDeliveryId(row.id, attempt),
+  const accepted = await projectDataService.acceptPromptDelivery(env, row.project_id, {
+    deliveryId: stallContinueDeliveryId(row.id, sequence),
     targetSessionId: row.chat_session_id,
     displayContent: prompt,
     deliveryContent: prompt,
@@ -110,10 +108,11 @@ async function wake(
     // SAM's own "continue" prompt to a task's chat: guarded to a live task that owns the chat,
     // and allowed to wake a sleeping one (`prompt-delivery-source-guards.ts`).
     sourceKind: 'checkpoint_continuation',
-    metadata: { stallWatchAttempt: attempt },
+    metadata: { stallWatchSequence: sequence },
     ttlMs: delivery.ttlMs,
   });
-  return true;
+  // A reused id returns the old row and queues nothing: that is not a wake.
+  return accepted.transcriptInserted;
 }
 
 async function report(
@@ -175,6 +174,8 @@ export async function runStalledTaskWatch(env: Env, now = Date.now()): Promise<S
     closed: 0,
   };
   const config = await stallWatchConfig(env);
+  // Without durable delivery a wake cannot reach the agent: report straight away instead.
+  const deliveryEnabled = resolveDurableExecutionConfig(env).deliveryEnabled;
   if (config.quietMinutes > 0) {
     const sleptBefore = new Date(now - SETTLE_MS).toISOString();
     const sleptAfter = new Date(now - config.lookbackHours * 60 * MINUTE_MS).toISOString();
@@ -185,18 +186,24 @@ export async function runStalledTaskWatch(env: Env, now = Date.now()): Promise<S
           AND t.updated_at <= ? AND t.updated_at > ?
           -- A provider usage limit holds it; the limit's own wait wakes it.
           AND COALESCE(t.admission_state, '') NOT LIKE 'provider_limit%'
-          -- Waiting on a person: an open question, review or human task from its chat.
+          -- Waiting on a person: an open question, review or human task from its chat (ASK_KINDS),
+          -- or a secret it asked for.
           AND NOT EXISTS (SELECT 1 FROM asks a
             WHERE a.project_id = t.project_id AND a.source_session_id = t.chat_session_id
-              AND a.status = 'open' AND a.kind IN ('question', 'review', 'assign'))
+              AND a.status = 'open' AND a.kind IN ('question', 'review', 'task'))
+          AND NOT EXISTS (SELECT 1 FROM runtime_secret_requests r
+            WHERE r.requesting_chat_session_id = t.chat_session_id AND r.status = 'pending'
+              AND r.expires_at > ?)
           -- Waiting on its subtasks, whose completion wakes it.
           AND NOT EXISTS (SELECT 1 FROM tasks c
             WHERE c.parent_task_id = t.id
               AND c.status NOT IN ('completed', 'failed', 'cancelled'))
-        ORDER BY t.updated_at DESC, t.id DESC
+        -- A random sample over the partial index (migration 0274): tasks that keep waiting never
+        -- hold the same slots, so every sleeping task is looked at within a few ticks.
+        ORDER BY RANDOM()
         LIMIT ?`
     )
-      .bind(sleptBefore, sleptAfter, config.batchSize * 4)
+      .bind(sleptBefore, sleptAfter, now, config.batchSize * 4)
       .all<CandidateRow>();
     const quietMs = config.quietMinutes * MINUTE_MS;
     for (const row of rows.results ?? []) {
@@ -208,19 +215,30 @@ export async function runStalledTaskWatch(env: Env, now = Date.now()): Promise<S
           taskId: row.id,
           now,
           quietMs,
-          maxWakes: config.maxWakes,
+          maxWakes: deliveryEnabled ? config.maxWakes : 0,
         });
         if (decision.decision === 'wake') {
-          if (await wake(env, row, decision.attempt, config)) stats.woken += 1;
-          log.info('stall_watch.woken', {
+          const queued = await wake(env, row, decision.sequence, config);
+          if (queued) stats.woken += 1;
+          log.info(queued ? 'stall_watch.woken' : 'stall_watch.wake_not_queued', {
             taskId: row.id,
             projectId: row.project_id,
             sessionId: row.chat_session_id,
             attempt: decision.attempt,
+            sequence: decision.sequence,
             lastMessageAt: decision.lastMessageAt,
           });
         } else if (decision.decision === 'report') {
-          if (await report(env, row, decision.reason, decision.wakes, config)) stats.reported += 1;
+          if (await report(env, row, decision.reason, decision.wakes, config)) {
+            stats.reported += 1;
+          } else {
+            // Not filed (logged by the filing service): let the next tick report it again.
+            await projectDataService.releaseStalledTaskReport(env, row.project_id, {
+              sessionId: row.chat_session_id,
+              taskId: row.id,
+              reportedAt: decision.reportedAt,
+            });
+          }
           log.warn('stall_watch.reported', {
             taskId: row.id,
             projectId: row.project_id,

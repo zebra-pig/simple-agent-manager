@@ -1528,6 +1528,7 @@ func (s *Server) startAgentWithPromptObserved(host *acp.SessionHost, workspaceID
 				// exit) so the task records why, not only the resulting status.
 				promptErr = fmt.Errorf("%s: agent status is %s: %w", errMsg, host.Status(), selectErr)
 			}
+			promptErr = &agentStartFailure{err: promptErr}
 			if cb := host.OnPromptCompleteCallback(); cb != nil {
 				cb("error", promptErr)
 			}

@@ -3631,6 +3631,16 @@ export async function claimStalledTaskWake(
   return stub.claimStalledTaskWake(input);
 }
 
+/** Stalled-task watch: forget a claimed report whose inbox item could not be filed. */
+export async function releaseStalledTaskReport(
+  env: Env,
+  projectId: string,
+  input: Parameters<ProjectData['releaseStalledTaskReport']>[0]
+): Promise<boolean> {
+  const stub = await getStub(env, projectId);
+  return stub.releaseStalledTaskReport(input);
+}
+
 /** The task outcome of an expired question held in D1 `asks` (inbox slice G). */
 export async function expireQuestionAsk(
   env: Env,

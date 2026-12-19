@@ -16,6 +16,8 @@
  * (`reconciliation-episode.ts` paused the episode), it is reported once so the cron files one
  * inbox item for the person.
  */
+import * as v from 'valibot';
+
 import { readReconciliationEpisode } from './reconciliation-episode';
 
 export const STALL_WATCH_META_PREFIX = 'stallWatch:';
@@ -31,12 +33,21 @@ export interface StalledTaskWakeInput {
 }
 
 export type StalledTaskWakeDecision =
-  | { decision: 'wake'; attempt: number; lastMessageAt: number | null }
+  | {
+      decision: 'wake';
+      /** Wakes in the current budget (1 = first). */
+      attempt: number;
+      /** Every wake of this task ever, never reset: the continue prompt's delivery id uses it. */
+      sequence: number;
+      lastMessageAt: number | null;
+    }
   | {
       decision: 'report';
       reason: 'wakes_exhausted' | 'checkins_paused';
       wakes: number;
       lastMessageAt: number | null;
+      /** Pass back to `releaseStalledTaskReport` when the item could not be filed. */
+      reportedAt: number;
     }
   | { decision: 'skip'; reason: StalledTaskSkipReason };
 
@@ -52,29 +63,29 @@ export type StalledTaskSkipReason =
 interface WatchState {
   taskId: string;
   wakes: number;
+  /** All wakes of this task, never reset; keeps each continue prompt's delivery id new. */
+  sequence: number;
   lastWakeAt: number | null;
   reportedAt: number | null;
 }
+
+const WatchStateSchema = v.object({
+  taskId: v.string(),
+  wakes: v.pipe(v.number(), v.integer(), v.minValue(0)),
+  sequence: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0)), 0),
+  lastWakeAt: v.nullable(v.number()),
+  reportedAt: v.nullable(v.number()),
+});
 
 function readState(sql: SqlStorage, sessionId: string, taskId: string): WatchState {
   const row = sql
     .exec('SELECT value FROM do_meta WHERE key = ?', STALL_WATCH_META_PREFIX + sessionId)
     .toArray()[0];
-  const fresh: WatchState = { taskId, wakes: 0, lastWakeAt: null, reportedAt: null };
+  const fresh: WatchState = { taskId, wakes: 0, sequence: 0, lastWakeAt: null, reportedAt: null };
   if (typeof row?.value !== 'string') return fresh;
   try {
-    const value = JSON.parse(row.value) as unknown;
-    if (typeof value !== 'object' || value === null) return fresh;
-    const parsed = value as Record<string, unknown>;
-    if (parsed.taskId !== taskId) return fresh;
-    const num = (value: unknown) =>
-      typeof value === 'number' && Number.isFinite(value) ? value : null;
-    return {
-      taskId,
-      wakes: Math.max(0, num(parsed.wakes) ?? 0),
-      lastWakeAt: num(parsed.lastWakeAt),
-      reportedAt: num(parsed.reportedAt),
-    };
+    const parsed = v.safeParse(WatchStateSchema, JSON.parse(row.value));
+    return parsed.success && parsed.output.taskId === taskId ? parsed.output : fresh;
   } catch {
     return fresh;
   }
@@ -168,7 +179,7 @@ export function claimStalledTaskWake(
   let state = readState(sql, input.sessionId, input.taskId);
   // Someone stepped in after the report (the chat has newer messages): start a fresh budget.
   if (state.reportedAt !== null && lastAt !== null && lastAt > state.reportedAt) {
-    state = { taskId: input.taskId, wakes: 0, lastWakeAt: null, reportedAt: null };
+    state = { ...state, wakes: 0, lastWakeAt: null, reportedAt: null };
   }
   if (state.lastWakeAt !== null && input.now - state.lastWakeAt < input.quietMs) {
     return { decision: 'skip', reason: 'recent_wake' };
@@ -186,10 +197,26 @@ export function claimStalledTaskWake(
       reason: paused ? 'checkins_paused' : 'wakes_exhausted',
       wakes: state.wakes,
       lastMessageAt: lastAt,
+      reportedAt: input.now,
     };
   }
 
   const attempt = state.wakes + 1;
-  writeState(sql, input.sessionId, { ...state, wakes: attempt, lastWakeAt: input.now });
-  return { decision: 'wake', attempt, lastMessageAt: lastAt };
+  const sequence = state.sequence + 1;
+  writeState(sql, input.sessionId, { ...state, wakes: attempt, sequence, lastWakeAt: input.now });
+  return { decision: 'wake', attempt, sequence, lastMessageAt: lastAt };
+}
+
+/**
+ * The report could not be filed (D1 unavailable): forget it, so the next tick reports again
+ * instead of answering `already_reported` forever. Only the claim it was given is released.
+ */
+export function releaseStalledTaskReport(
+  sql: SqlStorage,
+  input: { sessionId: string; taskId: string; reportedAt: number }
+): boolean {
+  const state = readState(sql, input.sessionId, input.taskId);
+  if (state.reportedAt !== input.reportedAt) return false;
+  writeState(sql, input.sessionId, { ...state, reportedAt: null });
+  return true;
 }

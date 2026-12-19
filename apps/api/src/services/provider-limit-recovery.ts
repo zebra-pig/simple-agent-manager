@@ -162,7 +162,10 @@ export async function resumeProviderLimitTask(
   const released = JSON.stringify({
     ...wait,
     phase: 'released',
-    attempts: 1,
+    // An automatic resume keeps the wait budget and counts itself, so a provider that keeps
+    // refusing ends in a wait for the person; the owner's Resume starts both afresh.
+    attempts: automatic ? wait.attempts : 1,
+    automaticResumes: automatic ? (wait.automaticResumes ?? 0) + 1 : undefined,
     ownerOverride: undefined,
     // Only an owner Resume carries the `resume:` key that lets admission accept a changed
     // credential (`provider-limit-admission.ts`); an automatic resume keeps that fence.

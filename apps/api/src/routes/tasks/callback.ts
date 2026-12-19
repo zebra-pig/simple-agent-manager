@@ -486,7 +486,9 @@ taskCallbackRoute.post(
             workspaceId: task.workspaceId,
             actorType: 'workspace_callback',
             actorId: payload.workspace,
-            reason: statusReason ?? body.errorMessage ?? null,
+            // Project events reach other agents' prompts: the stable reason or code only, never
+            // the agent's own error text (that stays on the status event and activity).
+            reason: body.reason ?? body.errorMessage ?? null,
             source: 'tasks.callback_status',
             occurredAt: updatedTask.updatedAt,
             title: task.title,

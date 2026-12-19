@@ -5,7 +5,10 @@
  */
 import { runMigrations } from '@simple-agent-manager/project-data/internal/do/migrations';
 import { writeReconciliationEpisode } from '@simple-agent-manager/project-data/internal/do/reconciliation-episode';
-import { claimStalledTaskWake } from '@simple-agent-manager/project-data/internal/do/stalled-task-watch';
+import {
+  claimStalledTaskWake,
+  releaseStalledTaskReport,
+} from '@simple-agent-manager/project-data/internal/do/stalled-task-watch';
 import Database from 'better-sqlite3';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -53,7 +56,12 @@ describe('claimStalledTaskWake', () => {
     session();
     message(now - 45 * MINUTE);
 
-    expect(claim()).toEqual({ decision: 'wake', attempt: 1, lastMessageAt: now - 45 * MINUTE });
+    expect(claim()).toEqual({
+      decision: 'wake',
+      attempt: 1,
+      sequence: 1,
+      lastMessageAt: now - 45 * MINUTE,
+    });
     // Never twice within the quiet time, even if the wake has not produced a message yet.
     expect(claim(now + 10 * MINUTE)).toEqual({ decision: 'skip', reason: 'recent_wake' });
     expect(claim(now + QUIET + 1)).toMatchObject({ decision: 'wake', attempt: 2 });
@@ -62,6 +70,7 @@ describe('claimStalledTaskWake', () => {
       reason: 'wakes_exhausted',
       wakes: 2,
       lastMessageAt: now - 45 * MINUTE,
+      reportedAt: now + 2 * QUIET + 2,
     });
     // Reported once only.
     expect(claim(now + 3 * QUIET)).toEqual({ decision: 'skip', reason: 'already_reported' });
@@ -73,7 +82,19 @@ describe('claimStalledTaskWake', () => {
     expect(claim(now, 0)).toMatchObject({ decision: 'report' });
     message(now + MINUTE, 'user', 'person-reply');
 
-    expect(claim(now + MINUTE + QUIET + 1, 1)).toMatchObject({ decision: 'wake', attempt: 1 });
+    // A fresh budget, but a new delivery: the lifetime sequence keeps counting.
+    expect(claim(now + MINUTE + QUIET + 1, 1)).toMatchObject({
+      decision: 'wake',
+      attempt: 1,
+      sequence: 1,
+    });
+    expect(claim(now + MINUTE + 2 * QUIET + 2, 1)).toMatchObject({ decision: 'report' });
+    message(now + MINUTE + 2 * QUIET + 3, 'user', 'person-reply-2');
+    expect(claim(now + MINUTE + 3 * QUIET + 4, 1)).toMatchObject({
+      decision: 'wake',
+      attempt: 1,
+      sequence: 2,
+    });
   });
 
   it('leaves a task alone while its chat had activity within the quiet time', () => {
@@ -157,6 +178,23 @@ describe('claimStalledTaskWake', () => {
       reason: 'checkins_paused',
       wakes: 0,
       lastMessageAt: now - 45 * MINUTE,
+      reportedAt: now,
     });
+  });
+
+  it('a report whose filing failed is released and claimed again on the next tick', () => {
+    session();
+    message(now - 45 * MINUTE);
+    const first = claim(now, 0);
+    expect(first).toMatchObject({ decision: 'report', reportedAt: now });
+    expect(claim(now + MINUTE, 0)).toEqual({ decision: 'skip', reason: 'already_reported' });
+    // Only the claim that was handed out is released.
+    expect(
+      releaseStalledTaskReport(sql, { sessionId: 'chat-1', taskId: 'task-1', reportedAt: now - 1 })
+    ).toBe(false);
+    expect(
+      releaseStalledTaskReport(sql, { sessionId: 'chat-1', taskId: 'task-1', reportedAt: now })
+    ).toBe(true);
+    expect(claim(now + 2 * MINUTE, 0)).toMatchObject({ decision: 'report' });
   });
 });

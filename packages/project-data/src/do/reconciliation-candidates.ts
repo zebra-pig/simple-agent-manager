@@ -274,26 +274,42 @@ function resolveAcpSessionId(
 }
 
 /**
- * The newest tool row of this turn, when its status is not terminal: a tool call (a build, a
- * test run, a subagent) is still running. Claude's foreground tools are not harness work, so the
- * transcript is the only place that shows one in flight. One indexed row read.
+ * Whether a tool call of this turn (a build, a test run, a subagent) is still running: one of the
+ * turn's newest tool rows has a non-terminal status and no later terminal row for the same call.
+ * Parallel calls are covered: a short call that finished after a long one started does not hide
+ * it. Claude's foreground tools are not harness work, so the transcript is the only place that
+ * shows one in flight. Bounded to the turn's newest 200 tool rows; terminal statuses are
+ * completed, failed, cancelled/canceled, error and success.
  */
 function hasOpenToolCall(sql: SqlStorage, sessionId: string, since: number): boolean {
-  const row = sql
-    .exec(
-      `SELECT CASE WHEN json_valid(tool_metadata)
-                   THEN json_extract(tool_metadata, '$.status') END AS status
-         FROM chat_messages
-        WHERE session_id = ? AND role = 'tool' AND created_at >= ?
-        ORDER BY created_at DESC, rowid DESC
-        LIMIT 1`,
-      sessionId,
-      since
-    )
-    .toArray()[0];
-  if (!row) return false;
-  const status = typeof row.status === 'string' ? row.status : '';
-  return !['completed', 'failed', 'cancelled', 'canceled', 'error', 'success'].includes(status);
+  return (
+    sql
+      .exec(
+        `WITH recent AS (
+           SELECT rowid AS rid, created_at,
+                  json_extract(tool_metadata, '$.toolCallId') AS call_id,
+                  json_extract(tool_metadata, '$.status') AS status
+             FROM chat_messages
+            WHERE session_id = ? AND role = 'tool' AND created_at >= ?
+              AND json_valid(tool_metadata)
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 200
+         )
+         SELECT 1 FROM recent opened
+          WHERE COALESCE(opened.status, '') NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'error', 'success')
+            AND NOT EXISTS (
+              SELECT 1 FROM recent closed
+               WHERE closed.call_id IS NOT NULL AND closed.call_id = opened.call_id
+                 AND closed.status IN ('completed', 'failed', 'cancelled', 'canceled', 'error', 'success')
+                 AND (closed.created_at > opened.created_at
+                   OR (closed.created_at = opened.created_at AND closed.rid > opened.rid))
+            )
+          LIMIT 1`,
+        sessionId,
+        since
+      )
+      .toArray().length > 0
+  );
 }
 
 /**

@@ -13,6 +13,7 @@ import * as schema from '../../../src/db/schema';
 import { AppError } from '../../../src/middleware/error';
 import { taskCallbackRoute } from '../../../src/routes/tasks/callback';
 import { recordActivityEvent } from '../../../src/services/project-data';
+import { recordTaskLifecycleEventBestEffort } from '../../../src/services/project-lifecycle-events';
 import {
   isTransientPromptFailure,
   transientRetryDeliveryId,
@@ -199,6 +200,20 @@ describe('VM-agent failure callback: cause and one transient retry', () => {
     });
   });
 
+  it('keeps the agent’s error text out of the project lifecycle event other agents receive', async () => {
+    seed();
+    await postCallback({
+      toStatus: 'failed',
+      reason: 'Agent prompt failed',
+      errorMessage: 'agent_prompt_failed',
+      errorDetail: 'stderr: fatal: token=redacted-but-free-text',
+      promptFailureFatal: false,
+    });
+    await Promise.allSettled(mocks.waitUntil);
+    const lifecycle = vi.mocked(recordTaskLifecycleEventBestEffort).mock.calls.at(-1)?.[1];
+    expect(lifecycle?.reason).toBe('Agent prompt failed');
+  });
+
   it('bounds a long cause', async () => {
     seed();
     await postCallback({
@@ -253,6 +268,19 @@ describe('VM-agent failure callback: cause and one transient retry', () => {
     });
     expect(task()).toMatchObject({ status: 'in_progress', execution_step: 'running' });
     expect(failedEvent()).toBeUndefined();
+  });
+
+  it('a failure while the retry itself is being delivered fails the task instead of waiting forever', async () => {
+    seed();
+    mocks.acceptPromptDelivery.mockResolvedValue(delivery(false, 'delivering'));
+    await postCallback({
+      toStatus: 'failed',
+      reason: 'Agent prompt failed',
+      errorMessage: 'network_error',
+      errorDetail: 'Network error: connection reset',
+      promptFailureFatal: false,
+    });
+    expect(task()).toMatchObject({ status: 'failed', error_message: 'network_error' });
   });
 
   it('a second temporary failure after the retry was delivered fails the task', async () => {

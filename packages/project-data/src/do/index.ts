@@ -118,11 +118,6 @@ import {
   syncProviderLimitAttention,
 } from './provider-limit-attention';
 import * as questionAsks from './question-asks';
-import {
-  claimStalledTaskWake,
-  type StalledTaskWakeDecision,
-  type StalledTaskWakeInput,
-} from './stalled-task-watch';
 import * as reconciliation from './reconciliation';
 import {
   holdReconciliationAfterArchive,
@@ -155,6 +150,12 @@ import * as sessionWakeProgress from './session-wake-progress';
 import * as sessionWakeReady from './session-wake-ready';
 import type { ActivityReportOutcome } from './session-work-clock';
 import * as sessions from './sessions';
+import {
+  claimStalledTaskWake,
+  releaseStalledTaskReport,
+  type StalledTaskWakeDecision,
+  type StalledTaskWakeInput,
+} from './stalled-task-watch';
 import * as storageReliefMeasurement from './storage-relief-measurement';
 import * as storageSafety from './storage-safety';
 import { readStorageSafetyMeta, writeStorageSafetyMeta } from './storage-safety-meta';
@@ -3090,6 +3091,15 @@ export class ProjectData extends DurableObject<Env> {
    */
   async claimStalledTaskWake(input: StalledTaskWakeInput): Promise<StalledTaskWakeDecision> {
     return claimStalledTaskWake(this.sql, input);
+  }
+
+  /** Stalled-task watch: the report claimed by `claimStalledTaskWake` could not be filed. */
+  async releaseStalledTaskReport(input: {
+    sessionId: string;
+    taskId: string;
+    reportedAt: number;
+  }): Promise<boolean> {
+    return releaseStalledTaskReport(this.sql, input);
   }
 
   /**

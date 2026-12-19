@@ -1549,9 +1549,19 @@ func withPromptFailureDetail(body map[string]interface{}, promptErr error, fatal
 	if detail := acp.PromptFailureDetail(promptErr); detail != "" {
 		body["errorDetail"] = detail
 	}
-	body["promptFailureFatal"] = fatal
+	// An agent that never started has no session to continue: never a retry candidate.
+	var startErr *agentStartFailure
+	body["promptFailureFatal"] = fatal || errors.As(promptErr, &startErr)
 	return body
 }
+
+// agentStartFailure marks a task-driven agent that failed to start (credential
+// fetch, install, process exit). It is reported with stopReason "error" so
+// conversation mode keeps its follow-up behaviour, but it is fatal for retries.
+type agentStartFailure struct{ err error }
+
+func (e *agentStartFailure) Error() string { return e.err.Error() }
+func (e *agentStartFailure) Unwrap() error { return e.err }
 
 func isPromptCancellation(stopReason string, promptErr error) bool {
 	return stopReason == "cancelled" || stopReason == "canceled"

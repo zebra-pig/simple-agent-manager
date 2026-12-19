@@ -11,14 +11,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const edges = vi.hoisted(() => ({
   acceptPromptDelivery: vi.fn(),
   claimStalledTaskWake: vi.fn(),
+  releaseStalledTaskReport: vi.fn(),
   createNotification: vi.fn(),
+  failFiling: false,
 }));
+vi.mock('../../../src/services/inbox/system-errors', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/services/inbox/system-errors')>(
+    '../../../src/services/inbox/system-errors'
+  );
+  return {
+    ...actual,
+    fileAndNotify: (...args: Parameters<typeof actual.fileAndNotify>) =>
+      edges.failFiling ? Promise.resolve(null) : actual.fileAndNotify(...args),
+  };
+});
 vi.mock('../../../src/services/project-data', async () => ({
   ...(await vi.importActual<typeof import('../../../src/services/project-data')>(
     '../../../src/services/project-data'
   )),
   acceptPromptDelivery: edges.acceptPromptDelivery,
   claimStalledTaskWake: edges.claimStalledTaskWake,
+  releaseStalledTaskReport: edges.releaseStalledTaskReport,
 }));
 
 import * as schema from '../../../src/db/schema';
@@ -67,8 +80,12 @@ function stallItems() {
 }
 
 beforeEach(() => {
-  edges.acceptPromptDelivery.mockReset().mockResolvedValue({ message: { id: 'd' } });
+  edges.acceptPromptDelivery
+    .mockReset()
+    .mockResolvedValue({ message: { id: 'd' }, transcriptInserted: true });
   edges.claimStalledTaskWake.mockReset();
+  edges.releaseStalledTaskReport.mockReset().mockResolvedValue(true);
+  edges.failFiling = false;
   edges.createNotification.mockReset().mockResolvedValue({ id: 'n-1' });
   sqlite = new Database(':memory:');
   createAllSchemaTables(sqlite, schema);
@@ -126,6 +143,32 @@ describe('runStalledTaskWatch', () => {
       created_at: now - 50 * MINUTE,
       updated_at: now - 50 * MINUTE,
     });
+    task('t-human-task');
+    insert('asks', {
+      id: 'ask-2',
+      project_id: P1,
+      assignee_kind: 'user',
+      assignee_user_id: 'owner',
+      kind: 'task',
+      blocking: 0,
+      title: 'Approve the App Store build',
+      answer_spec_json: '{"type":"acknowledge"}',
+      status: 'open',
+      source_session_id: 'chat-t-human-task',
+      source_task_id: 't-human-task',
+      created_at: now - 50 * MINUTE,
+      updated_at: now - 50 * MINUTE,
+    });
+    task('t-secret');
+    sqlite
+      .prepare(
+        `INSERT INTO runtime_secret_requests (id, project_id, env_key, reason, status,
+           requester_user_id, requesting_task_id, requesting_authority_task_id,
+           requesting_chat_session_id, expires_at, created_at, updated_at)
+         VALUES ('sr-1', ?, 'API_KEY', 'needed', 'pending', 'owner', 't-secret', 't-secret',
+           'chat-t-secret', ?, ?, ?)`
+      )
+      .run(P1, now + 60 * MINUTE, now - 50 * MINUTE, now - 50 * MINUTE);
     task('t-parent');
     task('t-child', { status: 'in_progress', parent_task_id: 't-parent', chat_session_id: 'c' });
     edges.claimStalledTaskWake.mockResolvedValue({ decision: 'skip', reason: 'waiting' });
@@ -143,6 +186,7 @@ describe('runStalledTaskWatch', () => {
     edges.claimStalledTaskWake.mockResolvedValue({
       decision: 'wake',
       attempt: 1,
+      sequence: 3,
       lastMessageAt: now - 45 * MINUTE,
     });
 
@@ -160,7 +204,8 @@ describe('runStalledTaskWatch', () => {
       env,
       P1,
       expect.objectContaining({
-        deliveryId: stallContinueDeliveryId('t-stopped', 1),
+        // The lifetime sequence, so a wake after a budget reset is a new delivery.
+        deliveryId: stallContinueDeliveryId('t-stopped', 3),
         targetSessionId: 'chat-t-stopped',
         sourceTaskId: 't-stopped',
         senderType: 'system',
@@ -178,6 +223,7 @@ describe('runStalledTaskWatch', () => {
       reason: 'wakes_exhausted',
       wakes: 2,
       lastMessageAt: now - 3 * 60 * MINUTE,
+      reportedAt: now,
     });
 
     const stats = await runStalledTaskWatch(env, now);
@@ -206,6 +252,54 @@ describe('runStalledTaskWatch', () => {
     expect(stallItems()[0]).toMatchObject({ status: 'done', dedupe_key: null });
   });
 
+  it('a reused delivery id queues nothing and is not counted as a wake', async () => {
+    task('t-stopped');
+    edges.claimStalledTaskWake.mockResolvedValue({
+      decision: 'wake',
+      attempt: 1,
+      sequence: 1,
+      lastMessageAt: null,
+    });
+    edges.acceptPromptDelivery.mockResolvedValue({
+      message: { id: 'd' },
+      transcriptInserted: false,
+    });
+
+    expect((await runStalledTaskWatch(env, now)).woken).toBe(0);
+  });
+
+  it('without durable delivery a stopped task is reported at once (no wake budget)', async () => {
+    task('t-stopped');
+    env = { ...env, DURABLE_PROMPT_DELIVERY_ENABLED: 'false' } as Env;
+    edges.claimStalledTaskWake.mockResolvedValue({ decision: 'skip', reason: 'waiting' });
+
+    await runStalledTaskWatch(env, now);
+
+    expect(edges.claimStalledTaskWake.mock.calls[0]?.[2]).toMatchObject({ maxWakes: 0 });
+  });
+
+  it('a report that could not be filed is released so the next tick files it', async () => {
+    task('t-stopped');
+    edges.claimStalledTaskWake.mockResolvedValue({
+      decision: 'report',
+      reason: 'checkins_paused',
+      wakes: 0,
+      lastMessageAt: null,
+      reportedAt: now,
+    });
+    // Filing fails (D1 unavailable); the filing service logs it and returns null.
+    edges.failFiling = true;
+
+    const stats = await runStalledTaskWatch(env, now);
+
+    expect(stats.reported).toBe(0);
+    expect(edges.releaseStalledTaskReport).toHaveBeenCalledWith(env, P1, {
+      sessionId: 'chat-t-stopped',
+      taskId: 't-stopped',
+      reportedAt: now,
+    });
+  });
+
   it('is off when stallWatch.quietMinutes is 0', async () => {
     task('t-stopped');
     insert('platform_settings', {
@@ -225,7 +319,7 @@ describe('runStalledTaskWatch', () => {
     task('t-b', { updated_at: new Date(now - 40 * MINUTE).toISOString() });
     edges.claimStalledTaskWake
       .mockRejectedValueOnce(new Error('DO unavailable'))
-      .mockResolvedValueOnce({ decision: 'wake', attempt: 1, lastMessageAt: null });
+      .mockResolvedValueOnce({ decision: 'wake', attempt: 1, sequence: 1, lastMessageAt: null });
 
     const stats = await runStalledTaskWatch(env, now);
 

@@ -36,6 +36,12 @@ export const ProviderLimitWaitSchema = v.object({
   sourceAgentSessionId: v.optional(v.string()),
   sourceCredentialGeneration: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   reason: v.string(),
+  /**
+   * Automatic resumes on fresh capacity evidence since the owner last resumed (or never did).
+   * Carried into the next wait, so a provider that keeps refusing while its quota samples read
+   * `allowed` stops being resumed automatically (`provider-limit-capacity-release.ts`).
+   */
+  automaticResumes: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
   /** The owner chose to start despite this hold (for example to spend extra credits the
    * subscription window does not reflect). Honoured only for the credential it names. */
   ownerOverride: v.optional(
@@ -176,6 +182,9 @@ export function newProviderLimitWait(input: {
       ? reusableWait.scheduleKey
       : `provider-limit:${input.taskId}:${crypto.randomUUID()}`,
     ...(reusableWait?.scheduleId ? { scheduleId: reusableWait.scheduleId } : {}),
+    ...(input.previous?.automaticResumes
+      ? { automaticResumes: input.previous.automaticResumes }
+      : {}),
     reason: reusableWait && !blocked ? reusableWait.reason : reason,
   };
 }

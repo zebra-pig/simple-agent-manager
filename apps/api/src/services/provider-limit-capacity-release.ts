@@ -17,10 +17,11 @@
  * (`AUTO_RESUMABLE_BLOCKED_REASONS`); a changed credential or an expired approval keeps the
  * person's Resume. A `waiting` wait whose retry is due right now is left to its own schedule.
  *
- * Budget (rule 47): one indexed page (`idx_tasks_provider_limit_parked`, migration 0273) of at
- * most `PROVIDER_LIMIT_CAPACITY_SWEEP_BATCH` parked tasks, oldest change first, and per task a
- * few bounded reads (pool keys, newest window per type, wait intents). A task this sweep acts on
- * changes its `updated_at`, so the page rotates.
+ * Budget (rule 47): one read over the partial index (`idx_tasks_provider_limit_parked`, migration
+ * 0273) returning a random sample of at most `PROVIDER_LIMIT_CAPACITY_SWEEP_BATCH` parked tasks,
+ * and per task a few bounded reads (pool keys, newest window per type, wait intents). Sampling
+ * rather than "oldest first": tasks still without capacity, or whose resume fails, never hold the
+ * same slots, so every parked task is looked at within a few ticks.
  */
 import { parseProviderLimitWait } from '@simple-agent-manager/scheduler-core';
 import { eq } from 'drizzle-orm';
@@ -35,6 +36,13 @@ import { nudgeTaskRunnerDO } from './task-runner-do';
 
 /** Parked tasks read per tick. */
 export const PROVIDER_LIMIT_CAPACITY_SWEEP_BATCH = 10;
+
+/**
+ * Automatic resumes of one task's limit before it waits for the person's Resume: the provider
+ * refused again although its quota samples read `allowed` (for example a limit outside the
+ * sampled windows), and each resume costs a workspace wake.
+ */
+export const PROVIDER_LIMIT_MAX_AUTOMATIC_RESUMES = 3;
 
 /**
  * Window after a waiting task's planned retry during which its own schedule owns the wake; the
@@ -60,7 +68,7 @@ export async function releaseProviderLimitWaitsWithCapacity(
       WHERE admission_state IN ('provider_limit_waiting','provider_limit_blocked')
         AND status IN ('queued','delegated','sleeping')
         AND (admission_state = 'provider_limit_waiting' OR admission_reason IN (${reasons}))
-      ORDER BY updated_at ASC, id ASC LIMIT ?`
+      ORDER BY RANDOM() LIMIT ?`
   )
     .bind(...AUTO_RESUMABLE_BLOCKED_REASONS, PROVIDER_LIMIT_CAPACITY_SWEEP_BATCH)
     .all<{ id: string }>();
@@ -71,6 +79,7 @@ export async function releaseProviderLimitWaitsWithCapacity(
       const task = await db.select().from(schema.tasks).where(eq(schema.tasks.id, id)).get();
       const wait = parseProviderLimitWait(task?.providerLimitWaitJson);
       if (!task || !wait || wait.phase === 'released') continue;
+      if ((wait.automaticResumes ?? 0) >= PROVIDER_LIMIT_MAX_AUTOMATIC_RESUMES) continue;
       if (
         wait.phase === 'waiting' &&
         now >= wait.nextRetryAt &&

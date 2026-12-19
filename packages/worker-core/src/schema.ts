@@ -1425,6 +1425,14 @@ export const tasks = sqliteTable(
       table.id
     ).where(sql`status IN ('queued', 'delegated', 'in_progress')
         OR (status='sleeping' AND admission_state='provider_limit_recovery_pending')`),
+    /** Provider-limit capacity release sweep (migration 0273): parked tasks only. */
+    providerLimitParkedIdx: index('idx_tasks_provider_limit_parked')
+      .on(table.updatedAt, table.id)
+      .where(sql`admission_state IN ('provider_limit_waiting', 'provider_limit_blocked')`),
+    /** Stalled-task watch (migration 0274): sleeping task-mode tasks only. */
+    sleepingTaskModeIdx: index('idx_tasks_sleeping_task_mode')
+      .on(table.updatedAt, table.id)
+      .where(sql`status = 'sleeping' AND task_mode = 'task'`),
     projectChatSessionIdx: index('idx_tasks_project_chat_session')
       .on(table.projectId, table.chatSessionId)
       .where(sql`chat_session_id IS NOT NULL`),
