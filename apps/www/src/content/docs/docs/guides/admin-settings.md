@@ -468,6 +468,22 @@ before it stops the agent and sleeps the session anyway. The default is 1,800,00
 (30 minutes); admins can set a whole number from 1 to 86,400,000 milliseconds. The chat keeps its
 transcript and checkpoint, and the next message wakes it on another machine.
 
+### Work in progress past 24 hours
+
+A task whose agent is visibly working is not stopped at 24 hours. Past the task's runtime ceiling
+(`TASK_RUN_ABSOLUTE_CEILING_MS`) and past the node lifetime above, SAM checks when the agent last
+did real work: a new prompt, agent output or background-work progress. A heartbeat never counts.
+If that was within `operations.runtimeCeilingRecentWorkWindowMinutes` (default 30, range 0–1,440),
+the task keeps running, its VM is kept, and its session sleeps only when it goes idle, as on a younger VM. Each 5-minute sweep checks again, so a task that goes
+quiet for longer than the window is stopped as before. `operations.runtimeCeilingActiveWorkMaxHours`
+(default 72, range 1–720) is the hard limit: past that age even a working task is stopped, so stuck
+or looping work stays bounded. Setting the window to 0 turns the extension off.
+
+| Setting                                            | Default | Range  | What it controls                                    |
+| -------------------------------------------------- | ------- | ------ | --------------------------------------------------- |
+| `operations.runtimeCeilingRecentWorkWindowMinutes` | 30      | 0–1440 | How recent real work must be to pass a 24 h ceiling |
+| `operations.runtimeCeilingActiveWorkMaxHours`      | 72      | 1–720  | Age past which recent work no longer extends a run  |
+
 So that new work does not start on a VM that is about to be retired, a VM takes no new
 workspaces in the last part of its lifetime. `operations.nodeLifetimeAdmissionCutoffPercent` sets
 that part as a percent of the lifetime. The default is 10 (no new workspaces after 21.6 hours);

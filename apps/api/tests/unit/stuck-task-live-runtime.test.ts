@@ -26,6 +26,7 @@ import {
 } from '@simple-agent-manager/project-data/internal/do/attention';
 import { runMigrations } from '@simple-agent-manager/project-data/internal/do/migrations';
 import { upsertActivityState } from '@simple-agent-manager/project-data/internal/do/session-state';
+import { getSessionState } from '@simple-agent-manager/project-data/internal/do/session-state-read';
 import { readTaskAcpLivenessSignals } from '@simple-agent-manager/project-data/internal/do/task-acp-liveness-signals';
 import type { Env as ProjectDataEnv } from '@simple-agent-manager/project-data/internal/do/types';
 import Database from 'better-sqlite3';
@@ -79,6 +80,10 @@ vi.mock('../../src/services/project-data', () => ({
     return hasPendingHumanInput(projectDataRpc.sql!, sessionId, taskId, nowMs);
   }),
   getMessages: vi.fn(async () => ({ messages: projectDataRpc.messages, hasMore: false })),
+  getSessionState: vi.fn(async (_env: unknown, _projectId: string, sessionId: string) => {
+    if (projectDataRpc.unreachable) throw new Error('ProjectData RPC failed');
+    return getSessionState(projectDataRpc.sql!, sessionId);
+  }),
   listSessions: vi.fn().mockResolvedValue({ sessions: [], total: 0 }),
   listAcpSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   failSession: vi.fn().mockResolvedValue(undefined),
@@ -125,18 +130,23 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function seedTask(o: { startedAt: number; workspaceId?: string | null }): void {
+function seedTask(o: {
+  startedAt: number;
+  workspaceId?: string | null;
+  taskMode?: 'conversation' | 'task';
+}): void {
   d1.prepare(
     `INSERT INTO tasks (id, project_id, user_id, workspace_id, title, status, priority,
                         triggered_by, chat_session_id, execution_step, task_mode,
                         started_at, created_by, created_at, updated_at)
      VALUES (?, ?, 'user-1', ?, 'task', 'in_progress', 0, 'user', ?, 'awaiting_followup',
-             'conversation', ?, 'user-1', ?, ?)`
+             ?, ?, 'user-1', ?, ?)`
   ).run(
     TASK_ID,
     PROJECT_ID,
     o.workspaceId === undefined ? WORKSPACE_ID : o.workspaceId,
     CHAT_SESSION_ID,
+    o.taskMode ?? 'conversation',
     iso(o.startedAt),
     iso(o.startedAt),
     iso(o.startedAt)
@@ -1079,5 +1089,169 @@ describe('absolute ceiling: an in-flight sleep cannot hold it off forever', () =
         inFlightSleepMaxAgeMs: 30 * MINUTE,
       }),
     ]);
+  });
+});
+
+/**
+ * 2026-12-19: a screenplay-split task was failed by the 24 h ceiling while its agent was working.
+ * Past the ceiling, real work within the recent-work window keeps a task, up to the hard ceiling.
+ */
+describe('absolute ceiling: a task that is visibly working is kept', () => {
+  /** A task-mode run whose runtime generation began `ageMs` ago, with its D1 agent session. */
+  function seedWorkingTask(ageMs: number): void {
+    seedTask({ startedAt: T0 - ageMs, taskMode: 'task' });
+    seedLiveRuntime({ generationStartedAt: T0 - ageMs, nodeHeartbeatAt: T0 - 30_000 });
+    seedAcpSession({ heartbeatAt: T0 - 20_000 });
+    d1.prepare(
+      `INSERT INTO agent_sessions (id, workspace_id, user_id, status, created_at, updated_at)
+       VALUES (?, ?, 'user-1', 'running', ?, ?)`
+    ).run(ACP_ID, WORKSPACE_ID, iso(T0 - ageMs), iso(T0 - ageMs));
+  }
+
+  it('keeps a task past 24 h while its agent did real work in the last 30 minutes', async () => {
+    seedWorkingTask(25 * HOUR);
+    promptTurnEnded(T0 - 30 * HOUR, T0 - 29 * HOUR);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - 10 * MINUTE,
+      now: T0 - 10 * MINUTE,
+    });
+
+    await recoverStuckTasks(env());
+
+    expect(taskRow()).toEqual({ status: 'in_progress', error_message: null });
+    expect(cleanupTaskRunMock).not.toHaveBeenCalled();
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toEqual([
+      expect.objectContaining({
+        taskId: TASK_ID,
+        action: 'extended',
+        lastWorkAgeMs: 10 * MINUTE,
+        runtimeGenerationMs: 25 * HOUR,
+      }),
+    ]);
+  });
+
+  it('still fails a task past 24 h whose agent has not worked within the window', async () => {
+    seedWorkingTask(25 * HOUR);
+    promptTurnEnded(T0 - 3 * HOUR, T0 - 2 * HOUR);
+
+    await recoverStuckTasks(env());
+
+    expect(taskRow().status).toBe('failed');
+    expect(taskRow().error_message).toContain('absolute runaway-cost ceiling of 1440 minutes');
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toEqual([
+      expect.objectContaining({ action: 'ceiling_applies', lastWorkAgeMs: 2 * HOUR }),
+    ]);
+  });
+
+  it('stops extending at the hard ceiling, however recent the work', async () => {
+    seedWorkingTask(73 * HOUR);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - MINUTE,
+      now: T0 - MINUTE,
+    });
+
+    await recoverStuckTasks(env());
+
+    expect(taskRow().status).toBe('failed');
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toHaveLength(0);
+  });
+
+  it('honours the runtimeCeiling admin settings', async () => {
+    createSchemaTables(d1, [schema.platformSettings]);
+    const setting = (key: string, value: number) =>
+      d1
+        .prepare(
+          `INSERT INTO platform_settings (key, value, updated_at, updated_by)
+           VALUES (?, ?, '2026-12-19T00:00:00Z', NULL)`
+        )
+        .run(key, JSON.stringify(value));
+    setting('operations.runtimeCeilingActiveWorkMaxHours', 96);
+    setting('operations.runtimeCeilingRecentWorkWindowMinutes', 60);
+    seedWorkingTask(73 * HOUR);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - 50 * MINUTE,
+      now: T0 - 50 * MINUTE,
+    });
+
+    await recoverStuckTasks(env());
+
+    expect(taskRow()).toEqual({ status: 'in_progress', error_message: null });
+  });
+
+  it('turns the extension off when the window setting is 0', async () => {
+    createSchemaTables(d1, [schema.platformSettings]);
+    d1.prepare(
+      `INSERT INTO platform_settings (key, value, updated_at, updated_by)
+       VALUES ('operations.runtimeCeilingRecentWorkWindowMinutes', '0', '2026-12-19T00:00:00Z', NULL)`
+    ).run();
+    seedWorkingTask(25 * HOUR);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - MINUTE,
+      now: T0 - MINUTE,
+    });
+
+    await recoverStuckTasks(env());
+
+    expect(taskRow().status).toBe('failed');
+  });
+
+  it('still sleeps a conversation at the ceiling, and extends one whose sleep grace is spent', async () => {
+    // Within the 1 h sleep grace the conversation path wins: sleep at turn end, never a kill.
+    seedTask({ startedAt: T0 - 24 * HOUR - 10 * MINUTE });
+    seedLiveRuntime({
+      generationStartedAt: T0 - 24 * HOUR - 10 * MINUTE,
+      nodeHeartbeatAt: T0 - 30_000,
+    });
+    seedAcpSession({ heartbeatAt: T0 - 20_000 });
+    d1.prepare(
+      `INSERT INTO agent_sessions (id, workspace_id, user_id, status, created_at, updated_at)
+       VALUES (?, ?, 'user-1', 'running', ?, ?)`
+    ).run(ACP_ID, WORKSPACE_ID, iso(T0 - 25 * HOUR), iso(T0 - 25 * HOUR));
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - 2 * MINUTE,
+      now: T0 - 2 * MINUTE,
+    });
+
+    await recoverStuckTasks(env());
+    expect(taskRow()).toEqual({ status: 'in_progress', error_message: null });
+    expect(loggedEvents('info', 'stuck_task.ceiling_sleep_requested')).toHaveLength(1);
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toHaveLength(0);
+
+    // Two hours past the ceiling the grace is spent; recent work still keeps it running.
+    vi.setSystemTime(T0 + 2 * HOUR);
+    heartbeat(Date.now() - 10_000);
+    d1.prepare('DELETE FROM session_snapshots').run();
+    // A new turn is real work; a same-turn re-report of 'prompting' would not be.
+    promptTurnEnded(Date.now() - 2 * HOUR, Date.now() - 3 * MINUTE);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: Date.now() - MINUTE,
+      now: Date.now() - MINUTE,
+    });
+    await recoverStuckTasks(env());
+    expect(taskRow()).toEqual({ status: 'in_progress', error_message: null });
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toContainEqual(
+      expect.objectContaining({ action: 'extended' })
+    );
+  });
+
+  /** A degraded read must never weaken the cost backstop. */
+  it('applies the ceiling when the session state cannot be read', async () => {
+    seedWorkingTask(25 * HOUR);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - MINUTE,
+      now: T0 - MINUTE,
+    });
+    projectDataRpc.unreachable = true;
+
+    await recoverStuckTasks(env());
+
+    expect(taskRow().status).toBe('failed');
   });
 });

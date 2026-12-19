@@ -180,6 +180,7 @@ export async function sleepWorkspaceSession(
   // A sweep or fallback retry of a person's failed Sleep is still required.
   const requirement = await resolveSleepRequirement(env, workspace, new Date(), {
     requestedByPerson: requestedByPerson || isPersonRequiredSleepEpisode(snapshot),
+    workspace,
   });
   const alreadySleeping = await finishAlreadySleeping(db, env, workspace, snapshot);
   if (alreadySleeping) return alreadySleeping;
