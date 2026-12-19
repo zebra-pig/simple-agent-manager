@@ -41,6 +41,8 @@ export interface ReconciliationCandidate {
   action: 'checkin' | 'observe_prompt' | 'cancel_prompt';
   promptStartedAt: number | null;
   promptAgeMs: number | null;
+  /** For an observed open turn: when its silence reaches the stall ceiling (cancel is due). */
+  stallDeadlineAt?: number | null;
 }
 
 const SessionStateRowSchema = v.object({
@@ -57,6 +59,7 @@ interface LocalCandidateRow {
   workspace_id: unknown;
   task_id: unknown;
   last_activity_at: unknown;
+  last_message_at?: unknown;
 }
 
 function selectLocalCandidatePage(
@@ -85,7 +88,8 @@ function selectLocalCandidatePage(
              cs.updated_at,
              cs.created_at,
              ics.created_at
-           ) AS last_activity_at
+           ) AS last_activity_at,
+           wa.last_message_at AS last_message_at
          FROM chat_sessions cs
          LEFT JOIN idle_cleanup_schedule ics ON ics.session_id = cs.id
          LEFT JOIN workspace_activity wa
@@ -112,7 +116,7 @@ function selectLocalCandidatePage(
                AND sam.kind IN ('needs_input', 'reconciliation_checkin')
            )
        )
-       SELECT session_id, workspace_id, task_id, last_activity_at
+       SELECT session_id, workspace_id, task_id, last_activity_at, last_message_at
        FROM local_candidates
        WHERE last_activity_at <= ?
          AND (
@@ -269,11 +273,43 @@ function resolveAcpSessionId(
   return acpRow.id;
 }
 
+/**
+ * The newest tool row of this turn, when its status is not terminal: a tool call (a build, a
+ * test run, a subagent) is still running. Claude's foreground tools are not harness work, so the
+ * transcript is the only place that shows one in flight. One indexed row read.
+ */
+function hasOpenToolCall(sql: SqlStorage, sessionId: string, since: number): boolean {
+  const row = sql
+    .exec(
+      `SELECT CASE WHEN json_valid(tool_metadata)
+                   THEN json_extract(tool_metadata, '$.status') END AS status
+         FROM chat_messages
+        WHERE session_id = ? AND role = 'tool' AND created_at >= ?
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1`,
+      sessionId,
+      since
+    )
+    .toArray()[0];
+  if (!row) return false;
+  const status = typeof row.status === 'string' ? row.status : '';
+  return !['completed', 'failed', 'cancelled', 'canceled', 'error', 'success'].includes(status);
+}
+
+/**
+ * An open turn is judged by how long it has been silent, not how old it is: no transcript,
+ * terminal or runtime-work progress since `silentSince`. With no tool call or harness work in
+ * flight a turn silent for the soft stall (30 min) is stuck — the model call or the agent hung —
+ * and is cancelled, after which the idle check-in tells the agent to continue. Work in flight (a
+ * long build, a subagent) gets the active-work ceiling (2 h) of silence instead. A turn younger
+ * than the soft stall is never touched.
+ */
 function resolvePromptAction(
   sql: SqlStorage,
   sessionId: string,
   acpSessionId: string,
   lastActivityAt: number,
+  lastMessageAt: number | null,
   now: number,
   softPromptMs: number,
   hardPromptMs: number
@@ -281,6 +317,7 @@ function resolvePromptAction(
   action: ReconciliationCandidate['action'];
   promptStartedAt: number;
   promptAgeMs: number;
+  stallDeadlineAt: number | null;
 } | null {
   const stateRow = parseRowOrNull(
     sql
@@ -295,7 +332,7 @@ function resolvePromptAction(
     'reconciliation.session_state'
   );
   if (stateRow?.activity !== 'prompting') {
-    return { action: 'checkin', promptStartedAt: 0, promptAgeMs: 0 };
+    return { action: 'checkin', promptStartedAt: 0, promptAgeMs: 0, stallDeadlineAt: null };
   }
   const promptStartedAt = stateRow.prompt_started_at || stateRow.activity_at || lastActivityAt;
   const promptAgeMs = Math.max(0, now - promptStartedAt);
@@ -303,19 +340,29 @@ function resolvePromptAction(
     deferReconciliationCandidateUntil(sql, sessionId, promptStartedAt + softPromptMs);
     return null;
   }
-  const hasProgress =
-    freshRuntimeWorkProgressAt(
-      {
-        runtimeWorkState: stateRow.runtime_work_state,
-        runtimeWorkProgressAt: stateRow.runtime_work_progress_at,
-        runtimeWorkUpdatedAt: stateRow.runtime_work_updated_at,
-      },
-      now,
-      hardPromptMs,
-      promptStartedAt
-    ) !== null;
-  const action = promptAgeMs >= hardPromptMs && !hasProgress ? 'cancel_prompt' : 'observe_prompt';
-  return { action, promptStartedAt, promptAgeMs };
+  const progressAt = freshRuntimeWorkProgressAt(
+    {
+      runtimeWorkState: stateRow.runtime_work_state,
+      runtimeWorkProgressAt: stateRow.runtime_work_progress_at,
+      runtimeWorkUpdatedAt: stateRow.runtime_work_updated_at,
+    },
+    now,
+    hardPromptMs,
+    promptStartedAt
+  );
+  const workInFlight =
+    stateRow.runtime_work_state === 'active' ||
+    stateRow.runtime_work_state === 'settling' ||
+    hasOpenToolCall(sql, sessionId, promptStartedAt);
+  // Transcript messages, not terminal-token requests: a person opening a stuck chat requests a
+  // token, and that must not count as the agent doing something.
+  const silentSince = Math.max(lastMessageAt ?? lastActivityAt, promptStartedAt, progressAt ?? 0);
+  const ceilingMs = workInFlight ? hardPromptMs : softPromptMs;
+  const stallDeadlineAt = silentSince + ceilingMs;
+  if (now >= stallDeadlineAt) {
+    return { action: 'cancel_prompt', promptStartedAt, promptAgeMs, stallDeadlineAt };
+  }
+  return { action: 'observe_prompt', promptStartedAt, promptAgeMs, stallDeadlineAt };
 }
 
 async function buildCandidate(input: CandidateBuildInput): Promise<CandidateBuildResult> {
@@ -365,6 +412,7 @@ async function buildCandidate(input: CandidateBuildInput): Promise<CandidateBuil
     sessionId,
     acpSessionId,
     lastActivityAt,
+    typeof row.last_message_at === 'number' && row.last_message_at > 0 ? row.last_message_at : null,
     now,
     softPromptMs,
     hardPromptMs
@@ -383,6 +431,7 @@ async function buildCandidate(input: CandidateBuildInput): Promise<CandidateBuil
       action: promptResult.action,
       promptStartedAt: promptResult.action === 'checkin' ? null : promptResult.promptStartedAt,
       promptAgeMs: promptResult.action === 'checkin' ? null : promptResult.promptAgeMs,
+      stallDeadlineAt: promptResult.stallDeadlineAt,
     },
   };
 }
