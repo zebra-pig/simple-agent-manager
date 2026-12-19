@@ -440,14 +440,6 @@ export async function evaluateRunawayCostCeiling(
   const { verdict, superseded } = await ceilingSupersessionGate(env, task, runtimeGenerationMs);
   if (verdict) return verdict;
 
-  if (
-    !superseded &&
-    !sleep.graceExpired &&
-    (await ceilingRecentWorkGate(env, task, readFailed, runtimeGenerationMs, opts))
-  ) {
-    return { kind: 'preserve', reason: 'recent_work' };
-  }
-
   // Prefer preserving a conversation through the existing sleep owner. The grace
   // ages from runtime creation, never the queue timestamp: repeated sweeps cannot
   // extend it. Once exhausted, failed or un-sleepable runtimes still hit the cost
@@ -481,6 +473,17 @@ export async function evaluateRunawayCostCeiling(
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  // After the conversation sleep request, so a conversation is still slept at its turn end
+  // (never killed) whenever the grace allows it; this keeps a working task-mode run, or a
+  // conversation whose sleep grace is spent, from being failed mid-work.
+  if (
+    !superseded &&
+    !sleep.graceExpired &&
+    (await ceilingRecentWorkGate(env, task, readFailed, runtimeGenerationMs, opts))
+  ) {
+    return { kind: 'preserve', reason: 'recent_work' };
   }
 
   return {

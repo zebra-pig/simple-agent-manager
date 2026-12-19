@@ -2,7 +2,7 @@
  * Policy a3780107 (2026-11-03): a required sleep must not fail. These pin which sleeps are
  * required, which only skip the idle interval, and which are unchanged.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   classifyRequiredSleepTurn,
@@ -14,6 +14,12 @@ import {
   isPersonRequiredSleepEpisode,
   resolveSleepRequirement,
 } from '../../../src/services/session-sleep-requirement';
+
+const { lastWorkAtMock } = vi.hoisted(() => ({ lastWorkAtMock: vi.fn() }));
+vi.mock('../../../src/services/runtime-recent-work', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/services/runtime-recent-work')>()),
+  loadWorkspaceLastWorkAt: lastWorkAtMock,
+}));
 
 const HOUR = 60 * 60 * 1000;
 const NOW = new Date('2026-11-03T12:00:00.000Z');
@@ -90,6 +96,38 @@ describe('resolveSleepRequirement', () => {
         requestedByPerson: false,
       })
     ).resolves.toBe('required');
+  });
+});
+
+/**
+ * 2026-12-19: a working task must not be force-slept at node age 24 h + leeway. With the settings
+ * store unavailable the code defaults apply (30-minute window, 72-hour hard ceiling).
+ */
+describe('resolveSleepRequirement past the node lifetime with recent agent work', () => {
+  const env = { NODE_ABSOLUTE_MAX_LIFETIME_MS: String(LIFETIME) } as never;
+  const workspace = { id: 'ws-1', projectId: 'project-1' };
+  const resolve = (ageMs: number, requestedByPerson = false) =>
+    resolveSleepRequirement(env, node(ageMs), NOW, { requestedByPerson, workspace });
+
+  it('keeps normal sleep rules while the agent worked within the window', async () => {
+    lastWorkAtMock.mockResolvedValue(NOW.getTime() - 5 * 60 * 1000);
+    await expect(resolve(LIFETIME + 31 * 60 * 1000)).resolves.toBe('normal');
+    await expect(resolve(LIFETIME + 1)).resolves.toBe('normal');
+    expect(lastWorkAtMock).toHaveBeenCalledWith(env, 'project-1', 'ws-1');
+  });
+
+  it('applies the lifetime to a quiet agent, a failed read, and past the hard ceiling', async () => {
+    lastWorkAtMock.mockResolvedValue(NOW.getTime() - 2 * HOUR);
+    await expect(resolve(LIFETIME + 31 * 60 * 1000)).resolves.toBe('required');
+    lastWorkAtMock.mockResolvedValue(undefined);
+    await expect(resolve(LIFETIME + 1)).resolves.toBe('deadline');
+    lastWorkAtMock.mockResolvedValue(NOW.getTime() - 60 * 1000);
+    await expect(resolve(73 * HOUR)).resolves.toBe('required');
+  });
+
+  it("never softens a person's Sleep", async () => {
+    lastWorkAtMock.mockResolvedValue(NOW.getTime());
+    await expect(resolve(HOUR, true)).resolves.toBe('required');
   });
 });
 

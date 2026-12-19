@@ -18,6 +18,11 @@ import {
 import type { Env } from '../env';
 import { parsePositiveInt } from '../lib/route-helpers';
 import { resolveAdminSetting } from './admin-settings-resolution';
+import {
+  isRecentWork,
+  loadWorkspaceLastWorkAt,
+  resolveRecentWorkExtensionConfig,
+} from './runtime-recent-work';
 
 export type SleepRequirement = 'normal' | 'deadline' | 'required';
 
@@ -61,11 +66,17 @@ async function resolveForceSleepAfterMs(env: Env): Promise<number> {
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_NODE_LIFETIME_FORCE_SLEEP_AFTER_MS;
 }
 
+/** The workspace whose sleep is being classified, for the recent-work extension. */
+export interface SleepRequirementWorkspace {
+  id: string;
+  projectId: string | null;
+}
+
 export async function resolveSleepRequirement(
   env: Env,
   node: SleepRequirementNode,
   now: Date,
-  options: { requestedByPerson: boolean }
+  options: { requestedByPerson: boolean; workspace?: SleepRequirementWorkspace | null }
 ): Promise<SleepRequirement> {
   if (options.requestedByPerson) return 'required';
   if (!isLifetimeGovernedNode(node)) return 'normal';
@@ -83,11 +94,39 @@ export async function resolveSleepRequirement(
     }) === 'normal'
       ? Number.POSITIVE_INFINITY
       : await resolveForceSleepAfterMs(env);
-  return classifySleepRequirement(node, now, {
+  const requirement = classifySleepRequirement(node, now, {
     absoluteMaxLifetimeMs,
     forceSleepAfterMs,
     requestedByPerson: false,
   });
+  if (requirement === 'normal' || !options.workspace) return requirement;
+  return (await nodeLifetimeExtendedByRecentWork(env, node, now, options.workspace))
+    ? 'normal'
+    : requirement;
+}
+
+/**
+ * Past the node lifetime, a workspace whose agent is visibly working keeps normal sleep rules
+ * (sleep only when idle) until `operations.runtimeCeilingActiveWorkMaxHours`; the node sweep
+ * keeps its node for the same reason (`node-cleanup/absolute-lifetime-recent-work.ts`). Without
+ * this, the sleep sweep ended a working turn at node age 24 h + leeway. A failed read keeps the
+ * lifetime requirement.
+ */
+async function nodeLifetimeExtendedByRecentWork(
+  env: Env,
+  node: SleepRequirementNode,
+  now: Date,
+  workspace: SleepRequirementWorkspace
+): Promise<boolean> {
+  if (!workspace.projectId) return false;
+  const config = await resolveRecentWorkExtensionConfig(env);
+  if (!config) return false;
+  const createdAt = Date.parse(node.nodeCreatedAt ?? '');
+  if (!Number.isFinite(createdAt) || now.getTime() - createdAt > config.hardCeilingMs) {
+    return false;
+  }
+  const lastWorkAt = await loadWorkspaceLastWorkAt(env, workspace.projectId, workspace.id);
+  return isRecentWork(lastWorkAt, now.getTime(), config.windowMs);
 }
 
 /**
@@ -101,7 +140,6 @@ export function isPersonRequiredSleepEpisode(
   } | null
 ): boolean {
   return Boolean(
-    row?.sleepEpisodeStartedAt &&
-      row.sleepRequiredEpisodeStartedAt === row.sleepEpisodeStartedAt
+    row?.sleepEpisodeStartedAt && row.sleepRequiredEpisodeStartedAt === row.sleepEpisodeStartedAt
   );
 }

@@ -1199,6 +1199,47 @@ describe('absolute ceiling: a task that is visibly working is kept', () => {
     expect(taskRow().status).toBe('failed');
   });
 
+  it('still sleeps a conversation at the ceiling, and extends one whose sleep grace is spent', async () => {
+    // Within the 1 h sleep grace the conversation path wins: sleep at turn end, never a kill.
+    seedTask({ startedAt: T0 - 24 * HOUR - 10 * MINUTE });
+    seedLiveRuntime({
+      generationStartedAt: T0 - 24 * HOUR - 10 * MINUTE,
+      nodeHeartbeatAt: T0 - 30_000,
+    });
+    seedAcpSession({ heartbeatAt: T0 - 20_000 });
+    d1.prepare(
+      `INSERT INTO agent_sessions (id, workspace_id, user_id, status, created_at, updated_at)
+       VALUES (?, ?, 'user-1', 'running', ?, ?)`
+    ).run(ACP_ID, WORKSPACE_ID, iso(T0 - 25 * HOUR), iso(T0 - 25 * HOUR));
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: T0 - 2 * MINUTE,
+      now: T0 - 2 * MINUTE,
+    });
+
+    await recoverStuckTasks(env());
+    expect(taskRow()).toEqual({ status: 'in_progress', error_message: null });
+    expect(loggedEvents('info', 'stuck_task.ceiling_sleep_requested')).toHaveLength(1);
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toHaveLength(0);
+
+    // Two hours past the ceiling the grace is spent; recent work still keeps it running.
+    vi.setSystemTime(T0 + 2 * HOUR);
+    heartbeat(Date.now() - 10_000);
+    d1.prepare('DELETE FROM session_snapshots').run();
+    // A new turn is real work; a same-turn re-report of 'prompting' would not be.
+    promptTurnEnded(Date.now() - 2 * HOUR, Date.now() - 3 * MINUTE);
+    upsertActivityState(doSql, ACP_ID, {
+      activity: 'prompting',
+      observedAt: Date.now() - MINUTE,
+      now: Date.now() - MINUTE,
+    });
+    await recoverStuckTasks(env());
+    expect(taskRow()).toEqual({ status: 'in_progress', error_message: null });
+    expect(loggedEvents('info', 'stuck_task.ceiling_recent_work')).toContainEqual(
+      expect.objectContaining({ action: 'extended' })
+    );
+  });
+
   /** A degraded read must never weaken the cost backstop. */
   it('applies the ceiling when the session state cannot be read', async () => {
     seedWorkingTask(25 * HOUR);

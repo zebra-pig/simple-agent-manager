@@ -32,15 +32,26 @@ export async function nodeHasRecentAgentWork(
   const nodeAgeMs = now.getTime() - createdAtMs;
   if (nodeAgeMs > Math.max(recentWork.hardCeilingMs, config.absoluteMaxLifetimeMs)) return false;
 
-  const rows = await env.DATABASE.prepare(
-    `SELECT id, project_id FROM workspaces
-     WHERE node_id = ? AND status IN ('running', 'recovery') AND project_id IS NOT NULL
-     ORDER BY id LIMIT ?`
-  )
-    .bind(node.id, config.workspaceSweepLimit)
-    .all<{ id: string; project_id: string }>();
+  let workspaces: Array<{ id: string; project_id: string }>;
+  try {
+    const rows = await env.DATABASE.prepare(
+      `SELECT id, project_id FROM workspaces
+       WHERE node_id = ? AND status IN ('running', 'recovery') AND project_id IS NOT NULL
+       ORDER BY id LIMIT ?`
+    )
+      .bind(node.id, config.workspaceSweepLimit)
+      .all<{ id: string; project_id: string }>();
+    workspaces = rows.results;
+  } catch (err) {
+    // Fail closed for this node only: the lifetime applies, and the sweep moves on.
+    log.warn('node_cleanup.absolute_lifetime_recent_work_lookup_failed', {
+      nodeId: node.id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
 
-  for (const workspace of rows.results) {
+  for (const workspace of workspaces) {
     const lastWorkAt = await loadWorkspaceLastWorkAt(env, workspace.project_id, workspace.id);
     if (isRecentWork(lastWorkAt, now.getTime(), recentWork.windowMs)) {
       log.info('node_cleanup.absolute_lifetime_extended_recent_work', {
