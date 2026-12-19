@@ -17,7 +17,7 @@
  * (`AUTO_RESUMABLE_BLOCKED_REASONS`); a changed credential or an expired approval keeps the
  * person's Resume. A `waiting` wait whose retry is due right now is left to its own schedule.
  *
- * Budget (rule 47): one indexed page (`idx_tasks_provider_limit_parked`, migration 0271) of at
+ * Budget (rule 47): one indexed page (`idx_tasks_provider_limit_parked`, migration 0273) of at
  * most `PROVIDER_LIMIT_CAPACITY_SWEEP_BATCH` parked tasks, oldest change first, and per task a
  * few bounded reads (pool keys, newest window per type, wait intents). A task this sweep acts on
  * changes its `updated_at`, so the page rotates.
