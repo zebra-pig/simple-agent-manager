@@ -17,7 +17,12 @@ import type { Env } from '../../env';
 import { log } from '../../lib/logger';
 import { taskProvisionedNodeConditionSql } from '../../services/node-teardown-provenance';
 import { preservedVmRetirementActivitySql } from '../../services/preserved-vm-retirement';
+import {
+  type RecentWorkExtensionConfig,
+  resolveRecentWorkExtensionConfig,
+} from '../../services/runtime-recent-work';
 import { prepareAbsoluteLifetimeRelease } from './absolute-lifetime-preservation';
+import { nodeHasRecentAgentWork } from './absolute-lifetime-recent-work';
 import { selectMaxLifetimeCandidates } from './max-lifetime-candidates';
 export {
   sweepDestroyingHandoffNodes,
@@ -132,7 +137,9 @@ export async function sweepStaleWarmNodes(
  *  - `maxLifetimeMs` (4h): node is older than the limit AND holds no active workspaces.
  *  - `absoluteMaxLifetimeMs` (24h): node is older than the hard ceiling AND no workspace
  *    has reported activity within the idle window — even if a workspace row still claims
- *    to be `running`.
+ *    to be `running`. A node whose agent did real work within
+ *    `operations.runtimeCeilingRecentWorkWindowMinutes` is kept until
+ *    `operations.runtimeCeilingActiveWorkMaxHours` (`absolute-lifetime-recent-work.ts`).
  *
  * The second ceiling exists because the first one skips any node with an active
  * workspace, so a workspace row wedged in `running` made a node immortal. Two
@@ -157,6 +164,8 @@ export async function sweepMaxLifetimeNodes(
     idleThreshold,
   });
 
+  // Resolved on first need: only busy nodes past the absolute ceiling read it.
+  let recentWork: RecentWorkExtensionConfig | null | undefined;
   for (const node of candidates) {
     const pastAbsoluteCeiling = node.created_at < absoluteThreshold;
     const workspacesIdle = node.last_activity < idleThreshold;
@@ -193,6 +202,18 @@ export async function sweepMaxLifetimeNodes(
         maxLifetimeMs: config.maxLifetimeMs,
       });
 
+      result.lifetimeSkipped++;
+      continue;
+    }
+
+    // A session that is visibly working keeps its node past the absolute ceiling, up to the
+    // recent-work hard ceiling (`absolute-lifetime-recent-work.ts`); idle ones still sleep.
+    if (node.active_ws_count > 0) recentWork ??= await resolveRecentWorkExtensionConfig(env);
+    if (
+      node.active_ws_count > 0 &&
+      recentWork &&
+      (await nodeHasRecentAgentWork(env, node, now, config, recentWork))
+    ) {
       result.lifetimeSkipped++;
       continue;
     }

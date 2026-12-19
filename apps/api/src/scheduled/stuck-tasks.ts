@@ -45,6 +45,10 @@ import { maybeJsonRecord } from '../lib/runtime-validation';
 import { persistError } from '../services/observability';
 import * as projectDataService from '../services/project-data';
 import { preserveProviderLimitWait } from '../services/provider-limit-reconciliation';
+import {
+  type RecentWorkExtensionConfig,
+  resolveRecentWorkExtensionConfig,
+} from '../services/runtime-recent-work';
 import { expireSleepingConversation } from '../services/session-expiry';
 import {
   convergeStaleTaskSleep,
@@ -1122,6 +1126,9 @@ export async function recoverStuckTasks(env: Env): Promise<StuckTaskResult> {
     DEFAULT_TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS
   );
   const mismatchGraceMs = parseMs(env.TASK_DO_MISMATCH_GRACE_MS, DEFAULT_TASK_DO_MISMATCH_GRACE_MS);
+  // Read lazily, once per sweep: only tasks past the absolute ceiling need it.
+  let recentWorkConfig: Promise<RecentWorkExtensionConfig | null> | undefined;
+  const recentWork = () => (recentWorkConfig ??= resolveRecentWorkExtensionConfig(env));
   const maxCandidates = parseMs(
     env.STUCK_TASK_MAX_CANDIDATES_PER_SWEEP,
     DEFAULT_STUCK_TASK_MAX_CANDIDATES_PER_SWEEP
@@ -1379,6 +1386,7 @@ export async function recoverStuckTasks(env: Env): Promise<StuckTaskResult> {
                 nowMs: now.getTime(),
                 absoluteCeilingMs,
                 sleepGraceMs: ceilingSleepGraceMs,
+                recentWork: await recentWork(),
                 // Hand the workspace snapshot to the liveness probe so the
                 // fall-through path does not repeat the same point lookup
                 // (`.claude/rules/47`).

@@ -51,6 +51,11 @@
  */
 import type { Env } from '../env';
 import { log } from '../lib/logger';
+import {
+  isRecentWork,
+  loadWorkspaceLastWorkAt,
+  type RecentWorkExtensionConfig,
+} from '../services/runtime-recent-work';
 import { queueWorkspaceSessionSleep } from '../services/session-sleep-queue';
 import {
   loadRuntimeWorkspaceSnapshot,
@@ -101,7 +106,8 @@ export type RunawayCostCeilingVerdict =
         | 'session_sleep_unknown'
         | 'superseded_live'
         | 'supersession_unknown'
-        | 'session_sleep_requested';
+        | 'session_sleep_requested'
+        | 'recent_work';
     }
   /**
    * Terminalize. `superseded` selects the benign lifecycle label over a failure.
@@ -321,6 +327,41 @@ async function ceilingSupersessionGate(
   return { verdict: null, superseded: supersession === 'terminal' };
 }
 
+/**
+ * A task whose agent is visibly working is not a runaway: past the ceiling it keeps running
+ * while its session work clock moved within the window, up to the hard ceiling. Only a
+ * successfully read, still-allocated workspace qualifies; any failed read applies the ceiling.
+ */
+async function ceilingRecentWorkGate(
+  env: Env,
+  task: RunawayCostCeilingInput,
+  readFailed: boolean,
+  runtimeGenerationMs: number,
+  opts: {
+    nowMs: number;
+    absoluteCeilingMs: number;
+    recentWork?: RecentWorkExtensionConfig | null;
+  }
+): Promise<boolean> {
+  const config = opts.recentWork;
+  if (!config || readFailed || !task.workspace_id) return false;
+  if (runtimeGenerationMs > Math.max(config.hardCeilingMs, opts.absoluteCeilingMs)) return false;
+  const lastWorkAt = await loadWorkspaceLastWorkAt(env, task.project_id, task.workspace_id);
+  const recent = isRecentWork(lastWorkAt, opts.nowMs, config.windowMs);
+  log.info('stuck_task.ceiling_recent_work', {
+    taskId: task.id,
+    projectId: task.project_id,
+    workspaceId: task.workspace_id,
+    runtimeGenerationMs,
+    absoluteCeilingMs: opts.absoluteCeilingMs,
+    hardCeilingMs: config.hardCeilingMs,
+    lastWorkAgeMs: typeof lastWorkAt === 'number' ? opts.nowMs - lastWorkAt : null,
+    windowMs: config.windowMs,
+    action: recent ? 'extended' : 'ceiling_applies',
+  });
+  return recent;
+}
+
 /** The terminal reason for a ceiling verdict that is not a supersession. */
 export function runawayCostCeilingReason(
   verdict: Extract<RunawayCostCeilingVerdict, { kind: 'terminalize' }>,
@@ -348,9 +389,11 @@ export function runawayCostCeilingReason(
  * then apply sleep and supersession gates. A conversation within the immutable
  * sleep grace is handed to the existing D1 sleep queue before terminalization.
  *
- * Deliberately pays no ProjectData DO / container / ACP round-trips — a property
- * pinned by `stuck-tasks.test.ts` "without probing liveness". The indexed D1 reads and optional sleep-queue writes are reached only by
- * tasks already past the soft execution timeout (`.claude/rules/47`).
+ * Pays no liveness probe, container or ACP round-trip — a property pinned by
+ * `stuck-tasks.test.ts` "without probing liveness". The indexed D1 reads and optional
+ * sleep-queue writes are reached only by tasks already past the soft execution timeout, and the
+ * one ProjectData session-state read of the recent-work gate only by tasks past the ceiling
+ * itself (`.claude/rules/47`).
  */
 export async function evaluateRunawayCostCeiling(
   env: Env,
@@ -360,6 +403,8 @@ export async function evaluateRunawayCostCeiling(
     absoluteCeilingMs: number;
     /** `TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS`, resolved by the caller. */
     sleepGraceMs: number;
+    /** Recent-work extension (`services/runtime-recent-work.ts`); null or omitted disables it. */
+    recentWork?: RecentWorkExtensionConfig | null;
     preloadWorkspace?: (snapshot: RuntimeWorkspaceSnapshot | null, outcome: 'ok' | 'error') => void;
   }
 ): Promise<RunawayCostCeilingVerdict> {
@@ -394,6 +439,14 @@ export async function evaluateRunawayCostCeiling(
 
   const { verdict, superseded } = await ceilingSupersessionGate(env, task, runtimeGenerationMs);
   if (verdict) return verdict;
+
+  if (
+    !superseded &&
+    !sleep.graceExpired &&
+    (await ceilingRecentWorkGate(env, task, readFailed, runtimeGenerationMs, opts))
+  ) {
+    return { kind: 'preserve', reason: 'recent_work' };
+  }
 
   // Prefer preserving a conversation through the existing sleep owner. The grace
   // ages from runtime creation, never the queue timestamp: repeated sweeps cannot

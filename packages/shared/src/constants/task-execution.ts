@@ -32,6 +32,18 @@ export const DEFAULT_TASK_RUN_ABSOLUTE_CEILING_MS = 24 * 60 * 60 * 1000;
  * (SESSION_SLEEP_IN_FLIGHT_MAX_AGE_MS). Override via TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS. */
 export const DEFAULT_TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS = 60 * 60 * 1000;
 
+/** Recent-work window (minutes) for the runtime ceilings. Past TASK_RUN_ABSOLUTE_CEILING_MS (task)
+ * or NODE_ABSOLUTE_MAX_LIFETIME_MS (auto-provisioned node), a runtime whose agent did real work
+ * within this window (the session work clock, `sessionWorkAnchor`; heartbeats never move it) is
+ * kept running instead of being failed or force-slept. Matches the 30-minute stale-turn bound.
+ * Admin setting `operations.runtimeCeilingRecentWorkWindowMinutes`; 0 turns the extension off. */
+export const DEFAULT_RUNTIME_CEILING_RECENT_WORK_WINDOW_MINUTES = 30;
+
+/** Hard ceiling (hours) for the recent-work extension. Past this age (runtime generation for a
+ * task, node age for a node) recent work no longer defers either ceiling, so stuck or looping work
+ * is still bounded. Admin setting `operations.runtimeCeilingActiveWorkMaxHours`. */
+export const DEFAULT_RUNTIME_CEILING_ACTIVE_WORK_MAX_HOURS = 72;
+
 /** Default threshold (ms) for a task stuck in 'queued' status. Override via TASK_STUCK_QUEUED_TIMEOUT_MS env var.
  * Must be > TASK_RUNNER_AGENT_READY_TIMEOUT_MS (15 min) to avoid the stuck-task cron killing tasks
  * that are legitimately waiting for cloud-init to finish. Cloud-init takes 8-12 min on Hetzner.
