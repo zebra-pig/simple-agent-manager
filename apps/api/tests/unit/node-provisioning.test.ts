@@ -189,10 +189,10 @@ describe('node limit enforcement', () => {
     }
   );
 
-  it('uses the default limit of ten and rejects counts above it', async () => {
-    for (let index = 0; index < 11; index++) seedNode(`existing-${index}`);
+  it('uses the default limit of twenty and rejects counts above it', async () => {
+    for (let index = 0; index < 21; index++) seedNode(`existing-${index}`);
     await expect(handleNodeProvisioning(makeState(), makeContext())).rejects.toMatchObject({
-      message: 'Maximum 10 nodes allowed. Cannot auto-provision.',
+      message: 'Maximum 20 nodes allowed. Cannot auto-provision.',
       permanent: true,
     });
     expect(createNodeRecord).not.toHaveBeenCalled();

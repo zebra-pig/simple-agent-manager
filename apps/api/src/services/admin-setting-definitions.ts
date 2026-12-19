@@ -121,6 +121,7 @@ export type AdminSettingName =
   | 'operations.nodeLifetimeForceSleepAfterMs'
   | 'operations.runtimeCeilingRecentWorkWindowMinutes'
   | 'operations.runtimeCeilingActiveWorkMaxHours'
+  | 'operations.vmProvisioningConcurrency'
   | 'operations.sessionStaleTurnNoWorkMinutes'
   | 'operations.projectDataArchiveMinStorageUsagePercent'
   | 'operations.projectDataArchiveStorageTelemetryMaxAgeHours'

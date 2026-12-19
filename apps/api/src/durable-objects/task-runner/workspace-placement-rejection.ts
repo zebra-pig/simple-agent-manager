@@ -27,9 +27,14 @@ import {
   isNodePastLifetimeAdmissionCutoff,
   LIFETIME_ADMISSION_CUTOFF_REASON,
 } from '../../services/node-lifetime-admission';
-import { releaseVmProvisioningLease } from '../../services/vm-admission-control';
+import {
+  getVmAdmissionConfig,
+  releaseVmProvisioningLease,
+  waitForVmAdmissionCapacity,
+} from '../../services/vm-admission-control';
 import { trustedWorkspaceNodeCapacityColumnsSql } from '../../services/workspace-admission-sql';
 import { loadActiveWorkspaceReservationUsage } from '../../services/workspace-reservation-usage';
+import { buildAdmissionIdentity, scheduleAdmissionWait } from './node-provisioning-admission';
 import { getTaskReservation } from './node-selection-shared';
 import { persistPlacementDiagnostics } from './placement-diagnostics';
 import type { TaskRunnerContext, TaskRunnerState } from './types';
@@ -157,6 +162,9 @@ export async function handleWorkspacePlacementRefused(
     await resumeWorkspacePlacementFallback(state, rc);
     return;
   }
+  if (rejections >= maxRejections && (await waitAfterPlacementRefusals(state, rc, nodeId))) {
+    return;
+  }
   if (rejections >= maxRejections) {
     // Keep stepResults.nodeId/autoProvisioned: cleanupOnFailure warm-hands-off a node this
     // task provisioned and leaves a reused node alone.
@@ -188,6 +196,76 @@ export async function handleWorkspacePlacementRefused(
   state.admissionScopeKey = null;
   state.admissionLeaseToken = null;
   await rc.advanceToStep(state, 'node_selection');
+}
+
+/**
+ * Capacity that refused a placement is busy, not gone: park the task on the admission queue and
+ * reselect (or provision) when the backoff fires, instead of failing it. On 2026-12-19 FilmKit
+ * tasks failed after ~530 s of refusals while other nodes were about to free up.
+ *
+ * A node this task provisioned is handed off exactly like the one-time fallback
+ * (`resumeWorkspacePlacementFallback`): ownership moves to the node, it is warm-handed-off for
+ * any task it fits, and it is excluded from this task's re-adoption. All such waits together are
+ * bounded by VM_ADMISSION_WAIT_TIMEOUT_MS from the first one, on this runner's own clock (the
+ * admission row's deadline restarts whenever the wait reason changes). Returns false when the
+ * caller must fail as before: admission not enforced, no scope, or the bound is spent.
+ */
+export async function waitAfterPlacementRefusals(
+  state: TaskRunnerState,
+  rc: TaskRunnerContext,
+  nodeId: string
+): Promise<boolean> {
+  const config = getVmAdmissionConfig(rc.env);
+  if (config.mode !== 'enforce') return false;
+  const nowMs = Date.now();
+  if (
+    state.placementRefusalWaitStartedAt &&
+    nowMs - state.placementRefusalWaitStartedAt > config.waitTimeoutMs
+  ) {
+    return false;
+  }
+  const identity = await buildAdmissionIdentity(state, rc);
+  if (!identity) return false;
+  const wait = await waitForVmAdmissionCapacity(rc.env, identity, 'workspace_placement_refused');
+  if (wait.kind === 'expired') return false;
+
+  log.info('task_runner_do.workspace_placement_refused_waiting', {
+    taskId: state.taskId,
+    nodeId,
+    nextRetryAt: wait.nextRetryAt,
+    waitDeadlineAt: wait.waitDeadlineAt,
+  });
+  state.placementRefusalWaitStartedAt ??= nowMs;
+  if (state.stepResults.claimedWarmNodeId === nodeId) {
+    await relinquishWarmClaim(state, rc, nodeId);
+  }
+  if (state.stepResults.autoProvisioned && state.stepResults.nodeId === nodeId) {
+    // Hand the empty node off and stop re-adopting it; this also releases the lease, resets the
+    // placement state and advances to node selection.
+    state.rejectedAutoProvisionedNodeId = nodeId;
+    await rc.ctx.storage.put('state', state);
+    await resumeWorkspacePlacementFallback(state, rc);
+  } else {
+    await releaseVmProvisioningLease(
+      rc.env,
+      state.admissionScopeKey,
+      state.taskId,
+      state.admissionLeaseToken,
+      'workspace_placement_refused'
+    );
+    state.admissionScopeKey = null;
+    state.admissionLeaseToken = null;
+    state.workspacePlacementRejections = 0;
+    state.stepResults.nodeId = null;
+    state.stepResults.autoProvisioned = false;
+    state.stepResults.provisionedVmSize = null;
+    state.stepResults.capacityPlacementSnapshot = null;
+    state.stepResults.rankedStartupBacklog = null;
+    await rc.advanceToStep(state, 'node_selection');
+  }
+  // Resume at node selection only when the backoff fires: the wait replaces the alarm.
+  await scheduleAdmissionWait(state, rc, wait);
+  return true;
 }
 
 /**

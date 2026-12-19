@@ -1,4 +1,5 @@
 import type { Env } from '../env';
+import { resolveAdminSetting } from './admin-settings-resolution';
 import type {
   VmAdmissionConfig,
   VmAdmissionExpired,
@@ -21,6 +22,16 @@ import {
 } from './vm-admission-control-types';
 import { activeProviderCapacityCooldown } from './vm-admission-provider-capacity';
 import { wakeVmAdmissionWaiters } from './vm-admission-wakeup';
+import {
+  PROVISIONING_SLOT_SEPARATOR,
+  provisioningLeaseBaseScopeKey,
+  provisioningSlotScopeKey,
+} from './vm-provisioning-slots';
+
+async function resolveProvisioningSlotCount(env: Env): Promise<number> {
+  const value = Number(await resolveAdminSetting(env, 'operations.vmProvisioningConcurrency'));
+  return Number.isInteger(value) && value >= 1 ? value : 1;
+}
 
 export {
   getVmAdmissionConfig,
@@ -327,6 +338,49 @@ export async function tryAcquireVmProvisioningLease(
     );
   }
 
+  const slots = await resolveProvisioningSlotCount(env);
+  const slotPrefix = `${input.scopeKey}${PROVISIONING_SLOT_SEPARATOR}`;
+  // A task holds at most one slot: keep the one it owns before trying any other.
+  const owned = await first<{ scope_key: string }>(
+    env.DATABASE,
+    `SELECT scope_key FROM vm_provisioning_leases
+     WHERE owner_task_id = ? AND (scope_key = ? OR substr(scope_key, 1, ?) = ?)
+     ORDER BY scope_key LIMIT 1`,
+    // D1 refuses LIKE patterns this long ("pattern too complex"): compare the prefix instead.
+    [input.taskId, input.scopeKey, slotPrefix.length, slotPrefix]
+  );
+  const slotKeys = Array.from({ length: slots }, (_, slot) =>
+    provisioningSlotScopeKey(input.scopeKey, slot)
+  );
+  const order = owned?.scope_key ? [owned.scope_key] : slotKeys;
+  let earliestRetryAt: string | null = null;
+  for (const slotKey of order) {
+    const result = await tryLeaseSlot(env, input, slotKey, config);
+    if (result.kind === 'granted') {
+      await markProvisioningGranted(env, input, result.fencingToken, result.reason);
+      return { kind: 'granted', scopeKey: slotKey, fencingToken: result.fencingToken };
+    }
+    if (
+      result.retryAt &&
+      (!earliestRetryAt || (parseIsoMs(result.retryAt) ?? 0) < (parseIsoMs(earliestRetryAt) ?? 0))
+    ) {
+      earliestRetryAt = result.retryAt;
+    }
+  }
+  return waitForVmAdmissionCapacity(env, input, 'compatible_node_provisioning', earliestRetryAt);
+}
+
+type LeaseSlotResult =
+  | { kind: 'granted'; fencingToken: number; reason: VmAdmissionReason }
+  | { kind: 'held'; retryAt: string | null };
+
+/** One provisioning slot: claim it, keep it, recover it from a dead owner, or report it held. */
+async function tryLeaseSlot(
+  env: Env,
+  input: VmTaskAdmissionIdentity,
+  slotKey: string,
+  config: VmAdmissionConfig
+): Promise<LeaseSlotResult> {
   const nowMs = Date.now();
   const now = toIso(nowMs);
   const expiresAt = toIso(nowMs + config.leaseTtlMs);
@@ -341,7 +395,7 @@ export async function tryAcquireVmProvisioningLease(
     `
   )
     .bind(
-      input.scopeKey,
+      slotKey,
       input.taskId,
       input.provider,
       input.credentialDomainKey,
@@ -355,34 +409,23 @@ export async function tryAcquireVmProvisioningLease(
     .run();
 
   if (changes(inserted) > 0) {
-    await markProvisioningGranted(env, input, 1, 'provisioning_lease_held');
-    return { kind: 'granted', scopeKey: input.scopeKey, fencingToken: 1 };
+    return { kind: 'granted', fencingToken: 1, reason: 'provisioning_lease_held' };
   }
 
-  const existing = await getLease(env, input.scopeKey);
-  if (!existing) {
-    return waitForVmAdmissionCapacity(env, input, 'compatible_node_provisioning');
-  }
+  const existing = await getLease(env, slotKey);
+  if (!existing) return { kind: 'held', retryAt: null };
 
   const existingExpiresMs = parseIsoMs(existing.expires_at) ?? 0;
   if (existing.owner_task_id === input.taskId && existingExpiresMs > nowMs) {
-    await renewVmProvisioningLease(env, input.scopeKey, input.taskId, existing.fencing_token);
-    await markProvisioningGranted(env, input, existing.fencing_token, 'provisioning_lease_held');
+    await renewVmProvisioningLease(env, slotKey, input.taskId, existing.fencing_token);
     return {
       kind: 'granted',
-      scopeKey: input.scopeKey,
       fencingToken: existing.fencing_token,
+      reason: 'provisioning_lease_held',
     };
   }
 
-  if (existingExpiresMs > nowMs) {
-    return waitForVmAdmissionCapacity(
-      env,
-      input,
-      'compatible_node_provisioning',
-      existing.expires_at
-    );
-  }
+  if (existingExpiresMs > nowMs) return { kind: 'held', retryAt: existing.expires_at };
 
   if (await isLiveInflightNode(env, existing.inflight_node_id)) {
     const recoveryExpiresAt = toIso(nowMs + config.leaseTtlMs);
@@ -402,12 +445,7 @@ export async function tryAcquireVmProvisioningLease(
         existing.fencing_token
       )
       .run();
-    return waitForVmAdmissionCapacity(
-      env,
-      input,
-      'compatible_node_provisioning',
-      recoveryExpiresAt
-    );
+    return { kind: 'held', retryAt: recoveryExpiresAt };
   }
 
   const stolen = await env.DATABASE.prepare(
@@ -447,30 +485,24 @@ export async function tryAcquireVmProvisioningLease(
       now,
       expiresAt,
       now,
-      input.scopeKey,
+      slotKey,
       now
     )
     .run();
 
   if (changes(stolen) > 0) {
-    const updated = await getLease(env, input.scopeKey);
+    const updated = await getLease(env, slotKey);
     if (updated?.owner_task_id === input.taskId) {
-      await markProvisioningGranted(env, input, updated.fencing_token, 'lease_expired_recovered');
       return {
         kind: 'granted',
-        scopeKey: input.scopeKey,
         fencingToken: updated.fencing_token,
+        reason: 'lease_expired_recovered',
       };
     }
   }
 
-  const current = await getLease(env, input.scopeKey);
-  return waitForVmAdmissionCapacity(
-    env,
-    input,
-    'compatible_node_provisioning',
-    current?.expires_at ?? null
-  );
+  const current = await getLease(env, slotKey);
+  return { kind: 'held', retryAt: current?.expires_at ?? null };
 }
 
 export async function renewVmProvisioningLease(
@@ -584,7 +616,11 @@ export async function releaseVmProvisioningLease(
           .run();
   const released = changes(result) > 0;
   if (released) {
-    await wakeVmAdmissionWaiters(env, { scopeKey, reason: wakeReason });
+    // Waiters are keyed by the base scope; a slot key wakes the same queue.
+    await wakeVmAdmissionWaiters(env, {
+      scopeKey: provisioningLeaseBaseScopeKey(scopeKey),
+      reason: wakeReason,
+    });
   }
   return released;
 }
@@ -635,13 +671,41 @@ export async function markVmAdmissionPlaced(
     .bind(input.nodeId, now, now, input.taskId)
     .run();
   await setTaskAdmissionMirror(env, input.taskId, 'placed', 'placed', null);
-  await releaseVmProvisioningLease(
-    env,
-    input.scopeKey ?? admission?.scope_key,
-    input.taskId,
-    input.fencingToken ?? admission?.fencing_token,
-    'admission_placed'
-  );
+  if (input.scopeKey) {
+    await releaseVmProvisioningLease(
+      env,
+      input.scopeKey,
+      input.taskId,
+      input.fencingToken,
+      'admission_placed'
+    );
+    return;
+  }
+  // No lease key in the runner state: release whichever slot of the scope this task still owns
+  // (the admission row stores only the base key, and a slot's token is meaningless for it).
+  const owned = admission?.scope_key
+    ? await first<{ scope_key: string; fencing_token: number }>(
+        env.DATABASE,
+        `SELECT scope_key, fencing_token FROM vm_provisioning_leases
+         WHERE owner_task_id = ? AND (scope_key = ? OR substr(scope_key, 1, ?) = ?)
+         LIMIT 1`,
+        [
+          input.taskId,
+          admission.scope_key,
+          `${admission.scope_key}${PROVISIONING_SLOT_SEPARATOR}`.length,
+          `${admission.scope_key}${PROVISIONING_SLOT_SEPARATOR}`,
+        ]
+      )
+    : null;
+  if (owned) {
+    await releaseVmProvisioningLease(
+      env,
+      owned.scope_key,
+      input.taskId,
+      owned.fencing_token,
+      'admission_placed'
+    );
+  }
 }
 
 export async function cancelVmTaskAdmission(

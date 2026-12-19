@@ -1275,7 +1275,7 @@ An out-of-range weight makes the unit fail to load, which would take the slice h
 
 | Variable                                           | Default            | Description                                                                                                                         |
 | -------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_NODES_PER_USER`                               | `10`               | Max nodes per user                                                                                                                  |
+| `MAX_NODES_PER_USER`                               | `20`               | Max nodes per user                                                                                                                  |
 | `TASK_RUN_NODE_CPU_SHARE_BUDGET_PERCENT`           | `100`              | CPU millicore share budget per node for aggregate workspace reservations                                                            |
 | `TASK_RUN_NODE_HOST_MEMORY_RESERVE_MB`             | `1024`             | Memory reserved for the host/VM agent; offering selection, admission and the workload-slice cap all subtract it                     |
 | `TASK_RUN_NODE_DISK_PRESSURE_THRESHOLD_PERCENT`    | `80`               | Fresh node disk telemetry at or above this percent vetoes new VM workspace and deployment admission                                 |

@@ -40,11 +40,13 @@ export function diagnostic(present: unknown, code: string) {
           ? 'runtime_connection'
           : /permission|approval|authorization/i.test(text)
             ? 'authorization_or_human_input'
-            : /boot|provision|startup/i.test(text)
-              ? 'startup'
-              : /cleanup|delet|teardown/i.test(text)
-                ? 'cleanup'
-                : 'unspecified';
+            : /capacity|placement|nodes allowed|node limit|host reserve|valid host/i.test(text)
+              ? 'capacity'
+              : /boot|provision|startup/i.test(text)
+                ? 'startup'
+                : /cleanup|delet|teardown/i.test(text)
+                  ? 'cleanup'
+                  : 'unspecified';
   return {
     code,
     category,

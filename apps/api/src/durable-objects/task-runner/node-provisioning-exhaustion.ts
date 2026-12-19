@@ -74,10 +74,13 @@ export interface ProvisioningExhaustionPlan {
 
 /**
  * True when capacity exhaustion should park the task on the admission queue
- * instead of failing it. Only the pool's own `queue` policy authorizes waiting.
+ * instead of failing it. A pool's own policy decides; an unpooled run (one size-only attempt, no
+ * operator-chosen policy) waits too: waiting for the same machine substitutes nothing, and failing
+ * a task because the cloud is momentarily out of hosts is what 2026-12-19 asked to stop.
  */
 export function exhaustionPolicyQueues(plan: ProvisioningExhaustionPlan): boolean {
-  return plan.policy === 'queue';
+  if (plan.policy === 'queue') return true;
+  return plan.attempts.length === 1 && plan.attempts[0]?.candidate === null;
 }
 
 export function buildProvisioningExhaustionPlan(

@@ -120,7 +120,11 @@ describe('normal admission after provisioned-node fallback', () => {
 
   it('serializes two fallback owners through one real provisioning lease before provider allocation', async () => {
     const { sqlite, state, rc } = fixture;
+    // This pins the single-slot lease; parallel provisioning slots have their own tests
+    // (`tests/workers/vm-admission-provisioning-slots.test.ts`).
     sqlite.exec(`
+      INSERT OR REPLACE INTO platform_settings (key, value, updated_at, updated_by)
+        VALUES ('operations.vmProvisioningConcurrency', '1', '2026-12-19T00:00:00Z', NULL);
       UPDATE capacity_pools SET max_nodes = 4;
       INSERT INTO nodes (id, user_id, name, status, capacity_pool_id, runtime, node_role, node_class)
         VALUES ('second-rejected-node', 'user-1', 'Second occupied host', 'running', 'pool-1', 'vm', 'workspace', 'managed');

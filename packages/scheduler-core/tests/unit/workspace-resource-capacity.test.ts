@@ -930,3 +930,77 @@ describe('default disk admission threshold', () => {
     }
   });
 });
+
+/**
+ * 2026-12-19, FilmKit: workspaces asking 15360 MB (an a8-ram16 minus the 1024 MB reserve) failed
+ * after repeated refusals because a fresh 16 GB node idles at 655-1278 MB, above the reserve.
+ */
+describe('exact-fit request on a fresh node', () => {
+  const policy = resolveWorkspaceAdmissionPolicy(
+    {} as Parameters<typeof resolveWorkspaceAdmissionPolicy>[0]
+  );
+  function a8ram16(usedMb: number) {
+    return {
+      id: 'a8-ram16',
+      providerInstanceId: 'server-a8',
+      observedProviderInstanceVcpuCount: 8,
+      observedProviderInstanceMemoryMb: 16384,
+      observedProviderInstanceDiskGb: 100,
+      observedHardwareSource: 'observed',
+      lastHeartbeatAt: new Date().toISOString(),
+      lastMetrics: JSON.stringify({
+        cpuLoadAvg1: 0.1,
+        memoryPercent: (usedMb / 16384) * 100,
+        diskPercent: 5,
+      }),
+    };
+  }
+  const filmKit = reservation({ cpuMillis: 8000, memoryMb: 15360, diskMb: 20 * 1024 });
+
+  it('admits it while idle host overhead is within the empty-node tolerance', () => {
+    for (const usedMb of [655, 1024, 1278, 1536]) {
+      const result = evaluateWorkspaceReservationCapacity(
+        a8ram16(usedMb),
+        emptyUsage(),
+        filmKit,
+        policy
+      );
+      expect(result.reasons, `${usedMb} MB used`).toEqual([]);
+    }
+  });
+
+  it('still refuses an empty node whose unexplained use is real, not idle overhead', () => {
+    const result = evaluateWorkspaceReservationCapacity(
+      a8ram16(3000),
+      emptyUsage(),
+      filmKit,
+      policy
+    );
+    expect(result.reasons).toContain(MEASURED_MEMORY_OVERRUN_REASON);
+  });
+
+  it('keeps the strict guard once a tenant is on the node', () => {
+    // A 1 GB tenant plus a 14 GB request fills the usable 15 GB exactly. With a tenant the
+    // 1278 MB of unexplained use is charged in full, so the request is refused.
+    const tenant = usage({ activeCount: 1, cpuMillis: 1000, memoryMb: 1024, diskMb: 1024 });
+    const fill = reservation({ cpuMillis: 4000, memoryMb: 14336, diskMb: 20 * 1024 });
+    expect(
+      evaluateWorkspaceReservationCapacity(a8ram16(1278), tenant, fill, policy).reasons
+    ).toContain(MEASURED_MEMORY_OVERRUN_REASON);
+  });
+
+  it('lets two 7 GB workspaces share a 16 GB node', () => {
+    const half = reservation({ cpuMillis: 4000, memoryMb: 7168, diskMb: 20 * 1024 });
+    const first = evaluateWorkspaceReservationCapacity(a8ram16(1278), emptyUsage(), half, policy);
+    expect(first.reasons).toEqual([]);
+    const tenant = usage({ activeCount: 1, cpuMillis: 4000, memoryMb: 7168, diskMb: 20 * 1024 });
+    expect(
+      evaluateWorkspaceReservationCapacity(a8ram16(1278), tenant, half, policy).reasons
+    ).toEqual([]);
+    // A third does not fit the 15 GB usable budget.
+    const two = usage({ activeCount: 2, cpuMillis: 8000, memoryMb: 14336, diskMb: 40 * 1024 });
+    expect(evaluateWorkspaceReservationCapacity(a8ram16(1278), two, half, policy).admitted).toBe(
+      false
+    );
+  });
+});
