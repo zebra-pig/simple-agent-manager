@@ -33,6 +33,7 @@
  *     task that has started before is a wake — this backstops gate 1 against a
  *     dropped WebSocket frame leaving the list entry stale.
  */
+import { isWakeWaitReason } from '@simple-agent-manager/shared';
 import type { Dispatch, SetStateAction } from 'react';
 import { useEffect } from 'react';
 import type { NavigateFunction } from 'react-router';
@@ -90,6 +91,7 @@ export function useProvisioningTracker({
             requestedVmSize: task.requestedVmSize ?? prev.requestedVmSize,
             provisionedVmSize: task.provisionedVmSize ?? prev.provisionedVmSize,
             providerLimitHeld: isProviderLimitHeld(task),
+            waitReason: isWakeWaitReason(task.admissionReason) ? task.admissionReason : null,
           };
           if (task.workspaceId && !prev.workspaceId) next.workspaceId = task.workspaceId;
           return next;
@@ -177,6 +179,7 @@ export function useProvisioningTracker({
           requestedVmSize: task.requestedVmSize ?? null,
           provisionedVmSize: task.provisionedVmSize ?? null,
           providerLimitHeld: isProviderLimitHeld(task),
+          waitReason: isWakeWaitReason(task.admissionReason) ? task.admissionReason : null,
         });
       } catch {
         // Transient failure (offline blip, 5xx). Retry a bounded number of

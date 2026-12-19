@@ -1,5 +1,5 @@
 import type { TaskExecutionStep } from '@simple-agent-manager/shared';
-import { EXECUTION_STEP_LABELS } from '@simple-agent-manager/shared';
+import { EXECUTION_STEP_LABELS, WAKE_WAIT_REASON_LABELS } from '@simple-agent-manager/shared';
 import { Button } from '@simple-agent-manager/ui';
 import { Ban, Check, Server, XCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -69,6 +69,11 @@ function asSentence(label: string): string {
 function getDetail(state: ProvisioningState): string | null {
   if (state.errorMessage) return state.errorMessage;
   if (isTerminal(state.status)) return null;
+  // Waiting for capacity can last much longer than a boot; say why instead of "2–4 minutes"
+  // (e.g. the cloud account's quota is used up: production, 2026-12-19, node cap above quota).
+  if (state.executionStep === 'waiting_for_node_capacity' && state.waitReason) {
+    return WAKE_WAIT_REASON_LABELS[state.waitReason];
+  }
   const detail = state.executionStep
     ? asSentence(EXECUTION_STEP_LABELS[state.executionStep])
     : 'Waiting for the task runner.';

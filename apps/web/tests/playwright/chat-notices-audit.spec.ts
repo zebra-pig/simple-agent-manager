@@ -79,7 +79,7 @@ async function dismissOnboarding(page: Page) {
   });
 }
 
-async function openProvisioningChat(page: Page) {
+async function openProvisioningChat(page: Page, task: Record<string, unknown> = {}) {
   await dismissOnboarding(page);
   await setupSleepingChatMocks(page, {
     user: MOCK_USER,
@@ -97,6 +97,7 @@ async function openProvisioningChat(page: Page) {
       outputBranch: LONG_BRANCH,
       startedAt: null,
       workspaceId: null,
+      ...task,
     },
   });
   await page.goto('/projects/proj-test-1/chat/session-1');
@@ -185,6 +186,24 @@ for (const viewport of [
 
       await assertNoOverflow(page);
       await screenshot(page, `chat-notices-provisioning-${viewport.name.toLowerCase()}`);
+    });
+
+    test('provisioning waiting on the cloud quota says so', async ({ page }) => {
+      // Node 26 on a 200 vCPU Infomaniak project: Nova refuses the create with a quota fault and
+      // the task waits on `provider_account_capacity`; the slab names it, not "2–4 minutes".
+      await openProvisioningChat(page, {
+        executionStep: 'waiting_for_node_capacity',
+        admissionState: 'waiting',
+        admissionReason: 'provider_account_capacity',
+      });
+      const notice = page.getByTestId('provisioning-indicator');
+      await expect(notice).toContainText('Provisioning VM · 1 of 4');
+      await expect(notice).toContainText("Your cloud account's quota is used up. Retrying...");
+      await expect(notice).not.toContainText('2–4 minutes');
+      const noticeBox = await notice.boundingBox();
+      expect(noticeBox!.x + noticeBox!.width).toBeLessThanOrEqual(viewport.width);
+      await assertNoOverflow(page);
+      await screenshot(page, `chat-notices-provisioning-quota-${viewport.name.toLowerCase()}`);
     });
 
     test('a wake shows as a capsule floating over the conversation', async ({ page }) => {
