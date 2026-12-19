@@ -3621,6 +3621,16 @@ export async function recordQuestionWithdrawn(
   );
 }
 
+/** Stalled-task watch: claim a sleeping task's next wake or its one report (2026-12). */
+export async function claimStalledTaskWake(
+  env: Env,
+  projectId: string,
+  input: Parameters<ProjectData['claimStalledTaskWake']>[0]
+): ReturnType<ProjectData['claimStalledTaskWake']> {
+  const stub = await getStub(env, projectId);
+  return stub.claimStalledTaskWake(input);
+}
+
 /** The task outcome of an expired question held in D1 `asks` (inbox slice G). */
 export async function expireQuestionAsk(
   env: Env,

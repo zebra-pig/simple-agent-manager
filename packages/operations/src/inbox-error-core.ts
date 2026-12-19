@@ -26,7 +26,16 @@ import { createAsk } from './inbox-ask-create-core';
 import type { OperationContext, OperationDeps } from './types';
 
 /** What failed. The dedupe key is `error:<source>:<subjectId>`. */
-export const SYSTEM_ERROR_SOURCES = ['task', 'wake', 'sleep', 'automation', 'delivery'] as const;
+export const SYSTEM_ERROR_SOURCES = [
+  'task',
+  'wake',
+  'sleep',
+  'automation',
+  'delivery',
+  // A task that stopped working without finishing and did not resume when SAM woke it
+  // (`apps/api/src/scheduled/stalled-task-watch.ts`).
+  'stall',
+] as const;
 export type SystemErrorSource = (typeof SYSTEM_ERROR_SOURCES)[number];
 
 const ACTION_LABELS: Record<InboxErrorAction, string> = {
@@ -43,6 +52,7 @@ const SOURCE_ACTIONS: Record<SystemErrorSource, readonly InboxErrorAction[]> = {
   sleep: ['open_chat'],
   automation: ['resume'],
   delivery: ['open_chat'],
+  stall: ['open_chat'],
 };
 
 export function systemErrorKey(source: SystemErrorSource, subjectId: string): string {

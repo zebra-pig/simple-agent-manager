@@ -46,6 +46,7 @@ import { runScheduledSessionSnapshotPurge } from './session-snapshot-purge';
 import { runSessionTaskReconciliation } from './session-task-reconciliation';
 import { runDeadWakeClaimReconciliation } from './session-wake-claim-reconciliation';
 import { runSetupSessionSweep } from './setup-session-sweep';
+import { runStalledTaskWatch } from './stalled-task-watch';
 import { recoverStuckTasks } from './stuck-tasks';
 import { createSweepIsolator } from './sweep-isolation';
 import { runTerminalSessionLedgerReconciliation } from './terminal-session-ledger-reconciliation';
@@ -167,6 +168,9 @@ export async function scheduled(
   const inboxAutomationErrorSweep = await sweeps.isolate('inbox_automation_error_sweep', () =>
     runInboxAutomationErrorSweep(env)
   );
+  // Sleeping tasks that stopped without finishing or registering a wait: one indexed read, then
+  // at most stallWatch.batchSize wakes or reports (`stalled-task-watch.ts`).
+  await sweeps.isolate('stalled_task_watch', () => runStalledTaskWatch(env));
   const sessionTaskRepair = await sweeps.isolate('session_task_reconciliation', () =>
     runSessionTaskReconciliation(env)
   );

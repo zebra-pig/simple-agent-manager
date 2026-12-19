@@ -118,6 +118,11 @@ import {
   syncProviderLimitAttention,
 } from './provider-limit-attention';
 import * as questionAsks from './question-asks';
+import {
+  claimStalledTaskWake,
+  type StalledTaskWakeDecision,
+  type StalledTaskWakeInput,
+} from './stalled-task-watch';
 import * as reconciliation from './reconciliation';
 import {
   holdReconciliationAfterArchive,
@@ -3077,6 +3082,14 @@ export class ProjectData extends DurableObject<Env> {
       { sessionId: input.sessionId, markerId: input.askId, reason: 'cancelled' },
       input.sessionId
     );
+  }
+
+  /**
+   * Stalled-task watch (`stalled-task-watch.ts`): whether a sleeping task-mode chat silently
+   * stopped, and if so claim its next wake or its one report. Local and synchronous.
+   */
+  async claimStalledTaskWake(input: StalledTaskWakeInput): Promise<StalledTaskWakeDecision> {
+    return claimStalledTaskWake(this.sql, input);
   }
 
   /**

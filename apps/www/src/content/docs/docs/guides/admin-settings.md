@@ -317,6 +317,21 @@ schedule (`apps/api/src/services/inbox/sweep.ts`, every five minutes):
 A changed setting applies to questions asked afterwards; an open question keeps the deadline it was
 given, and its reminders follow the current percentages.
 
+## Stalled-task watch
+
+Listed under **Operations**. A task-mode task that went to sleep without finishing and without
+registering a wait (event subscription, schedule, subtask wait or inbox item) is woken with a
+continue prompt; after the wakes are used up, or when SAM's automatic check-ins already gave up,
+its owner gets one inbox item with a push notification
+(`apps/api/src/scheduled/stalled-task-watch.ts`, every five minutes).
+
+| Setting                    | Default | Range   | What it controls                                                                            |
+| -------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------- |
+| `stallWatch.quietMinutes`  | 30      | 0–1,440 | Minutes without chat activity before a sleeping, unfinished task counts as stopped; 0 = off |
+| `stallWatch.maxWakes`      | 2       | 0–10    | Continue prompts SAM sends before it files the inbox item instead                           |
+| `stallWatch.batchSize`     | 10      | 1–50    | Stopped tasks one sweep wakes or reports at most                                            |
+| `stallWatch.lookbackHours` | 48      | 1–336   | How long after it went to sleep a task is still watched                                     |
+
 ## Run receipt
 
 Listed under **Chat**. Bounds for the [run receipt](/docs/reference/api/#get-apiprojectsprojectidtaskstaskidreceipt)
