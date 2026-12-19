@@ -26,6 +26,7 @@ import {
 } from './reconciliation-thresholds';
 import { parseRowOrNull } from './row-schemas';
 import { freshRuntimeWorkProgressAt } from './runtime-work-progress';
+import { hasRegisteredWait } from './stalled-task-watch';
 import type { Env } from './types';
 
 const log = createModuleLogger('reconciliation');
@@ -273,6 +274,9 @@ function resolveAcpSessionId(
   return acpRow.id;
 }
 
+/** How soon a chat that is waiting on something registered is looked at again. */
+const REGISTERED_WAIT_RECHECK_MS = 15 * 60_000;
+
 /**
  * Whether a tool call of this turn (a build, a test run, a subagent) is still running: one of the
  * turn's newest tool rows has a non-terminal status and no later terminal row for the same call.
@@ -348,6 +352,29 @@ function resolvePromptAction(
     'reconciliation.session_state'
   );
   if (stateRow?.activity !== 'prompting') {
+    // A finished turn that registered a wait (CI event subscription, wake-up schedule, subtask
+    // wait, queued message, question marker) is waiting, not stalled: no check-in, whose
+    // unanswered marker would fail a healthy task. Looked at again later; the wait's own wake
+    // (or the stalled-task watch once the chat sleeps) takes over.
+    if (hasRegisteredWait(sql, sessionId, now)) {
+      deferReconciliationCandidateUntil(sql, sessionId, now + REGISTERED_WAIT_RECHECK_MS);
+      return null;
+    }
+    // Background work the agent left running (a CI watch loop, a dev server) after its turn
+    // ended counts as waiting up to the active-work ceiling from the turn's end.
+    const turnEndedAt = stateRow?.activity_at ?? lastActivityAt;
+    if (
+      stateRow?.runtime_work_state === 'active' &&
+      typeof turnEndedAt === 'number' &&
+      now - turnEndedAt < hardPromptMs
+    ) {
+      deferReconciliationCandidateUntil(
+        sql,
+        sessionId,
+        Math.min(turnEndedAt + hardPromptMs, now + REGISTERED_WAIT_RECHECK_MS)
+      );
+      return null;
+    }
     return { action: 'checkin', promptStartedAt: 0, promptAgeMs: 0, stallDeadlineAt: null };
   }
   const promptStartedAt = stateRow.prompt_started_at || stateRow.activity_at || lastActivityAt;
