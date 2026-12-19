@@ -9,7 +9,8 @@ export const REQUEST_LOG_EXCLUDED_PATHS = new Set([
 ]);
 
 /**
- * Emit one structured event per HTTP request. The tail ingest path is excluded
+ * Sample successful HTTP request summaries at 1%; retain all rejected/failed requests.
+ * The tail ingest path is excluded
  * because logging it feeds the tail Worker back into the same endpoint.
  */
 export function requestLoggingMiddleware(
@@ -21,6 +22,9 @@ export function requestLoggingMiddleware(
 
     const path = new URL(c.req.url).pathname;
     if (REQUEST_LOG_EXCLUDED_PATHS.has(path)) return;
+    // Cloudflare head sampling also drops errors. Sample only this redundant
+    // success summary instead; application errors/warnings remain unsampled.
+    if (c.res.status < 400 && Math.random() >= 0.01) return;
 
     logger.info('http.request', {
       method: c.req.method,

@@ -137,12 +137,28 @@ function cacheSubscriberCount(count: number): void {
   subscriberCache.ts = Date.now();
 }
 
+/** Never forward the log transport's own events back into that transport. */
+function isIngestEvent(event: TraceItem): boolean {
+  if (!event.event || !('request' in event.event)) return false;
+  try {
+    const url = new URL(event.event.request.url);
+    return (
+      (url.hostname === 'internal' && url.pathname === '/api/admin/observability/logs/ingest') ||
+      (url.hostname === 'do-internal' && url.pathname === '/ingest')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export default {
   async tail(events: TraceItem[], env: Env): Promise<void> {
     // Extract log-level events from trace items
     const logEntries: TailWorkerEvent[] = [];
 
     for (const event of events) {
+      // Errors remain in Workers Logs; forwarding ingest failures would recurse.
+      if (isIngestEvent(event)) continue;
       if (!Array.isArray(event.logs)) continue;
 
       for (const log of event.logs) {

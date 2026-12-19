@@ -15,6 +15,17 @@ upload_source_maps = false
 [limits]
 cpu_ms = 30000
 
+# Fork observability budget: generated deploy environments inherit these overrides.
+# Keep every application log/exception; avoid automatic events for routine RPCs,
+# heartbeats, webhooks, crons and the tail ingest transport itself.
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = false
+
+[observability.traces]
+enabled = false
+
 # unicorn-magic exports toPath/traversePathUp only under the "node" condition.
 # Wrangler's esbuild resolves "default" which lacks them, breaking the
 # @mastra/core → execa → npm-run-path → unicorn-magic import chain.
