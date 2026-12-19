@@ -52,19 +52,53 @@ export async function presentBlockedProviderLimitWait(
   await projectData.syncProviderLimitAttention(env, task.projectId, task.id, task.chatSessionId);
 }
 
+/**
+ * Blocked reasons that only mean "SAM stopped waiting on its own", not "a person must review a
+ * change": fresh evidence of capacity may resume these automatically
+ * (`provider-limit-capacity-release.ts`). A changed credential, expired approval or missing
+ * recovery metadata keeps the explicit Resume.
+ */
+export const AUTO_RESUMABLE_BLOCKED_REASONS: readonly string[] = [
+  'Blocked: provider limit wake deadline expired. Review retained work before resuming.',
+  'Blocked: provider limit wait budget exhausted. Review the provider limit before resuming.',
+  'Blocked: provider limit reset outlives the saved snapshot; will need a fresh start after the limit resets.',
+];
+
+export interface ResumeProviderLimitOptions {
+  /**
+   * SAM resumes on fresh evidence of capacity, not on the owner's approval: a waiting wait
+   * qualifies too, and the released wait keeps the credential fence (admission blocks for review
+   * when the selected credential changed), unlike an owner Resume which accepts the current one.
+   */
+  automatic?: boolean;
+}
+
 /** Explicit owner approval accepts the current profile credential and starts a
  * fresh recovery claim. It never rewrites the snapshot or discards saved WIP. */
-export async function resumeProviderLimitTask(env: Env, task: schema.Task, ownerUserId: string) {
+export async function resumeProviderLimitTask(
+  env: Env,
+  task: schema.Task,
+  ownerUserId: string,
+  options: ResumeProviderLimitOptions = {}
+) {
+  const automatic = options.automatic === true;
   if (task.userId !== ownerUserId)
     throw errors.forbidden('Only the task owner can resume this task');
   const wait = parseProviderLimitWait(task.providerLimitWaitJson);
+  const resumable = automatic
+    ? wait?.phase === 'waiting' ||
+      (wait?.phase === 'blocked' && AUTO_RESUMABLE_BLOCKED_REASONS.includes(wait.reason))
+    : wait?.phase === 'blocked';
   if (
-    wait?.phase !== 'blocked' ||
+    !wait ||
+    !resumable ||
     !task.chatSessionId ||
     !['sleeping', 'queued', 'delegated', 'in_progress'].includes(task.status)
   )
     throw errors.conflict('This task is not blocked on a provider limit');
   const now = new Date().toISOString();
+  // What a failed resume restores: a waiting wait keeps its planned retry.
+  const retryAt = wait.phase === 'waiting' ? new Date(wait.nextRetryAt).toISOString() : null;
   const snapshot = await env.DATABASE.prepare(
     `SELECT id FROM session_snapshots WHERE project_id=? AND chat_session_id=? AND user_id=?
      AND sleeping_at IS NOT NULL AND ((status='available' AND degradation='none') OR (status='degraded' AND degradation IS NOT NULL AND degradation!='none')) AND expires_at>?`
@@ -107,9 +141,15 @@ export async function resumeProviderLimitTask(env: Env, task: schema.Task, owner
         throw errors.conflict('The task runner is unavailable');
     } catch (error) {
       await env.DATABASE.prepare(
-        `UPDATE tasks SET provider_limit_wait_json=?,admission_state='provider_limit_blocked',admission_reason=? WHERE id=? AND status='queued' AND workspace_id IS NULL AND provider_limit_wait_json IS NULL`
+        `UPDATE tasks SET provider_limit_wait_json=?,admission_state=?,admission_reason=?,admission_next_retry_at=? WHERE id=? AND status='queued' AND workspace_id IS NULL AND provider_limit_wait_json IS NULL`
       )
-        .bind(task.providerLimitWaitJson, wait.reason, task.id)
+        .bind(
+          task.providerLimitWaitJson,
+          `provider_limit_${wait.phase}`,
+          wait.reason,
+          retryAt,
+          task.id
+        )
         .run();
       throw error;
     }
@@ -124,7 +164,9 @@ export async function resumeProviderLimitTask(env: Env, task: schema.Task, owner
     phase: 'released',
     attempts: 1,
     ownerOverride: undefined,
-    scheduleKey: `provider-limit:${task.id}:resume:${crypto.randomUUID()}`,
+    // Only an owner Resume carries the `resume:` key that lets admission accept a changed
+    // credential (`provider-limit-admission.ts`); an automatic resume keeps that fence.
+    scheduleKey: `provider-limit:${task.id}:${automatic ? 'capacity' : 'resume'}:${crypto.randomUUID()}`,
   });
   const results = await env.DATABASE.batch([
     env.DATABASE.prepare(
@@ -167,10 +209,17 @@ export async function resumeProviderLimitTask(env: Env, task: schema.Task, owner
   if (result.status !== 'waking') {
     // Approval did not launch: retain a supported retry instead of losing the CTA.
     await env.DATABASE.prepare(
-      `UPDATE tasks SET provider_limit_wait_json=?,admission_state='provider_limit_blocked',admission_reason=?
+      `UPDATE tasks SET provider_limit_wait_json=?,admission_state=?,admission_reason=?,admission_next_retry_at=?
        WHERE id=? AND provider_limit_wait_json IS ? AND workspace_id IS NULL AND status='sleeping'`
     )
-      .bind(task.providerLimitWaitJson, wait.reason, task.id, released)
+      .bind(
+        task.providerLimitWaitJson,
+        `provider_limit_${wait.phase}`,
+        wait.reason,
+        retryAt,
+        task.id,
+        released
+      )
       .run();
     await presentBlockedProviderLimitWait(env, task, wait);
     throw errors.conflict(`Unable to resume the saved task: ${result.reason}`);

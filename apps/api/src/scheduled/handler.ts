@@ -16,6 +16,7 @@ import { runInboxAskSweep } from '../services/inbox/sweep';
 import { runInboxSystemErrorSweep } from '../services/inbox/system-errors';
 import { runLifecycleLatencyWatchdog } from '../services/lifecycle-latency';
 import { isOperationalLoopEnabled } from '../services/operational-kill-switch';
+import { releaseProviderLimitWaitsWithCapacity } from '../services/provider-limit-capacity-release';
 import { runRuntimeSecretRequestSweep } from '../services/runtime-secret-request-maintenance';
 import { checkProvisioningTimeouts } from '../services/timeout';
 import { migrateOrphanedWorkspaces } from '../services/workspace-migration';
@@ -105,6 +106,11 @@ export async function scheduled(
     reconcileDiagnosticIncidents(env)
   );
   const stuckTasks = await sweeps.isolate('stuck_tasks', () => recoverStuckTasks(env));
+  // One indexed page of parked tasks; resumes those whose provider capacity is back
+  // (`services/provider-limit-capacity-release.ts`).
+  const providerLimitCapacity = await sweeps.isolate('provider_limit_capacity_release', () =>
+    releaseProviderLimitWaitsWithCapacity(env)
+  );
   const timedOut = await sweeps.isolate('provisioning_timeouts', () =>
     checkProvisioningTimeouts(env.DATABASE, env, env.OBSERVABILITY_DATABASE)
   );
@@ -321,6 +327,9 @@ export async function scheduled(
     stuckTasksFailedInProgress: stuckTasks?.failedInProgress,
     stuckTasksHeartbeatSkipped: stuckTasks?.heartbeatSkipped,
     stuckTaskErrors: stuckTasks?.errors,
+    providerLimitCapacityNudged: providerLimitCapacity?.nudged,
+    providerLimitCapacityResumed: providerLimitCapacity?.resumed,
+    providerLimitCapacityFailed: providerLimitCapacity?.failed,
     stuckTaskDoHealthChecked: stuckTasks?.doHealthChecked,
     observabilityPurgedByAge: observabilityPurge?.deletedByAge,
     observabilityPurgedByCount: observabilityPurge?.deletedByCount,

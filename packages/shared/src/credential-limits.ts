@@ -219,3 +219,33 @@ export function credentialLimitSummaryAsOf(
     level: worstCredentialLimitLevel(windows.map((window) => window.level)),
   };
 }
+
+/** Plan-quota window families a usage sample reports (not request-rate headers). */
+const QUOTA_WINDOW_PREFIXES = ['claude.', 'codex.', 'opencode.'] as const;
+
+/** The generic window SAM records when a prompt is refused for a provider limit. */
+export const PROMPT_REJECTION_WINDOW_TYPE = 'provider.prompt_rejection';
+
+/** True for a provider plan-quota window (`codex.primary`, `claude.seven_day`, …). */
+export function isQuotaWindowType(windowType: string): boolean {
+  return QUOTA_WINDOW_PREFIXES.some((prefix) => windowType.startsWith(prefix));
+}
+
+/**
+ * Whether fresh quota samples outrank a prompt rejection seen at `rejectedAt`: the credential has
+ * at least one quota window, and the newest sample of every one of them is `allowed` and was
+ * taken after the rejection. A rejection whose quota windows were not all re-sampled since stays
+ * in force (until its reset), so missing evidence never releases a limit.
+ *
+ * `windows` holds the newest sample per window type of one credential (or of one quota pool).
+ */
+export function isRejectionSupersededByFreshQuota(
+  rejectedAt: number,
+  windows: readonly { windowType: string; status: string; observedAt: number }[]
+): boolean {
+  const quota = windows.filter((window) => isQuotaWindowType(window.windowType));
+  return (
+    quota.length > 0 &&
+    quota.every((window) => window.status === 'allowed' && window.observedAt > rejectedAt)
+  );
+}
