@@ -2,7 +2,8 @@
  * Visible blocked state for a managed node whose cloud VM cannot be torn down by SAM.
  *
  * `cleanup_blocked_reason` is what operators read (the `node_destroying_too_long` anomaly, the
- * admin node view); `alertNodeCleanupBlocked` is the existing rate-limited operator alert. A node
+ * admin node view); `alertNodeCleanupBlocked` is the existing rate-limited operator alert, and
+ * `notifyNodeTeardownBlocked` tells the person who can attest past the refusal. A node
  * that can never be torn down automatically must surface here rather than retry silently
  * (`.claude/rules/71`, rule 47).
  */
@@ -10,6 +11,7 @@ import type { Env } from '../env';
 import { log } from '../lib/logger';
 import { resolveCleanupConfig } from '../scheduled/node-cleanup/config';
 import type { NodeTeardownBlockedError } from './node-teardown-authority';
+import { notifyNodeTeardownBlocked } from './node-teardown-blocked-notice';
 import { persistError } from './observability';
 import type { NodeRow } from './strict-node-deletion-shared';
 
@@ -136,6 +138,9 @@ export async function recordNodeTeardownBlocked(
       now,
       resolveCleanupConfig(env).ownershipAlertIntervalMs
     );
+    // The alert above reaches the error log only; a person must also hear when the next step is
+    // theirs (attest the server is gone). Deduplicated per runtime and refusal.
+    await notifyNodeTeardownBlocked(env, node, error.reason, now.getTime());
   } catch (recordError) {
     log.error('node_teardown.blocked_record_failed', {
       nodeId: node.id,

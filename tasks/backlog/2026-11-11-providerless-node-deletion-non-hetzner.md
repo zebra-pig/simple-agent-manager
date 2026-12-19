@@ -27,3 +27,13 @@ tunnel and `{nodeId}.vm` CNAME stay journaled as live.
 - [ ] Other providers either gain an equivalent proof or surface a user-visible
       "attest removal" action in the node UI, instead of a bare 409.
 - [ ] A test per provider for: absent, present, and inventory-incomplete (stays refused).
+
+## Reconciliation (2026-12-19, providerless adoption fix)
+
+Partly shipped. The non-Hetzner refusal no longer runs before the inventory is read: on every
+provider, a server in the exact credential's inventory that carries the node's exact ownership labels
+has its ID recorded and is deleted by ID (`adoptStrictProviderlessVm()`,
+`apps/api/src/services/node-providerless-inventory.ts`). An empty inventory still blocks as
+`teardown_allocation_unresolved`, and the owner (or superadmins, for SAM capacity) now gets a
+notification linking to the attest action (`notifyNodeTeardownBlocked()`). Still open: a GCP
+complete-inventory absence proof (first acceptance criterion).

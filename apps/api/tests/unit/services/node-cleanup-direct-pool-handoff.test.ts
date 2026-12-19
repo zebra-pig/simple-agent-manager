@@ -430,7 +430,10 @@ describe('direct managed pool VM stopped handoff cleanup', () => {
     ).toEqual({ status: 'destroying', cleanup_backoff_until: expect.any(String) });
   });
 
-  it('fails closed for a provider whose inventory completeness is not guaranteed', async () => {
+  // The pinned credential is a Hetzner one, so it cannot resolve for a GCP row: nothing is listed
+  // and nothing deleted. (Presence-based adoption for non-Hetzner providers:
+  // providerless-infomaniak-adoption.test.ts.)
+  it('fails closed when the pinned credential does not resolve for the node provider', async () => {
     const f = await handoffFixture();
     f.sqlite.exec(`DELETE FROM session_snapshots; DELETE FROM workspaces;`);
     f.sqlite

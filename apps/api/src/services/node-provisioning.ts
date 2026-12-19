@@ -30,6 +30,7 @@ import {
   resolveEnvironmentLabel,
   resolveInstallationId,
 } from './node-provider-labels';
+import { findServerAfterLostCreate } from './node-providerless-inventory';
 import { buildNodeCloudInit } from './node-provisioning-cloud-init';
 import { handleNodeProvisioningFailure } from './node-provisioning-failure';
 import { resolveHetznerBaseImageOverride } from './node-provisioning-image';
@@ -145,6 +146,8 @@ export async function provisionNode(
   let tunnelJournaled = false;
   let tunnelPhase: NodeTunnelProvisioningPhase | null = null;
   let providerCreateRequested = false;
+  // Server ID found in the exact inventory after a create failed without one (see below).
+  let adoptedProviderInstanceId: string | null = null;
   const attributionUserId = node.credentialAttributionUserId ?? node.userId;
   const attributionProjectId =
     node.credentialAttributionSource === 'project'
@@ -393,6 +396,11 @@ export async function provisionNode(
           { cause: err }
         );
       }
+      if (!durable && !providerCreateRejected) {
+        // The create may have allocated a server whose ID was lost (a timed-out POST or read):
+        // record it on the failed node so teardown deletes it by ID instead of blocking forever.
+        adoptedProviderInstanceId = await findServerAfterLostCreate(provider, { ...node, runtimeIncarnationId: provisioningRuntimeIncarnationId }, env, err, providerContext);
+      }
       throw err;
     }
     // From here on a durable attempt publishes what it created or adopted regardless of the
@@ -589,7 +597,7 @@ export async function provisionNode(
     return { allocationConfirmed: true };
   } catch (err) {
     await handleNodeProvisioningFailure(err, {
-      env, node, options, durable, db, tunnelJournaled, provisioningRuntimeIncarnationId, tunnelPhase, providerCreateRequested, providerContext, attemptedProvider, resolvedCredentialBinding, providerCreateRejected, providerAllocationRejected, providerRejectionProofAt, rejectedPlacementPredicate,
+      env, node, options, durable, db, tunnelJournaled, provisioningRuntimeIncarnationId, tunnelPhase, providerCreateRequested, providerContext, attemptedProvider, resolvedCredentialBinding, providerCreateRejected, providerAllocationRejected, providerRejectionProofAt, rejectedPlacementPredicate, adoptedProviderInstanceId,
     });
   }
 }
