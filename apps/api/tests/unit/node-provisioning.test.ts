@@ -237,6 +237,8 @@ describe('provisioning service handoff', () => {
         vmSize: 'medium',
         vmLocation: 'hel1',
         cloudProvider: 'hetzner',
+        // Durable provenance: survives a wake clearing tasks.auto_provisioned_node_id.
+        taskProvisioned: true,
       })
     );
     expect(provisionNode).toHaveBeenCalledWith(
