@@ -171,6 +171,59 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+/**
+ * 2026-12-19: node 01M9AC72 (task_provisioned 0) lost its task link when its conversation was
+ * woken, and no sweep looked at it again for 11 days. A TaskRunner node now carries the
+ * node-local proof, so the sweeps keep seeing it without the task link.
+ */
+describe('task provenance survives a cleared task link', () => {
+  it('reaps an idle node with the node-local proof and no task link', async () => {
+    seedNode({ id: 'woken-away', createdAt: ago(3 * HOUR), updatedAt: ago(2 * 1000) });
+    sqlite?.prepare('UPDATE nodes SET task_provisioned = 1 WHERE id = ?').run('woken-away');
+    seedWorkspace({
+      id: 'ws-woken-away',
+      nodeId: 'woken-away',
+      status: 'stopped',
+      updatedAt: ago(7 * HOUR),
+    });
+
+    const result = await runNodeCleanupSweep(makeEnv());
+
+    expect(deleteCalls).toContain('woken-away');
+    expect(result.orphanedNodesDestroyed).toBe(1);
+  });
+
+  it('control: without the proof or a task link no sweep touches it (the 01M9AC72 shape)', async () => {
+    seedNode({ id: 'immortal', createdAt: ago(3 * HOUR), updatedAt: ago(2 * 1000) });
+    seedWorkspace({
+      id: 'ws-immortal',
+      nodeId: 'immortal',
+      status: 'stopped',
+      updatedAt: ago(7 * HOUR),
+    });
+
+    await runNodeCleanupSweep(makeEnv());
+
+    expect(deleteCalls).not.toContain('immortal');
+  });
+
+  it('still refuses to destroy a node that holds a sleeping workspace with no runtime deletion proof', async () => {
+    seedNode({ id: 'sleeping-holder', createdAt: ago(30 * HOUR), updatedAt: ago(2 * 1000) });
+    sqlite?.prepare('UPDATE nodes SET task_provisioned = 1 WHERE id = ?').run('sleeping-holder');
+    seedWorkspace({
+      id: 'ws-sleeping-holder',
+      nodeId: 'sleeping-holder',
+      status: 'sleeping',
+      updatedAt: ago(20 * HOUR),
+    });
+
+    await runNodeCleanupSweep(makeEnv());
+
+    // Its state has no preserved snapshot: the node is surfaced as blocked, never destroyed.
+    expect(deleteCalls).not.toContain('sleeping-holder');
+  });
+});
+
 describe('idle reaping is immune to heartbeat activity', () => {
   it('reaps an idle node whose updated_at is refreshed by heartbeats every few seconds', async () => {
     // The exact production shape: node created 10h ago, its only workspace stopped
