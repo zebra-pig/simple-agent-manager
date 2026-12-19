@@ -133,6 +133,7 @@ export interface RunReceiptAccount {
 export interface RunReceiptResources {
   /** False when no resource history was recorded for the run (Instant runs record none). */
   measured: boolean;
+  /** Working-set peak (excludes reclaimable page cache); the raw peak for older recordings. */
   peakMemoryBytes: number | null;
   requestedMemoryMb: number | null;
   peakCpuMillis: number | null;

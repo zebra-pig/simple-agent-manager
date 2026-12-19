@@ -57,7 +57,11 @@ export type InsightsSetupTokens =
       merged: number;
     };
 
-/** Peak memory across runs, against what they asked for. */
+/**
+ * Peak memory across runs, against what they asked for. Each run's peak is its working set
+ * (memory in use minus reclaimable page cache); runs recorded before the working set existed
+ * report their raw peak, which includes cache.
+ */
 export type InsightsSetupMemory =
   | { state: 'not_recorded' }
   | {

@@ -14,8 +14,9 @@
  * - tokens per merged pull request: measured tokens of the runs that reported usage, counted once
  *   per chat (a woken run continues its predecessor's chat), divided by how many of those runs
  *   merged. Runs that reported nothing are left out, never estimated.
- * - memory p90 / requested: nearest-rank 90th percentile of each run's peak memory
- *   (`workspace_resource_summaries.memory_peak_bytes`), against the median reservation.
+ * - memory p90 / requested: nearest-rank 90th percentile of each run's peak working set
+ *   (`workspace_resource_summaries.memory_working_set_peak_bytes`, per row falling back to the
+ *   cache-inclusive `memory_peak_bytes`), against the median reservation.
  */
 import type {
   InsightsSetupGroup,
