@@ -55,9 +55,10 @@ export function setupRunsStatement(
   mem AS (
     -- Working set (cgroup memory.current minus inactive_file): what the workload really holds.
     -- memory_peak_bytes counts reclaimable page cache, which fills any idle RAM; only summaries
-    -- recorded before the working set existed fall back to it.
+    -- recorded before the working set existed fall back to it, per row, so a newer row's
+    -- working set never hides an older row's larger raw peak.
     SELECT rs.task_id, count(*) AS mem_rows,
-           coalesce(max(rs.memory_working_set_peak_bytes), max(rs.memory_peak_bytes)) AS mem_peak,
+           max(coalesce(rs.memory_working_set_peak_bytes, rs.memory_peak_bytes)) AS mem_peak,
            total(rs.oom_count) AS mem_oom
       FROM picked k
       CROSS JOIN workspace_resource_summaries rs ON rs.project_id = ? AND rs.task_id = k.id

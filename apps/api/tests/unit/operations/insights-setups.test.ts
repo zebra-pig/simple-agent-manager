@@ -567,11 +567,20 @@ describe('projectSetups', () => {
     }
     run('legacy', { skill_id: 'do' });
     memory('legacy', 5);
+    // A woken run with an old-agent row (raw 5.5 GB, no working set) and a newer 1 GB working set:
+    // the larger per-row value counts, the new row must not hide the old one.
+    run('mixed', { skill_id: 'do' });
+    memory('mixed', 5.5);
+    memory('mixed', 14, {
+      memory_working_set_peak_bytes: Math.round(1 * GIB),
+      memory_working_set_sample_count: 10,
+    });
 
     const result = await projectSetups(ctx(), { projectId: 'p', groupBy: 'skill', nowMs: NOW });
     const group = result.groups.find((g) => g.key === 'do');
-    // Eleven peaks: 3.0..6.6 GB working sets plus the legacy 5 GB; nearest-rank p90 is the 10th.
-    expect(group?.memory).toMatchObject({ state: 'measured', runs: 11 });
+    // Twelve peaks: 3.0..6.6 GB working sets, the legacy 5 GB and the mixed run's 5.5 GB;
+    // nearest-rank p90 is the 11th.
+    expect(group?.memory).toMatchObject({ state: 'measured', runs: 12 });
     const measured = group?.memory.state === 'measured' ? group.memory : null;
     expect(measured?.p90Bytes).toBe(Math.round(6.2 * GIB));
     expect(measured?.maxBytes).toBe(Math.round(6.6 * GIB));
