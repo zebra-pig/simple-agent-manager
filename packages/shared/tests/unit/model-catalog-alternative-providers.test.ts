@@ -5,17 +5,19 @@ import { getModelGroupsForAgent, getModelsForAgent, isKnownModel } from '../../s
 const OPENCODE_CONSUMERS = ['opencode'] as const;
 
 const EXPECTED_OPENCODE_MODELS = [
+  'opencode/gpt-6.3-astra',
+  'opencode/muse-ember-1.1-free',
+  'opencode-go/muse-ember-1.1-free',
   'opencode/hy4-flash-free',
   'opencode/gemini-4-hydrogen',
   'opencode/gemini-4-neon',
   'opencode/gpt-6.2-astra',
   'opencode/gpt-6.2-sol',
   'opencode/tidepool-alpha-free',
-  'opencode/qwen4-max-free',
   'opencode/gemini-4-carbon',
   'opencode/claude-fable-5-2',
   'opencode/muse-ember-1.0',
-  'opencode-go/hy4-flash-free',
+  'opencode-go/hy4-flash',
   'opencode-go/qwen4-max',
   'opencode-go/longcat-2.5',
 
@@ -26,11 +28,10 @@ const EXPECTED_OPENCODE_MODELS = [
   'opencode/claude-sonnet-5',
   'opencode/claude-sonnet-5-5',
   'opencode/claude-haiku-5-5',
-  'opencode/beam-free',
   'opencode/iceman-free',
   'opencode-go/hy4',
   'opencode/muse-wonder-1.0',
-  'opencode/flint-40b-free',
+  'opencode/flint-v1.1-free',
   'opencode-go/iceman-contributor-free',
   'opencode-go/minimax-m3.1-flash',
   'opencode/deepseek-v4.1-flash-free',
@@ -53,13 +54,12 @@ const EXPECTED_OPENCODE_MODELS = [
   'opencode-go/gpt-6-luna',
   'opencode-go/grok-4.7',
   'opencode-go/gpt-5.6-luna',
-  'opencode-go/hy3',
   'opencode-go/kimi-k3',
   'opencode-go/muse-spark-1.3-contributor',
   'opencode-go/qwen3.8-max',
   'opencode-go/claude-haiku-5-5',
   'opencode-go/kimi-k3.1-pro',
-  'opencode-go/step-5-preview',
+  'opencode-go/step-5',
 ] as const;
 
 const EXPECTED_GROUP_LABELS = ['OpenCode', 'OpenCode Go'] as const;
@@ -87,13 +87,13 @@ describe('OpenCode model catalog entries', () => {
     expect(namesById.get('opencode/gemini-4-carbon')).toBe('Gemini 4 Carbon');
     expect(namesById.get('opencode/claude-fable-5-2')).toBe('Claude Fable 5.2');
     expect(namesById.get('opencode/muse-ember-1.0')).toBe('Muse Ember 1.0');
-    expect(namesById.get('opencode-go/hy4-flash-free')).toBe('Hy4 flash Free');
+    expect(namesById.get('opencode-go/hy4-flash')).toBe('Hy4 flash');
     expect(namesById.get('opencode-go/qwen4-max')).toBe('Qwen4 Max');
     expect(namesById.get('opencode-go/longcat-2.5')).toBe('LongCat-2.5');
     expect(namesById.get('opencode/deepseek-v4.1-flash')).toBe('DeepSeek V4.1 Flash 1017');
     expect(namesById.get('opencode-go/deepseek-v4.1-flash')).toBe('DeepSeek V4.1 Flash 1017');
     expect(namesById.get('opencode/muse-wonder-1.0')).toBe('Muse Wonder');
-    expect(namesById.get('opencode/flint-40b-free')).toBe('Flint 40B Free');
+    expect(namesById.get('opencode/flint-v1.1-free')).toBe('Flint 1.1 Free');
     expect(namesById.get('opencode-go/iceman-contributor-free')).toBe('Iceman Contributor Free');
     expect(namesById.get('opencode-go/minimax-m3.1-flash')).toBe('MiniMax M3.1 Flash');
     expect(namesById.get('opencode-go/gemini-4-argon')).toBe('Gemini 4 Argon');
@@ -109,12 +109,12 @@ describe('OpenCode model catalog entries', () => {
     expect(namesById.get('opencode/gpt-5.6-sol')).toBe('GPT-5.6 Sol');
     expect(namesById.get('opencode/grok-4.7')).toBe('Grok 4.7');
     expect(namesById.get('opencode/gemini-4-argon')).toBe('Gemini 4 Argon');
-    expect(namesById.get('opencode-go/step-5-preview')).toBe('Step 5 Preview');
+    expect(namesById.get('opencode-go/step-5')).toBe('Step 5');
     expect(namesById.get('opencode-go/deepseek-v4-pro')).toBe('DeepSeek V4 Pro');
     expect(namesById.get('opencode-go/gpt-6-luna')).toBe('GPT-6 Luna');
     expect(namesById.has('opencode-go/gpt-6.1-sol')).toBe(false);
     expect(namesById.get('opencode-go/gpt-5.6-luna')).toBe('GPT-5.6 Luna');
-    expect(namesById.get('opencode-go/hy3')).toBe('Hy3');
+    expect(namesById.has('opencode-go/hy3')).toBe(false);
     expect(namesById.get('opencode-go/kimi-k3')).toBe('Kimi K3');
     expect(namesById.get('opencode-go/kimi-k3.1-pro')).toBe('Kimi K3.1 Pro');
   });
@@ -148,6 +148,10 @@ describe('OpenCode model catalog entries', () => {
 
   it('excludes inactive Models.dev records from the static fallback', () => {
     for (const inactiveModelId of [
+      'opencode/claude-sonnet-4-5',
+      'opencode/flint-40b-free',
+      'opencode/tinsel-alpha-free',
+      'opencode/seaglass-alpha-free',
       'opencode/longcat-2.5-free',
       'opencode/minimax-m3.1-flash-free',
       'opencode/inkling-2-small-free',

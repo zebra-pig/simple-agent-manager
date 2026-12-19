@@ -1,4 +1,10 @@
 import { log } from '../../lib/logger';
+import { prepareMessageSessionHandoff } from '../../services/message-session-handoff';
+import {
+  sessionRecoveryAuthorityRevoked,
+  SessionRecoveryAuthorityRevokedError,
+} from '../../services/session-recovery-authority-revocation';
+import { recoveryWorkspaceWriteFence } from '../../services/session-recovery-workspace-binding';
 import { projectDataGuardForReservedSubmission } from './reserved-project-data-guard';
 import type { TaskRunnerContext, TaskRunnerState } from './types';
 
@@ -19,24 +25,84 @@ export async function ensureSessionLinked(
   if (!chatSessionId) return;
 
   const now = new Date().toISOString();
+  const recoveryFence = recoveryWorkspaceWriteFence(
+    state.config.resumeSnapshotChatSessionId
+      ? {
+          taskId: state.taskId,
+          projectId: state.projectId,
+          userId: state.userId,
+          chatSessionId,
+          recoveryAttemptId: state.config.recoveryAttemptId ?? null,
+        }
+      : undefined
+  );
+
+  // Network failure leaves the old binding intact and remains retryable. Only
+  // database/link conflicts below are classified as permanent failures.
+  const previousSessionId = await prepareMessageSessionHandoff(
+    rc.env,
+    workspaceId,
+    state.projectId,
+    state.userId,
+    chatSessionId
+  );
 
   try {
-    await rc.env.DATABASE.prepare(
-      `UPDATE workspaces SET chat_session_id = ?, updated_at = ? WHERE id = ?`
+    const linked = await rc.env.DATABASE.prepare(
+      `UPDATE workspaces SET chat_session_id = ?, updated_at = ? WHERE id = ? AND project_id = ? AND user_id = ? AND chat_session_id IS ? ${recoveryFence.sql}`
     )
-      .bind(chatSessionId, now, workspaceId)
+      .bind(
+        chatSessionId,
+        now,
+        workspaceId,
+        state.projectId,
+        state.userId,
+        previousSessionId,
+        ...recoveryFence.params
+      )
       .run();
+    if (!linked.meta.changes && !state.config.resumeSnapshotChatSessionId) {
+      throw new Error('Workspace session changed concurrently; handoff refused');
+    }
+    if (state.config.resumeSnapshotChatSessionId && !linked.meta.changes) {
+      throw await sessionRecoveryAuthorityRevoked(rc.env.DATABASE, {
+        check: 'recovery_attempt_not_current',
+        site: 'task_runner.session_linking',
+        taskId: state.taskId,
+        projectId: state.projectId,
+        chatSessionId,
+        recoveryAttemptId: state.config.recoveryAttemptId ?? null,
+      });
+    }
 
     const taskLink = await rc.env.DATABASE.prepare(
       `UPDATE tasks
        SET chat_session_id = ?, workspace_id = ?, updated_at = ?
        WHERE id = ?
          AND (chat_session_id IS NULL OR chat_session_id = ?)
-         AND (workspace_id IS NULL OR workspace_id = ?)`
+         AND (workspace_id IS NULL OR workspace_id = ?) ${recoveryFence.sql}`
     )
-      .bind(chatSessionId, workspaceId, now, state.taskId, chatSessionId, workspaceId)
+      .bind(
+        chatSessionId,
+        workspaceId,
+        now,
+        state.taskId,
+        chatSessionId,
+        workspaceId,
+        ...recoveryFence.params
+      )
       .run();
 
+    if (state.config.resumeSnapshotChatSessionId && !taskLink.meta.changes) {
+      throw await sessionRecoveryAuthorityRevoked(rc.env.DATABASE, {
+        check: 'recovery_attempt_not_current',
+        site: 'task_runner.session_linking.task',
+        taskId: state.taskId,
+        projectId: state.projectId,
+        chatSessionId,
+        recoveryAttemptId: state.config.recoveryAttemptId ?? null,
+      });
+    }
     if (!taskLink.meta.changes) {
       const task = await rc.env.DATABASE.prepare(
         `SELECT chat_session_id, workspace_id FROM tasks WHERE id = ? LIMIT 1`
@@ -57,13 +123,23 @@ export async function ensureSessionLinked(
       const schema = await import('../../db/schema');
       const { recordSessionSnapshotRecoveryWorkspace } =
         await import('../../services/session-snapshots');
-      await recordSessionSnapshotRecoveryWorkspace(
+      const snapshotLinked = await recordSessionSnapshotRecoveryWorkspace(
         drizzle(rc.env.DATABASE, { schema }),
         state.config.resumeSnapshotChatSessionId,
         state.taskId,
         workspaceId,
-        state.config.recoveryAttemptId ?? undefined
+        state.config.recoveryAttemptId ?? null
       );
+      if (!snapshotLinked) {
+        throw await sessionRecoveryAuthorityRevoked(rc.env.DATABASE, {
+          check: 'recovery_attempt_not_current',
+          site: 'task_runner.session_linking.snapshot',
+          taskId: state.taskId,
+          projectId: state.projectId,
+          chatSessionId,
+          recoveryAttemptId: state.config.recoveryAttemptId ?? null,
+        });
+      }
     }
 
     log.info('task_runner_do.session_d1_linked', {
@@ -72,6 +148,7 @@ export async function ensureSessionLinked(
       workspaceId,
     });
   } catch (err) {
+    if (err instanceof SessionRecoveryAuthorityRevokedError) throw err;
     log.error('task_runner_do.session_d1_link_failed', {
       taskId: state.taskId,
       sessionId: chatSessionId,

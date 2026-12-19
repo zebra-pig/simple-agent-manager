@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { INSTALLATION_KEY_NAMES } from './installation-keys.js';
+// @ts-expect-error The builder's JavaScript adapter has no declaration file.
+import { builderEngineConfig } from './installer-builder-bootstrap-engine.mjs';
 import {
   type BuildCacheStore,
   commandLabel,
@@ -114,6 +116,7 @@ const BUILT_FILES: Record<string, string[]> = {
     'apps/api/container-artifacts/vm-agent-linux-amd64',
     'apps/api/container-artifacts/sam-builder-linux-amd64',
     'apps/api/container-artifacts/install-opencode.sh',
+    'apps/api/container-artifacts/patch-claude-acp.sh',
   ],
   'vm-agent build-all': [
     'packages/vm-agent/bin/vm-agent-linux-amd64',
@@ -193,12 +196,12 @@ function fixture(failOn?: string) {
         throw new EngineCommandFailure(23, null, ['wrangler: D1 count failed for users']);
       if (command.args[0] === 'build-local-codex') stageRuntime(root);
       if (command.executable === 'make') simulateMake(root, command.args);
-      if (command.executable === 'go') return 'go version go1.26.11 linux/amd64';
+      if (command.executable === 'go') return 'go version go1.26.12 linux/amd64';
       if (command.executable === 'git' && command.args[0] === 'status') return dirty;
       if (command.executable === 'git')
         return command.args.includes('HEAD') ? `${config.sourceCommit}\n` : 'false\n';
       if (command.args.includes('scripts/deploy/resolve-vm-agent-release.sh'))
-        return `release=${'d'.repeat(40)}\nbuild_date=2026-10-28T00:00:00Z\n`;
+        return `release=${'d'.repeat(40)}\nbuild_date=unknown\n`;
       if (command.args.includes('ls')) return '[]';
       if (command.args.includes('output')) return JSON.stringify(outputs);
       return '';
@@ -279,7 +282,7 @@ describe('installation engine', () => {
     );
     expect(() => validateEngineConfig({ ...config, healthAttempts: 0 })).toThrow('healthAttempts');
   });
-  it.each(['go1.26.10', 'go1.27.4'])(
+  it.each(['go1.26.11', 'go1.26.120', 'go1.27.5'])(
     'rejects unsupported toolchain %s before infrastructure or artifact mutation',
     async (version) => {
       const f = fixture();
@@ -527,7 +530,7 @@ describe('installation engine', () => {
     writeFileSync(join(root, 'apps/api/Dockerfile.sandbox'), 'FROM x\nCOPY entry.sh /entry.sh\n');
     writeFileSync(join(root, 'apps/api/entry.sh'), 'entry');
     const imageKey = imageContextKey(join(root, 'apps/api'), 'Dockerfile.sandbox');
-    const vmAgentKey = `release=${'d'.repeat(40)};build=2026-10-28T00:00:00Z;go version go1.26.11 linux/amd64`;
+    const vmAgentKey = `release=${'d'.repeat(40)};build=unknown;go version go1.26.12 linux/amd64`;
     const bodies: Record<string, string> = Object.fromEntries(
       VM_AGENT_OUTPUTS.map((path, index) => [`file-${index}`, `prebuilt ${path}`])
     );
@@ -889,6 +892,92 @@ describe('installation engine', () => {
     ).toBe(true);
     expect(f.commands.some((entry) => entry.args.includes('trials:enabled'))).toBe(false);
   });
+  it('deploys the fake AI upstream for staging stacks only, after the API Worker', async () => {
+    const fakeAi = (f: ReturnType<typeof fixture>) =>
+      f.commands.find((entry) => entry.args.includes('scripts/deploy/fake-ai-upstream.ts'));
+    const cases: Array<[InstallerEngineConfig, string | null]> = [
+      [{ ...config, environment: 'staging' }, 'staging'],
+      [{ ...config, environment: 'staging2' }, 'staging2'],
+      // The shared CI engine (deploy-reusable.yml with use_shared_engine) runs it too.
+      [
+        {
+          ...config,
+          ownerEmail: undefined,
+          profile: 'legacy-ci',
+          environment: 'staging',
+        } as unknown as InstallerEngineConfig,
+        'staging',
+      ],
+      [config, null],
+      [{ ...config, environment: 'staging', prefix: 'sam-prod' }, null],
+      [{ ...config, environment: 'preview' }, null],
+    ];
+    for (const [input, stack] of cases) {
+      const f = fixture();
+      // A CI deploy runs against an installation that already has its keys.
+      if (input.profile === 'legacy-ci')
+        for (const name of INSTALLATION_KEY_NAMES) f.workerSecrets.set(name, 'existing');
+      const assets = `${input.prefix}-${input.environment === 'production' ? 'prod' : input.environment}-assets`;
+      const original = f.runner.run;
+      f.runner.run = async (command, opts) =>
+        command.args.includes('output')
+          ? JSON.stringify({
+              r2Name: assets,
+              cloudflareAccountId: config.accountId,
+              d1DatabaseId: 'primary-id',
+              observabilityD1DatabaseId: 'obs-id',
+              pagesName: 'web-project',
+              d1DatabaseName: 'primary-db',
+              observabilityD1DatabaseName: 'obs-db',
+            })
+          : original(command, opts);
+      await runInstallerEngine(input, { ...f, environment: privateEnv, emit() {}, save() {} });
+      const step = fakeAi(f);
+      if (!stack) {
+        expect(step, `${input.environment} ${input.prefix}`).toBeUndefined();
+        // Liveness: the build reached the same point.
+        expect(
+          f.commands.some((entry) => entry.args.includes('scripts/deploy/configure-secrets.sh'))
+        ).toBe(true);
+        continue;
+      }
+      expect(step?.env).toMatchObject({
+        CREDENTIAL_ENVIRONMENT: 'staging',
+        DEPLOY_STACK: stack,
+        RESOURCE_PREFIX: input.prefix,
+        AI_GATEWAY_ID: input.prefix,
+        CLOUDFLARE_API_TOKEN: 'secret-deploy',
+        CLOUDFLARE_ACCOUNT_ID: config.accountId,
+      });
+      const at = f.commands.indexOf(step!);
+      const lastApiDeploy = f.commands
+        .map((entry, index) =>
+          entry.args.includes('@simple-agent-manager/api') && entry.args.includes('deploy')
+            ? index
+            : -1
+        )
+        .reduce((last, index) => Math.max(last, index), -1);
+      expect(lastApiDeploy).toBeGreaterThanOrEqual(0);
+      expect(at).toBeGreaterThan(lastApiDeploy);
+    }
+  });
+
+  it('validates the staging mode flag', () => {
+    expect(validateEngineConfig({ ...config, stagingMode: true }).stagingMode).toBe(true);
+    for (const value of [false, 'true', 1])
+      expect(() => validateEngineConfig({ ...config, stagingMode: value })).toThrow(
+        'Invalid staging mode'
+      );
+    expect(() =>
+      validateEngineConfig({
+        ...config,
+        ownerEmail: undefined,
+        profile: 'legacy-ci',
+        stagingMode: true,
+      })
+    ).toThrow('Invalid staging mode');
+  });
+
   it('fails on unexpected Wrangler binding warnings before secret publication', async () => {
     const f = fixture();
     const original = f.runner.run;
@@ -1508,6 +1597,85 @@ describe('installation engine: adopting an existing deployment', () => {
     expect(f.requests.some((line) => line.includes(`/d1/database/${databaseId}/query`))).toBe(true);
   });
 
+  it('takes over a Pages project whose only update is its unused build settings', async () => {
+    // Staging 1 (Pages project created 2026-03-01): its refreshing preview names only these two,
+    // through diffReasons and with no detailedDiff (deploy-staging dry run 49188598771).
+    const buildSettings = {
+      op: 'update',
+      urn: pagesUrn,
+      // A direct-upload project: its prior state has no connected git repository.
+      oldState: { urn: pagesUrn, outputs: { name: 'sam-web-staging', productionBranch: 'main' } },
+      diffReasons: ['buildConfig', 'buildImageAutoUpgrade'],
+    };
+    const f = adoptionFixture({
+      preview: { steps: [keyRefresh, keySame, sameStep, buildSettings] },
+    });
+    const { error } = await run(adopted, f);
+    expect(error).toBeUndefined();
+    expect(f.lines().some((line) => line.startsWith('pulumi up'))).toBe(true);
+  });
+
+  it('refuses Pages updates beyond its records and the unused build settings of a direct-upload project', async () => {
+    const f = adoptionFixture({
+      preview: {
+        steps: [
+          sameStep,
+          // No detailedDiff: the property names come from diffReasons alone.
+          {
+            op: 'update',
+            urn: pagesUrn,
+            diffReasons: ['buildConfig', 'productionBranch'],
+          },
+          // detailedDiff names only a routine record; diffReasons names more, and is not hidden.
+          {
+            op: 'update',
+            urn: pagesUrn.replace('sam-pages-project', 'both-reports'),
+            detailedDiff: { 'latestDeployment.id': { kind: 'update', inputDiff: false } },
+            diffReasons: ['deploymentConfigs'],
+          },
+          // A DNS record names its property too, so the refusal says what would change.
+          {
+            op: 'update',
+            urn: 'urn:pulumi:prod::sam::cloudflare:index/record:Record::sam-dns-api',
+            diffReasons: ['content'],
+          },
+          // Build settings of a git-built project are real: the update would replace them.
+          {
+            op: 'update',
+            urn: pagesUrn.replace('sam-pages-project', 'git-built'),
+            oldState: { outputs: { source: { type: 'github' } } },
+            diffReasons: ['buildConfig'],
+          },
+          // Without a prior state, nothing shows the project is direct-upload.
+          {
+            op: 'update',
+            urn: pagesUrn.replace('sam-pages-project', 'no-prior-state'),
+            diffReasons: ['buildImageAutoUpgrade'],
+          },
+          // The allowance is the Pages project's alone, not these property names anywhere.
+          {
+            op: 'update',
+            urn: 'urn:pulumi:prod::sam::cloudflare:index/r2Bucket:R2Bucket::sam-r2',
+            oldState: { outputs: {} },
+            diffReasons: ['buildConfig'],
+          },
+        ],
+      },
+    });
+    const { error, events } = await run(adopted, f);
+    expect(error?.message).toContain('Installation phase infrastructure failed');
+    expect(f.lines().some((line) => line.startsWith('pulumi up'))).toBe(false);
+    expect(events.find((event) => event.status === 'failed')?.tail).toEqual([
+      'The approved source would change these resources, so nothing was changed:',
+      'update cloudflare:index/pagesProject:PagesProject sam-pages-project (changes: buildConfig, productionBranch)',
+      'update cloudflare:index/pagesProject:PagesProject both-reports (changes: deploymentConfigs, latestDeployment)',
+      'update cloudflare:index/record:Record sam-dns-api (changes: content)',
+      'update cloudflare:index/pagesProject:PagesProject git-built (changes: buildConfig)',
+      'update cloudflare:index/pagesProject:PagesProject no-prior-state (changes: buildImageAutoUpgrade)',
+      'update cloudflare:index/r2Bucket:R2Bucket sam-r2 (changes: buildConfig)',
+    ]);
+  });
+
   it('refuses a Pages project update that changes more than its deployment records', async () => {
     const f = adoptionFixture({
       preview: {
@@ -1674,6 +1842,40 @@ describe('installation engine: adopting an existing deployment', () => {
     const calls = f.lines();
     for (const step of ['pulumi-refresh-safe.sh', 'pulumi preview', 'pulumi up', 'wrangler'])
       expect(calls.some((line) => line.includes(step))).toBe(false);
+  });
+
+  it('staging mode: takes over a deployment whose database is ahead of the source, still running the destructive-SQL gate', async () => {
+    const f = adoptionFixture({ applied: ['0001_init.sql', '0002_next.sql', '0003_newer.sql'] });
+    // Through the builder's adapter, as the container runs it: the job config the installation
+    // service sends (SAM_ENGINE_CONFIG) becomes the engine's config there.
+    const input = {
+      ...(builderEngineConfig(
+        { ...adopted, stagingMode: true },
+        adopted.sourceCommit
+      ) as InstallerEngineConfig),
+      // The fixture's stand-ins for the runtime commands the adapter pins.
+      codexBuild: adopted.codexBuild,
+      codexPublish: adopted.codexPublish,
+      healthAttempts: 1,
+    };
+    expect(input.stagingMode).toBe(true);
+    const { error } = await run(input, f);
+    expect(error).toBeUndefined();
+    const calls = f.lines();
+    // The owner check still ran, and the deploy-time migration safety gate still ran.
+    expect(f.ownerQueries).toHaveLength(1);
+    expect(calls.some((line) => line.includes('scripts/deploy/d1-migration-safety.ts'))).toBe(true);
+    expect(calls.some((line) => line.startsWith('pulumi up'))).toBe(true);
+  });
+
+  it('staging mode: still refuses a takeover of a deployment without an administrator', async () => {
+    const f = adoptionFixture({ owners: 0, applied: ['0001_init.sql', '0003_newer.sql'] });
+    const { error, events } = await run({ ...adopted, stagingMode: true }, f);
+    expect(error?.message).toContain('Installation phase adoption-preflight failed');
+    expect(events.find((event) => event.status === 'failed')?.tail?.[0]).toContain(
+      'This SAM has no active administrator'
+    );
+    expect(f.lines().some((line) => line.startsWith('pulumi up'))).toBe(false);
   });
 
   const emailCommand = (f: ReturnType<typeof adoptionFixture>) =>
@@ -2106,7 +2308,8 @@ describe('installation engine: adopting an existing deployment', () => {
 });
 
 it('caps each takeover refusal line, whatever the deployment names its resources', async () => {
-  const { refusedTakeoverSteps, AdoptionRefused } = await import('./installer-engine-adoption.js');
+  const { AdoptionRefused } = await import('./installer-engine-adoption.js');
+  const { refusedTakeoverSteps } = await import('./installer-engine-takeover-steps.js');
   const lines = refusedTakeoverSteps({
     steps: [{ op: 'create', urn: `urn:pulumi:prod::sam::type::${'x'.repeat(1000)}` }],
   });

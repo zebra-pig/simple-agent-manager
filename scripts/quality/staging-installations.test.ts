@@ -16,7 +16,6 @@ import {
   resolveInstallation,
   SECONDARY_CREDENTIAL_ENVIRONMENTS,
   SECONDARY_INSTALLATIONS,
-  workflowTargetFor,
 } from '../deploy/staging-installations.mjs';
 import { resolveResourceNames } from '../deploy/workflow-resource-names.mjs';
 
@@ -336,71 +335,6 @@ describe('credentialEnvironmentFor', () => {
 
   it.each(['', 'Staging2', 'staging2\nx=y', '../staging'])('rejects %j', (value) => {
     expect(() => credentialEnvironmentFor(value)).toThrow();
-  });
-});
-
-describe('workflowTargetFor (deploy-staging.yml)', () => {
-  it('maps staging2 to the staging credentials and its own domain', () => {
-    expect(workflowTargetFor('staging2', 'sammy.party')).toEqual({
-      credential_environment: 'staging',
-      installation: 'staging2',
-      base_domain: 'sammy2.party',
-    });
-  });
-
-  it('leaves the primary on its own environment and domain', () => {
-    expect(workflowTargetFor('staging', 'sammy.party')).toEqual({
-      credential_environment: 'staging',
-      installation: '',
-      base_domain: 'sammy.party',
-    });
-  });
-
-  it.each(['production', 'prod', 'Production', 'preprod', 'live', 'prd', 'staging9', ''])(
-    'refuses %j (allowlist, not deny-list)',
-    (name) => {
-      expect(() => workflowTargetFor(name, 'example.org')).toThrow(/staging workflows target only/);
-    }
-  );
-
-  it('refuses a primary domain that could inject an output line', () => {
-    expect(() => workflowTargetFor('staging', 'sammy.party\nbase_domain=evil')).toThrow(
-      /valid domain/
-    );
-  });
-
-  it.each(['production', 'prod'])('refuses %s', (name) => {
-    expect(() => workflowTargetFor(name, 'example.org')).toThrow();
-  });
-
-  it('needs a domain for a primary', () => {
-    expect(() => workflowTargetFor('staging', undefined)).toThrow(/valid domain/);
-  });
-});
-
-describe('deploy-staging.yml smoke-token probe', () => {
-  const workflow = readFileSync(
-    new URL('../../.github/workflows/deploy-staging.yml', import.meta.url),
-    'utf8'
-  );
-  const probe =
-    workflow.match(
-      / {6}- name: Check smoke token on a secondary installation\n[\s\S]*?(?=\n {6}- name:)/
-    )?.[0] ?? '';
-
-  it('runs only for a secondary installation, never the primary', () => {
-    expect(probe).not.toBe('');
-    // workflowTargetFor gives the primary an empty installation and a secondary its name.
-    expect(workflowTargetFor('staging', 'sammy.party').installation).toBe('');
-    expect(workflowTargetFor('staging2', 'sammy.party').installation).toBe('staging2');
-    expect(probe).toContain("needs.lease.outputs.installation != ''");
-    expect(probe).not.toContain('needs.lease.outputs.credential_environment');
-  });
-
-  it('skips only on a refusal and never prints the token', () => {
-    expect(probe).toContain('if [ "$status" = "401" ]; then');
-    expect(probe).toContain('--data-binary @-');
-    expect(probe).not.toMatch(/echo[^\n]*SMOKE_TEST_TOKEN/);
   });
 });
 

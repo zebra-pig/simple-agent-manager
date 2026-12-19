@@ -267,7 +267,10 @@ describe('failed-task work preservation vertical slice', () => {
     mocks.stopComputeTracking.mockResolvedValue(1);
     mocks.cancelVmTaskAdmission.mockResolvedValue(undefined);
     mocks.getSessionState.mockResolvedValue({ activity: 'idle', activityAt: START.getTime() });
-    mocks.getSession.mockImplementation(async () => ({ status: projectDataStatus }));
+    mocks.getSession.mockImplementation(async () => ({
+      workspaceId: 'workspace-1',
+      status: projectDataStatus,
+    }));
     // ProjectData's own transition rules: sleep only from active, fail from active|sleeping.
     mocks.sleepSession.mockImplementation(async () => {
       order.push('project-data-sleep');
@@ -424,7 +427,7 @@ describe('failed-task work preservation vertical slice', () => {
     expect(projectDataStatus).toBe('sleeping');
     // The runtime is only stopped after the snapshot holding the work is verified.
     expect(order.indexOf('final-snapshot')).toBeLessThan(order.indexOf('project-data-sleep'));
-    expect(order.indexOf('project-data-sleep')).toBeLessThan(order.indexOf('stop-workspace'));
+    expect(order.indexOf('stop-workspace')).toBeLessThan(order.indexOf('project-data-sleep'));
     expect(mocks.failSession).not.toHaveBeenCalled();
     expect(mocks.persistMessage).not.toHaveBeenCalled();
 
@@ -502,7 +505,9 @@ describe('failed-task work preservation vertical slice', () => {
     const sweep = await runSessionSleepSweep(env, START);
 
     expect(sweep).toMatchObject({ claimed: 1, slept: 1 });
-    expect(mocks.sleepVmAgentContainer).toHaveBeenCalledWith(env, 'node-1');
+    expect(mocks.sleepVmAgentContainer).toHaveBeenCalledWith(env, 'node-1', {
+      requestTimeoutMs: undefined,
+    });
     expect(mocks.stopWorkspaceOnNode).not.toHaveBeenCalled();
     expect(statusOf('nodes', 'node-1')).toBe('sleeping');
     expect(snapshotRow()).toMatchObject({ status: 'available', sleep_status: 'sleeping' });
@@ -592,7 +597,13 @@ describe('failed-task work preservation vertical slice', () => {
       expect(mocks.persistMessage).toHaveBeenCalledTimes(2);
       expect(mocks.persistMessage.mock.calls[0]?.[4]).toContain('unpublished');
       expect(mocks.failSession).not.toHaveBeenCalled();
-      expect(mocks.cleanupTaskRun).toHaveBeenCalledWith('task-1', env, 2700000);
+      if (runtime === 'cf-container') {
+        // Physical release and accounting are committed by the owned Instant
+        // finalizer. Generic cleanup could retire a same-ID successor after wake.
+        expect(mocks.cleanupTaskRun).not.toHaveBeenCalled();
+      } else {
+        expect(mocks.cleanupTaskRun).toHaveBeenCalledWith('task-1', env, 2700000);
+      }
       expect(statusOf('workspaces', 'workspace-1')).toBe('sleeping');
       const later = new Date(fallbackAt.getTime() + 10 * 60_000);
       expect(await runSessionSleepSweep(env, later)).toMatchObject({ selected: 0 });

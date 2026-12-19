@@ -1,10 +1,11 @@
 import { SYSTEM_USER_ID } from '@simple-agent-manager/shared';
-import { betterAuth } from 'better-auth';
+import { betterAuth, type BetterAuthOptions } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import type { GithubProfile, SocialProviders } from 'better-auth/social-providers';
 import { drizzle } from 'drizzle-orm/d1';
 import * as v from 'valibot';
 
+import type { CreateAuthOptions } from './auth-options';
 import * as schema from './db/schema';
 import type { Env } from './env';
 import { betterAuthSecretOptions } from './lib/better-auth-secrets';
@@ -30,9 +31,11 @@ import {
   selectGoogleLoginOAuthConfig,
 } from './services/platform-config';
 import { scheduleAccountLinkedAlert } from './services/security-alerts';
+import { withSessionLookupRecovery } from './services/session-lookup-recovery';
 import { isSignupApprovalRequired } from './services/signup-approval';
 
 export { refreshGitHubAccessToken };
+export type { CreateAuthOptions } from './auth-options';
 
 const log = createModuleLogger('auth');
 
@@ -148,20 +151,6 @@ export function selectPrimaryGitHubEmail(
   return normalizedUserEmail;
 }
 
-/**
- * Create BetterAuth instance with Cloudflare D1 + KV configuration.
- */
-export interface CreateAuthOptions {
-  /** Preserve refresh failure category across BetterAuth's generic token-error wrapper. */
-  onGitHubRefreshError?: (error: unknown) => void;
-  /**
-   * Keeps work BetterAuth runs in the background alive after the response (the request's
-   * `executionCtx.waitUntil`). Email sign-in codes are sent this way, so the response time does
-   * not reveal whether an address gets a code. Without it, BetterAuth awaits that work inline.
-   */
-  waitUntil?: (promise: Promise<unknown>) => void;
-}
-
 export async function createAuth(env: Env, options: CreateAuthOptions = {}) {
   const db = drizzle(env.DATABASE, { schema });
   // The migration-seeded system user is never a "first real human".
@@ -184,8 +173,13 @@ export async function createAuth(env: Env, options: CreateAuthOptions = {}) {
       clientSecret: githubOAuth.clientSecret,
       scope: ['read:user', 'user:email', 'read:org'],
       refreshAccessToken: async (refreshToken: string) => {
-        try { return await refreshGitHubAccessToken(env, refreshToken); }
-        catch (error) { options.onGitHubRefreshError?.(error); throw error; }
+        try {
+          await options.beforeGitHubRefresh?.();
+          return await refreshGitHubAccessToken(env, refreshToken);
+        } catch (error) {
+          options.onGitHubRefreshError?.(error);
+          throw error;
+        }
       },
       // Ensure existing linked users are refreshed with latest provider profile data on sign-in.
       overrideUserInfoOnSignIn: true,
@@ -255,7 +249,10 @@ export async function createAuth(env: Env, options: CreateAuthOptions = {}) {
           return null;
         }
 
-        const identity = await keepLinkedAccountEmail(env, 'github', user.id, { email, emailVerified });
+        const identity = await keepLinkedAccountEmail(env, 'github', user.id, {
+          email,
+          emailVerified,
+        });
         return {
           user: {
             email: identity.email ?? email,
@@ -294,10 +291,12 @@ export async function createAuth(env: Env, options: CreateAuthOptions = {}) {
   }
 
   return betterAuth({
-    database: drizzleAdapter(db, {
-      provider: 'sqlite',
-      usePlural: true,
-    }),
+    database: (authOptions: BetterAuthOptions) => {
+      const adapter = drizzleAdapter(db, { provider: 'sqlite', usePlural: true })(authOptions);
+      return options.sessionReadRecovery
+        ? withSessionLookupRecovery(adapter, options.sessionReadRecovery)
+        : adapter;
+    },
     basePath: '/api/auth',
     baseURL: `https://api.${env.BASE_DOMAIN}`,
     ...betterAuthSecretOptions(env),

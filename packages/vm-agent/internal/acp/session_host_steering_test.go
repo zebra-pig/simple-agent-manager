@@ -160,7 +160,7 @@ func newSteerHarness(t *testing.T, support steeringSupport) *steerHarness {
 }
 
 var verifiedSteering = steeringSupport{Advertised: true, PromptRequired: true,
-	Adapter: "@agentclientprotocol/claude-agent-acp", Version: "0.102.0"}
+	Adapter: "@agentclientprotocol/codex-acp", Version: "2.1.1-sam-c2.3"}
 
 // startTurn runs a real prompt through the production gate and returns its
 // request ID with the attempt the host is executing.
@@ -235,12 +235,17 @@ func TestSteeringSupportFromInitialize(t *testing.T) {
 		meta                  map[string]any
 		advertised, supported bool
 	}{
-		{"claude pinned", "@agentclientprotocol/claude-agent-acp", "0.102.0", advertised, true, true},
-		{"claude newer", "@agentclientprotocol/claude-agent-acp", "0.90.0", advertised, true, true},
+		{"stock claude steers at priority now", "@agentclientprotocol/claude-agent-acp", "0.102.0", advertised, true, false},
+		{"sam claude steers at priority next", "@agentclientprotocol/claude-agent-acp", "0.102.0-sam-s1", advertised, true, true},
+		{"sam claude version on another adapter name", "other-claude-acp", "0.102.0-sam-s1", advertised, true, false},
+		{"claude explicit idle behavior still unsafe", "@agentclientprotocol/claude-agent-acp", "0.102.0", withIdle, true, false},
+		{"claude newer", "@agentclientprotocol/claude-agent-acp", "0.90.0", advertised, true, false},
 		{"claude before promptRequired", "@agentclientprotocol/claude-agent-acp", "0.80.9", advertised, true, false},
 		{"stock codex 2.1.1 starts detached turns", "@agentclientprotocol/codex-acp", "2.1.1", advertised, true, false},
 		{"sam codex c2.2 lacks backport", "@agentclientprotocol/codex-acp", "2.1.1-sam-c2.2", advertised, true, false},
 		{"sam codex c2.3 backport", "@agentclientprotocol/codex-acp", "2.1.1-sam-c2.3", advertised, true, true},
+		{"sam codex c3.1 upstream fallback", "@agentclientprotocol/codex-acp", "2.14.0-sam-c3.1", advertised, true, true},
+		{"unknown sam codex c3 build fails closed", "@agentclientprotocol/codex-acp", "2.14.0-sam-c3.2", advertised, true, false},
 		{"codex 2.4.0 upstream", "@agentclientprotocol/codex-acp", "2.4.0", advertised, true, true},
 		{"codex preview needs allowlist", "@agentclientprotocol/codex-acp", "2.5.1-preview.22", advertised, true, false},
 		{"sam opencode advertises idle behavior", "OpenCode", "2.2.5-sam-s1", withIdle, true, true},
@@ -253,9 +258,9 @@ func TestSteeringSupportFromInitialize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := steeringSupportFromInitialize(acpsdk.InitializeResponse{
 				AgentInfo: &acpsdk.Implementation{Name: tc.adapter, Version: tc.version},
-				Meta:      tc.meta,
+				Meta:      sdkFixtureMeta(tc.meta),
 			})
-			if got.Advertised != tc.advertised || (got.Advertised && got.PromptRequired) != tc.supported {
+			if got.Advertised != tc.advertised || got.Supported() != tc.supported {
 				t.Fatalf("support = %+v, want advertised=%v supported=%v", got, tc.advertised, tc.supported)
 			}
 		})
@@ -550,4 +555,19 @@ func TestSteersAreSentOneAtATimeAndNeverHoldThePromptGate(t *testing.T) {
 		t.Fatalf("second = %+v claimed=%v", call.result, call.claimed)
 	}
 	h.agent.assertNoSteer(t)
+}
+
+// A capability advertisement does not prove that steering preserves stop semantics.
+func TestClaudeSteerLeavesRunningTurnUntouched(t *testing.T) {
+	h := newSteerHarness(t, steeringSupport{Known: true, Advertised: true, PromptRequired: true, Adapter: "@agentclientprotocol/claude-agent-acp", Version: "0.102.0"})
+	id, _ := h.startTurn(t)
+	claimed := false
+	result := h.host.Steer("Project event update: continue working", "notice-1", func(int64) error { claimed = true; return nil })
+	if result.Outcome != SteerUnsupported || result.Consumed() || claimed {
+		t.Fatalf("unsafe Claude steer = %+v, claimed=%v", result, claimed)
+	}
+	h.agent.assertNoSteer(t)
+	h.assertNoCompletion(t)
+	h.agent.result(id, map[string]any{"stopReason": "end_turn"})
+	h.nextCompletion(t)
 }

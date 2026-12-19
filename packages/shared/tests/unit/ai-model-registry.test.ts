@@ -157,6 +157,8 @@ describe('AI Model Registry', () => {
       // Post-mortem: DEFAULT_SAM_MODEL pointed at claude-sonnet-4-20250514 for ~6
       // weeks after its 2026-06-15 retirement.
       const retiredAnthropicModels = [
+        'claude-sonnet-4-5-20250929',
+        'claude-sonnet-4-5',
         'claude-sonnet-4-20250514',
         'claude-opus-4-20250514',
         'claude-opus-4-1-20250805',
@@ -406,6 +408,35 @@ describe('AI Model Registry', () => {
         fallbackGroup: 'anthropic-premium',
         unifiedApiModelId: `anthropic/${id}`,
       });
+    });
+
+    it.each([
+      ['gpt-6.3-astra', 0.008, 0.04],
+      ['gpt-6.2-astra', 0.008, 0.04],
+      ['gpt-6.2-sol', 0.002, 0.01],
+    ])('registers %s with Responses tool routing and long-context pricing', (id, input, output) => {
+      expect(PLATFORM_AI_MODELS.find((model) => model.id === id)).toMatchObject({
+        provider: 'openai',
+        costPer1kInputTokens: input,
+        costPer1kOutputTokens: output,
+        costPer1kCachedInputTokens: input / 20,
+        contextWindow: 1050000,
+        toolCallSupport: 'excellent',
+        supportsChatCompletionsToolCalls: false,
+        longContextPricing: {
+          inputTokenThreshold: 272000,
+          costPer1kInputTokens: input * 2,
+          costPer1kOutputTokens: output * 1.5,
+          costPer1kCachedInputTokens: input / 10,
+        },
+      });
+    });
+
+    it('does not expose OpenAI models retired on December 11 2026', () => {
+      const activeIds = new Set(PLATFORM_AI_MODELS.map((model) => model.id));
+      for (const id of ['gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5-pro', 'o3', 'o3-pro']) {
+        expect(activeIds.has(id), id).toBe(false);
+      }
     });
 
     it('registers GPT-6.1 Sol with current OpenAI metadata', () => {

@@ -13,9 +13,9 @@ Runtime source commit: `03fe12c0f1a2995488c25f217cbd5f232ac2dd02`.
 
 The real `ProjectSettingsContent` composable was rendered with sample project data:
 
-- [Creation, light, 375×812dp](android-create-light.png)
-- [General settings and delete action, light, 375×1000dp](android-settings-light.png)
-- [Compact settings, dark, 320×900dp](android-settings-dark-320.png)
+- [Creation, light, 375×812dp](https://github.com/zebra-pig/simple-agent-manager/blob/2f57cebe35b6d0f2744ef374ba5e69ecbc524e7e/tasks/evidence/2026-11-15-native-project-management/android-create-light.png)
+- [General settings and delete action, light, 375×1000dp](https://github.com/zebra-pig/simple-agent-manager/blob/2f57cebe35b6d0f2744ef374ba5e69ecbc524e7e/tasks/evidence/2026-11-15-native-project-management/android-settings-light.png)
+- [Compact settings, dark, 320×900dp](https://github.com/zebra-pig/simple-agent-manager/blob/2f57cebe35b6d0f2744ef374ba5e69ecbc524e7e/tasks/evidence/2026-11-15-native-project-management/android-settings-dark-320.png)
 
 All three images were opened and reviewed for hierarchy, clipping, overflow, readability and control spacing. No visual issue found; the compact description/help text wraps within its card. These are host renders, not device interaction or signed-in end-to-end tests. iOS/macOS use Xcode Cloud compilation; no iOS screenshot is claimed.
 

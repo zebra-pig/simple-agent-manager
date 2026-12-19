@@ -66,6 +66,29 @@ describe('model catalog service', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('serves current static choices and retirement labels without fetching upstream', async () => {
+    const claude = await getModelCatalogForAgent(makeEnv(), 'claude-code');
+    const claudeModels = claude.groups.flatMap((group) => group.models);
+    expect(claudeModels.some((model) => model.id === 'claude-sonnet-4-5-20250929')).toBe(false);
+    expect(claudeModels.find((model) => model.id === 'claude-opus-4-5-20251101')?.name).toContain(
+      'retires 2027-01-22'
+    );
+    const vibe = await getModelCatalogForAgent(makeEnv(), 'mistral-vibe');
+    expect(vibe.groups.flatMap((group) => group.models)).toContainEqual({
+      id: 'zai-glm-5-4',
+      name: 'Z.ai GLM 5.4',
+      group: 'Frontier (Latest)',
+    });
+    expect(
+      vibe.groups.find((group) => group.label === 'Legacy (Deprecated)')?.models
+    ).toContainEqual({
+      id: 'codestral-latest',
+      name: 'Codestral (Deprecated; retires 2026-12-31)',
+      group: 'Legacy (Deprecated)',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('normalizes OpenCode provider models and filters deprecated entries', () => {
     const groups = normalizeOpenCodeModelGroups(modelsDevCatalog());
 
@@ -149,8 +172,31 @@ describe('model catalog service', () => {
     expect(
       catalog.groups
         .flatMap((group) => group.models)
-        .some((model) => model.id === 'opencode-go/glm-5.3')
+        .some((model) => model.id === 'opencode-go/glm-5.4')
     ).toBe(true);
+    const fallbackIds = catalog.groups.flatMap((group) => group.models).map((model) => model.id);
+    expect(fallbackIds).toHaveLength(117);
+    expect(fallbackIds).toEqual(
+      expect.arrayContaining([
+        'opencode/gpt-6.3-astra',
+        'opencode/muse-ember-1.1-free',
+        'opencode-go/muse-ember-1.1-free',
+        'opencode/deepseek-v4.1-flash-ultra-fast',
+        'opencode/flint-v1.1-free',
+        'opencode/amazon-ergo-1.0',
+        'opencode/qwen3.8-omni-flash',
+      ])
+    );
+    for (const id of [
+      'opencode/claude-sonnet-4-5',
+      'opencode/flint-40b-free',
+      'opencode/tinsel-alpha-free',
+      'opencode/seaglass-alpha-free',
+    ]) {
+      expect(fallbackIds).not.toContain(id);
+    }
+    expect(fallbackIds).not.toContain('opencode/qwen4-max-free');
+    expect(fallbackIds).not.toContain('opencode-go/step-5-preview');
     expect(fetchMock).toHaveBeenCalledWith(
       DEFAULT_MODEL_CATALOG_SOURCE_URL,
       expect.objectContaining({ signal: expect.any(AbortSignal) })

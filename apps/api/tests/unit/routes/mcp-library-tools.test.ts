@@ -33,7 +33,6 @@ vi.mock('../../../src/services/file-library', () => ({
   getDownloadTimeoutMs: () => 60000,
   getListMaxPageSize: () => 200,
   getMaxDirectoryDepth: () => 10,
-  getMaxDirectoriesPerProject: () => 500,
   getMaxDirectoryPathLength: () => 500,
   validateFilename: vi.fn(),
   validateTag: vi.fn(),
@@ -233,6 +232,11 @@ describe('MCP Library Tools', () => {
   // ─── download_library_file ──────────────────────────────────────────────
 
   describe('handleDownloadLibraryFile', () => {
+    beforeEach(() => {
+      // The stored size sizes the memory reservation before the R2 load.
+      mockGetFile.mockResolvedValue({ file: { sizeBytes: 100 }, tags: [] });
+    });
+
     it('requires workspace context', async () => {
       const result = await handleDownloadLibraryFile(
         1,

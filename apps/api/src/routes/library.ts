@@ -201,7 +201,7 @@ libraryRoutes.get('/directories', requireAuth(), requireApproved(), async (c) =>
   const parentDirectory = validateDirectory(rawParent, c.env);
   const search = c.req.query('search') || undefined;
   validateSearchLength(search, c.env);
-  const directories = await listDirectories(db, projectId, parentDirectory, c.env, search);
+  const directories = await listDirectories(db, projectId, parentDirectory, search);
   const visible = userMayReadDebugPackages(auth.user.role)
     ? directories
     : directories.filter((d) => !isDebugPackageDirectory(`${d.path.replace(/\/$/, '')}/`));
@@ -352,7 +352,8 @@ libraryRoutes.get('/:fileId/preview', requireAuth(), requireApproved(), async (c
   const owned = await loadLibraryDownload(
     () => downloadFile(db, c.env.R2, encryptionKey, projectId, fileId, file.sizeBytes),
     timeoutMs,
-    file.sizeBytes
+    file.sizeBytes,
+    { holder: 'library preview' }
   );
   try {
     const { data } = owned.value;

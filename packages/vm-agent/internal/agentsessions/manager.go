@@ -51,23 +51,29 @@ func NewManager() *Manager {
 }
 
 func (m *Manager) Create(workspaceID, sessionID, label, idempotencyKey string) (Session, bool, error) {
-	return m.create(workspaceID, sessionID, label, idempotencyKey, nil, false)
+	return m.create(workspaceID, sessionID, label, idempotencyKey, nil, false, false)
 }
 
 // CreateRouted converges same-process retries with matching original routing.
 // Legacy/reloaded sessions without that provenance fail closed.
 func (m *Manager) CreateRouted(workspaceID, sessionID, label, idempotencyKey, projectID, chatSessionID string) (Session, bool, error) {
-	return m.create(workspaceID, sessionID, label, idempotencyKey, &creationIdentity{label, projectID, chatSessionID}, false)
+	return m.create(workspaceID, sessionID, label, idempotencyKey, &creationIdentity{label, projectID, chatSessionID}, false, false)
 }
 
 // CreateRoutedOnEmptyWorkspace atomically admits a fresh standalone restore,
 // excluding concurrent normal session creation and other restore claims.
 func (m *Manager) CreateRoutedOnEmptyWorkspace(workspaceID, sessionID, projectID, chatSessionID string) (Session, bool, error) {
 	identity := &creationIdentity{"Restored session", projectID, chatSessionID}
-	return m.create(workspaceID, sessionID, identity.Label, "", identity, true)
+	return m.create(workspaceID, sessionID, identity.Label, "", identity, true, false)
 }
 
-func (m *Manager) create(workspaceID, sessionID, label, idempotencyKey string, identity *creationIdentity, requireEmpty bool) (Session, bool, error) {
+// ValidateRoutedCreation checks retry identity without publishing a new session.
+// A caller that will perform a message handoff must validate before side effects.
+func (m *Manager) ValidateRoutedCreation(workspaceID, sessionID, label, key, projectID, chatSessionID string) (Session, bool, error) {
+	return m.create(workspaceID, sessionID, label, key, &creationIdentity{label, projectID, chatSessionID}, false, true)
+}
+
+func (m *Manager) create(workspaceID, sessionID, label, idempotencyKey string, identity *creationIdentity, requireEmpty, validateOnly bool) (Session, bool, error) {
 	if workspaceID == "" {
 		return Session{}, false, fmt.Errorf("workspace ID is required")
 	}
@@ -91,10 +97,6 @@ func (m *Manager) create(workspaceID, sessionID, label, idempotencyKey string, i
 		}
 	}
 
-	if _, ok := m.workspaceSessions[workspaceID]; !ok {
-		m.workspaceSessions[workspaceID] = make(map[string]Session)
-	}
-
 	if existing, exists := m.workspaceSessions[workspaceID][sessionID]; exists {
 		if identity != nil && existing.matchesCreation(identity) {
 			return existing, true, nil
@@ -104,6 +106,12 @@ func (m *Manager) create(workspaceID, sessionID, label, idempotencyKey string, i
 
 	if requireEmpty && len(m.workspaceSessions[workspaceID]) != 0 {
 		return Session{}, false, fmt.Errorf("standalone restore requires an empty workspace session registry")
+	}
+	if validateOnly {
+		return Session{}, false, nil
+	}
+	if m.workspaceSessions[workspaceID] == nil {
+		m.workspaceSessions[workspaceID] = make(map[string]Session)
 	}
 	now := time.Now().UTC()
 	session := Session{
@@ -179,6 +187,16 @@ func (m *Manager) Suspend(workspaceID, sessionID string) (Session, error) {
 
 // Resume transitions a session from suspended back to running.
 func (m *Manager) Resume(workspaceID, sessionID string) (Session, error) {
+	return m.resume(workspaceID, sessionID, false)
+}
+
+// ResumeStopped is the explicit management resume. Viewer attach retains the
+// suspended-only Resume contract and cannot restart an intentionally stopped agent.
+func (m *Manager) ResumeStopped(workspaceID, sessionID string) (Session, error) {
+	return m.resume(workspaceID, sessionID, true)
+}
+
+func (m *Manager) resume(workspaceID, sessionID string, explicit bool) (Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -192,13 +210,17 @@ func (m *Manager) Resume(workspaceID, sessionID string) (Session, error) {
 		return Session{}, fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	if session.Status != StatusSuspended {
+	if explicit && session.Status == StatusRunning {
+		return session, nil
+	}
+	if session.Status != StatusSuspended && !(explicit && session.Status == StatusStopped) {
 		return Session{}, fmt.Errorf("session cannot be resumed from status %s", session.Status)
 	}
 
 	now := time.Now().UTC()
 	session.Status = StatusRunning
 	session.SuspendedAt = nil
+	session.StoppedAt = nil
 	session.UpdatedAt = now
 	workspaceMap[sessionID] = session
 	return session, nil
@@ -325,6 +347,12 @@ func (m *Manager) MarkError(workspaceID, sessionID, agentType, message string) e
 	if !ok {
 		return fmt.Errorf("session not found: %s", sessionID)
 	}
+	// Credential/install I/O can finish after explicit Stop/suspend. Its late
+	// failure has no authority to replace that intentional inactive state.
+	if session.Status == StatusStopped || session.Status == StatusSuspended {
+		return nil
+	}
+
 	session.Status = StatusError
 	session.AgentType = agentType
 	session.Error = message

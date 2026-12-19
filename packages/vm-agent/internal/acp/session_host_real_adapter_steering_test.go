@@ -79,11 +79,12 @@ func (m *steerModel) calls() []string {
 }
 
 type realAdapterSteerCase struct {
-	agentType string
-	command   string
-	args      []string
-	env       []string
-	cwd       string
+	requestedModel string
+	agentType      string
+	command        string
+	args           []string
+	env            []string
+	cwd            string
 }
 
 // runRealAdapterSteer starts the adapter, opens a session, runs one prompt
@@ -94,10 +95,11 @@ func runRealAdapterSteer(t *testing.T, tc realAdapterSteerCase, model *steerMode
 	defer cancel()
 	completions := make(chan promptCompletion, 4)
 	host := NewSessionHost(SessionHostConfig{GatewayConfig: GatewayConfig{
-		SessionID:       "steer-real",
-		WorkspaceID:     "steer-real",
-		ErrorReporter:   &lifecycleRecorder{},
-		MessageReporter: &mockMessageReporter{},
+		SessionID:        "steer-real",
+		ContainerWorkDir: tc.cwd,
+		WorkspaceID:      "steer-real",
+		ErrorReporter:    &lifecycleRecorder{},
+		MessageReporter:  &mockMessageReporter{},
 		OnPromptComplete: func(stopReason string, err error) {
 			completions <- promptCompletion{stopReason: stopReason, err: err}
 		},
@@ -122,12 +124,32 @@ func runRealAdapterSteer(t *testing.T, tc realAdapterSteerCase, model *steerMode
 	}
 	t.Logf("adapter %s %s: steering advertised, promptRequired verified", support.Adapter, support.Version)
 
-	session, err := client.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: tc.cwd, McpServers: []acpsdk.McpServer{}})
-	if err != nil {
-		t.Fatalf("new session: %v", err)
+	if tc.requestedModel != "" {
+		host.mu.Lock()
+		err := host.startNewACPSession(ctx, tc.agentType, &agentSettingsPayload{Model: "sam-unknown-model-must-fail"}, 30*time.Second)
+		host.mu.Unlock()
+		if err == nil || !strings.Contains(err.Error(), "cannot apply requested Codex model") {
+			t.Fatalf("unknown model startup did not fail closed: %v", err)
+		}
+		if len(model.calls()) != 0 {
+			t.Fatal("rejected model selection reached the provider")
+		}
+		host.mu.Lock()
+		err = host.startNewACPSession(ctx, tc.agentType, &agentSettingsPayload{Model: tc.requestedModel}, 30*time.Second)
+		host.mu.Unlock()
+		if err != nil {
+			t.Fatalf("explicit model startup: %v", err)
+		}
+	} else {
+		session, err := client.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: tc.cwd, McpServers: []acpsdk.McpServer{}})
+		if err != nil {
+			t.Fatalf("new session: %v", err)
+		}
+		host.mu.Lock()
+		host.setSessionIDLocked(session.SessionId)
+		host.mu.Unlock()
 	}
 	host.mu.Lock()
-	host.setSessionIDLocked(session.SessionId)
 	host.setStatusLocked(HostReady)
 	host.mu.Unlock()
 
@@ -181,6 +203,18 @@ func runRealAdapterSteer(t *testing.T, tc realAdapterSteerCase, model *steerMode
 		if strings.Contains(body, "STEER-PROBE") {
 			steeredCall = i
 			break
+		}
+	}
+	if tc.requestedModel != "" && steeredCall >= 0 {
+		// Guardian housekeeping may use its own model. Check the original and
+		// steered conversation requests, whose selection belongs to SessionHost.
+		for _, index := range []int{0, steeredCall} {
+			var request struct {
+				Model string `json:"model"`
+			}
+			if err := json.Unmarshal([]byte(calls[index]), &request); err != nil || request.Model != tc.requestedModel {
+				t.Fatalf("conversation call %d model=%q, want %q (decode=%v)", index+1, request.Model, tc.requestedModel, err)
+			}
 		}
 	}
 	model.mu.Lock()
@@ -247,7 +281,7 @@ func TestShippedCodexAdapterSteersRunningTurn(t *testing.T) {
 		command, args = "node", []string{adapter}
 	}
 	runRealAdapterSteer(t, realAdapterSteerCase{
-		agentType: "openai-codex", command: command, args: args, cwd: home,
+		agentType: "openai-codex", command: command, args: args, cwd: home, requestedModel: "gpt-6.3-astra",
 		env: []string{"CODEX_PATH=" + cli, "CODEX_HOME=" + home, "CODEX_API_KEY=probe-only", "PROBE_API_KEY=probe-only"},
 	}, model)
 }
@@ -329,10 +363,13 @@ func anthropicMessage(w http.ResponseWriter, text string) {
 	_, _ = w.Write(data)
 }
 
-func TestShippedClaudeAdapterSteersRunningTurn(t *testing.T) {
-	adapter, claude := os.Getenv("SAM_STEER_CLAUDE_ACP"), os.Getenv("SAM_STEER_CLAUDE_CODE")
+// SAM's patched Claude ACP steers at priority "next": a steer sent while the
+// model is generating (no tool queued) must still reach a later model call of
+// the same turn, which completes exactly once.
+func TestPatchedClaudeAdapterSteersRunningTurn(t *testing.T) {
+	adapter, claude := os.Getenv("SAM_STEER_CLAUDE_ACP_PATCHED"), os.Getenv("SAM_STEER_CLAUDE_CODE")
 	if adapter == "" || claude == "" {
-		t.Skip("set SAM_STEER_CLAUDE_ACP (claude-agent-acp 0.102.0 bin) and SAM_STEER_CLAUDE_CODE (claude 2.1.321)")
+		t.Skip("set SAM_STEER_CLAUDE_ACP_PATCHED (patched claude-agent-acp bin) and SAM_STEER_CLAUDE_CODE (claude 2.1.321)")
 	}
 	const turnMarker = "Create a todo file for the project."
 	model, server := newSteerModel(t, func(p string) bool { return strings.HasSuffix(p, "/v1/messages") },
