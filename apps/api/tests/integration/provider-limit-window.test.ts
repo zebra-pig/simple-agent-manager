@@ -1,13 +1,14 @@
-import {
-  newProviderLimitWait,
-} from '@simple-agent-manager/scheduler-core';
+import { newProviderLimitWait } from '@simple-agent-manager/scheduler-core';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import * as schema from '../../src/db/schema';
 import type { Env } from '../../src/env';
 import { credentialLimitReferenceKey } from '../../src/services/credential-limit-events/values';
-import { rejectedProviderWindow } from '../../src/services/provider-limit-window';
+import {
+  providerCapacityRestored,
+  rejectedProviderWindow,
+} from '../../src/services/provider-limit-window';
 import { createAllSchemaTables, createSqliteD1 } from '../helpers/sqlite-d1';
 
 const NOW = Date.parse('2026-10-12T09:00:00Z');
@@ -123,5 +124,80 @@ describe('exact credential rejection windows and durable intent', () => {
       resetsAt: NOW + 60_000,
       observedAt: NOW,
     });
+  });
+
+  it('fresh allowed quota samples supersede a recorded prompt rejection (the usage tool and admission agree)', async () => {
+    observation('p', 'provider.prompt_rejection', 'rejected', NOW, NOW + 5 * 24 * 60 * 60_000);
+    observation('p', 'codex.primary', 'allowed', NOW - 1);
+    observation('p', 'codex.secondary', 'allowed', NOW - 1);
+    // Samples older than the rejection prove nothing.
+    expect(await rejectedProviderWindow(env, REF, NOW + 10)).not.toBeNull();
+    observation('p2', 'codex.primary', 'allowed', NOW + 5);
+    // One window re-sampled is not enough either.
+    expect(await rejectedProviderWindow(env, REF, NOW + 10)).not.toBeNull();
+    observation('p2', 'codex.secondary', 'allowed', NOW + 6);
+    expect(await rejectedProviderWindow(env, REF, NOW + 10)).toBeNull();
+  });
+
+  it('a fresh quota window that still refuses keeps the rejection', async () => {
+    observation('p', 'provider.prompt_rejection', 'rejected', NOW, NOW + 60 * 60_000);
+    observation('p', 'codex.primary', 'rejected', NOW + 5, NOW + 60 * 60_000);
+    observation('p', 'codex.secondary', 'allowed', NOW + 5);
+    expect(await rejectedProviderWindow(env, REF, NOW + 10)).toMatchObject({
+      resetsAt: NOW + 60 * 60_000,
+    });
+  });
+
+  it('fresh quota samples supersede a parked task intent, and a sibling copy of the secret counts', async () => {
+    const wait = newProviderLimitWait({
+      taskId: 'task',
+      origin: 'callback',
+      incidentId: 'workspace:agent:1',
+      credentialKey: REF,
+      previous: null,
+      now: NOW,
+      resetsAt: NOW + 5 * 24 * 60 * 60_000,
+    });
+    sqlite
+      .prepare(
+        "INSERT INTO tasks(id,user_id,project_id,status,admission_state,provider_limit_wait_json)VALUES('task','user','project','sleeping','provider_limit_waiting',?)"
+      )
+      .run(JSON.stringify(wait));
+    // Two stored copies of one secret: `shared` (the parked one) and `copy`.
+    sqlite
+      .prepare(
+        "INSERT INTO cc_credentials(id,owner_id,kind,encrypted_token,iv,name)VALUES('shared','user','agent','cipher','iv','a'),('copy','user','agent','cipher','iv','b'),('stranger','other','agent','cipher','iv','c')"
+      )
+      .run();
+    expect(await rejectedProviderWindow(env, REF, NOW + 10)).not.toBeNull();
+    expect(await providerCapacityRestored(env, wait, NOW + 10)).toBe(false);
+    // Another owner's identical ciphertext is not this pool.
+    observation('p', 'codex.primary', 'allowed', NOW + 5, null, 'cc_credentials:stranger');
+    observation('p', 'codex.secondary', 'allowed', NOW + 5, null, 'cc_credentials:stranger');
+    expect(await providerCapacityRestored(env, wait, NOW + 10)).toBe(false);
+    observation('p', 'codex.primary', 'allowed', NOW + 5, null, 'cc_credentials:copy');
+    observation('p', 'codex.secondary', 'allowed', NOW + 5, null, 'cc_credentials:copy');
+    expect(await rejectedProviderWindow(env, REF, NOW + 10)).toBeNull();
+    expect(await providerCapacityRestored(env, wait, NOW + 10)).toBe(true);
+  });
+
+  it('a passed reset restores capacity without samples; an unknown reset needs samples', async () => {
+    expect(
+      await providerCapacityRestored(
+        env,
+        { credentialKey: REF, observedAt: NOW, resetsAt: NOW + 1 },
+        NOW + 2
+      )
+    ).toBe(true);
+    expect(
+      await providerCapacityRestored(
+        env,
+        { credentialKey: REF, observedAt: NOW, resetsAt: null },
+        NOW + 3 * 60_000
+      )
+    ).toBe(false);
+    expect(
+      await providerCapacityRestored(env, { credentialKey: null, observedAt: NOW, resetsAt: null })
+    ).toBe(false);
   });
 });

@@ -617,8 +617,8 @@ by the read-only cron-liveness check.
 - `TASK_CALLBACK_RETRY_MAX_ATTEMPTS` — Retry budget for delegated-task callback processing
 - `TASK_RECONCILIATION_IDLE_MS` — Idle threshold before a visible task reconciliation check-in (default: 300000)
 - `TASK_RECONCILIATION_RESPONSE_DEADLINE_MS` — Response deadline after a visible task reconciliation check-in (default: 60000)
-- `TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS` — In-flight prompt observation threshold before SAM records a non-interrupting reconciliation event (default: 1800000)
-- `TASK_RECONCILIATION_PROMPT_HARD_STALL_MS` — In-flight prompt hard-stall threshold before SAM requests prompt cancellation and retries check-in later (default: 7200000)
+- `TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS` — Silence (no transcript message or work progress) after which an in-flight prompt with no tool call or harness work in flight is cancelled so the check-in can resume the agent; younger prompts are never touched (default: 1800000)
+- `TASK_RECONCILIATION_PROMPT_HARD_STALL_MS` — Silence after which an in-flight prompt is cancelled even while a tool call or harness work is in flight (long builds, subagents); heartbeat re-reports of unchanged work do not count as progress (default: 7200000)
 - `TASK_RECONCILIATION_ACTIVE_WORK_HARD_STALL_MS` — Hard ceiling for deferring an expired check-in because prompt/tool work is still active (default: 7200000)
 - `TASK_RECONCILIATION_MIN_ALARM_DELAY_MS` — Minimum delay before the next reconciliation alarm can fire (default: 10000)
 - `TASK_RECONCILIATION_MAX_CANDIDATES_PER_SWEEP` — Maximum D1/runtime assessments per ProjectData alarm pass (default: 5)

@@ -1492,11 +1492,11 @@ func (s *Server) makeTaskCompletionCallback(
 		if stopReason == fatalErrorStopReason {
 			reason := "Agent prompt failed"
 			errorMessage := taskCallbackErrorMessage(promptErr)
-			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptCompletionIdentity(map[string]interface{}{
+			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptFailureDetail(withPromptCompletionIdentity(map[string]interface{}{
 				"toStatus":     "failed",
 				"reason":       reason,
 				"errorMessage": errorMessage,
-			}, completion))
+			}, completion), promptErr, true))
 			return
 		}
 
@@ -1504,17 +1504,17 @@ func (s *Server) makeTaskCompletionCallback(
 			if taskMode == config.TaskModeConversation {
 				body := awaitingFollowupCallbackBody(nil)
 				body["errorMessage"] = taskCallbackErrorMessage(promptErr)
-				s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptCompletionIdentity(body, completion))
+				s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptFailureDetail(withPromptCompletionIdentity(body, completion), promptErr, false))
 				return
 			}
 
 			reason := "Agent prompt failed"
 			errorMessage := taskCallbackErrorMessage(promptErr)
-			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptCompletionIdentity(map[string]interface{}{
+			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptFailureDetail(withPromptCompletionIdentity(map[string]interface{}{
 				"toStatus":     "failed",
 				"reason":       reason,
 				"errorMessage": errorMessage,
-			}, completion))
+			}, completion), promptErr, false))
 			return
 		}
 
@@ -1541,6 +1541,27 @@ func withPromptCompletionIdentity(body map[string]interface{}, completion []acp.
 	}
 	return body
 }
+
+// withPromptFailureDetail adds the failure's redacted, bounded cause
+// (errorDetail) and whether the agent session ended with it (promptFailureFatal).
+// errorMessage stays the stable code the control plane classifies on.
+func withPromptFailureDetail(body map[string]interface{}, promptErr error, fatal bool) map[string]interface{} {
+	if detail := acp.PromptFailureDetail(promptErr); detail != "" {
+		body["errorDetail"] = detail
+	}
+	// An agent that never started has no session to continue: never a retry candidate.
+	var startErr *agentStartFailure
+	body["promptFailureFatal"] = fatal || errors.As(promptErr, &startErr)
+	return body
+}
+
+// agentStartFailure marks a task-driven agent that failed to start (credential
+// fetch, install, process exit). It is reported with stopReason "error" so
+// conversation mode keeps its follow-up behaviour, but it is fatal for retries.
+type agentStartFailure struct{ err error }
+
+func (e *agentStartFailure) Error() string { return e.err.Error() }
+func (e *agentStartFailure) Unwrap() error { return e.err }
 
 func isPromptCancellation(stopReason string, promptErr error) bool {
 	return stopReason == "cancelled" || stopReason == "canceled"

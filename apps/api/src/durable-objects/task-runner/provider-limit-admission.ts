@@ -164,7 +164,9 @@ export async function holdTaskForProviderLimit(
         'Blocked: provider limit wake deadline expired. Review retained work before resuming.', // A blocked wait needs fresh review; an earlier start-anyway must not carry over.
       ownerOverride: undefined,
     };
-  } else if (previous?.phase === 'waiting' && previous.nextRetryAt > now) {
+  } else if (previous?.phase === 'waiting' && previous.nextRetryAt > now && window) {
+    // Still refused: keep the planned retry. When fresh samples show capacity before it
+    // (`rejectedProviderWindow` returns null), fall through and release the wait now.
     // Every other branch writes through a compare-and-set; this one only re-arms. Re-read
     // first: an owner start-anyway or resume that landed during the awaits above has already
     // nudged this runner, and re-arming the old far-future retry would overwrite that nudge.

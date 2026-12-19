@@ -16,6 +16,7 @@ import { runInboxAskSweep } from '../services/inbox/sweep';
 import { runInboxSystemErrorSweep } from '../services/inbox/system-errors';
 import { runLifecycleLatencyWatchdog } from '../services/lifecycle-latency';
 import { isOperationalLoopEnabled } from '../services/operational-kill-switch';
+import { releaseProviderLimitWaitsWithCapacity } from '../services/provider-limit-capacity-release';
 import { runRuntimeSecretRequestSweep } from '../services/runtime-secret-request-maintenance';
 import { checkProvisioningTimeouts } from '../services/timeout';
 import { migrateOrphanedWorkspaces } from '../services/workspace-migration';
@@ -46,6 +47,7 @@ import { runScheduledSessionSnapshotPurge } from './session-snapshot-purge';
 import { runSessionTaskReconciliation } from './session-task-reconciliation';
 import { runDeadWakeClaimReconciliation } from './session-wake-claim-reconciliation';
 import { runSetupSessionSweep } from './setup-session-sweep';
+import { runStalledTaskWatch } from './stalled-task-watch';
 import { recoverStuckTasks } from './stuck-tasks';
 import { createSweepIsolator } from './sweep-isolation';
 import { runTerminalSessionLedgerReconciliation } from './terminal-session-ledger-reconciliation';
@@ -104,6 +106,11 @@ export async function scheduled(
     reconcileDiagnosticIncidents(env)
   );
   const stuckTasks = await sweeps.isolate('stuck_tasks', () => recoverStuckTasks(env));
+  // One indexed page of parked tasks; resumes those whose provider capacity is back
+  // (`services/provider-limit-capacity-release.ts`).
+  const providerLimitCapacity = await sweeps.isolate('provider_limit_capacity_release', () =>
+    releaseProviderLimitWaitsWithCapacity(env)
+  );
   const timedOut = await sweeps.isolate('provisioning_timeouts', () =>
     checkProvisioningTimeouts(env.DATABASE, env, env.OBSERVABILITY_DATABASE)
   );
@@ -167,6 +174,9 @@ export async function scheduled(
   const inboxAutomationErrorSweep = await sweeps.isolate('inbox_automation_error_sweep', () =>
     runInboxAutomationErrorSweep(env)
   );
+  // Sleeping tasks that stopped without finishing or registering a wait: one indexed read, then
+  // at most stallWatch.batchSize wakes or reports (`stalled-task-watch.ts`).
+  await sweeps.isolate('stalled_task_watch', () => runStalledTaskWatch(env));
   const sessionTaskRepair = await sweeps.isolate('session_task_reconciliation', () =>
     runSessionTaskReconciliation(env)
   );
@@ -317,6 +327,9 @@ export async function scheduled(
     stuckTasksFailedInProgress: stuckTasks?.failedInProgress,
     stuckTasksHeartbeatSkipped: stuckTasks?.heartbeatSkipped,
     stuckTaskErrors: stuckTasks?.errors,
+    providerLimitCapacityNudged: providerLimitCapacity?.nudged,
+    providerLimitCapacityResumed: providerLimitCapacity?.resumed,
+    providerLimitCapacityFailed: providerLimitCapacity?.failed,
     stuckTaskDoHealthChecked: stuckTasks?.doHealthChecked,
     observabilityPurgedByAge: observabilityPurge?.deletedByAge,
     observabilityPurgedByCount: observabilityPurge?.deletedByCount,

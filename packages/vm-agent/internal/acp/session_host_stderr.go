@@ -13,20 +13,50 @@ import (
 const DefaultStderrBufferBytes = 4096
 
 // monitorStderr reads the agent's stderr and collects it for error reporting.
+// The buffer keeps the newest lines: the line that explains a failure is
+// usually the last one, and keeping only the first bytes lost it behind
+// startup noise (agent_prompt_failed with no cause, 2026-12).
 func (h *SessionHost) monitorStderr(process agentProcess) {
 	scanner := bufio.NewScanner(process.Stderr())
 	for scanner.Scan() {
 		line := redactAgentDiagnosticText(scanner.Text())
 		slog.Warn("Agent stderr", "line", line)
 		h.stderrMu.Lock()
-		if h.stderrBuf.Len() < h.config.StderrBufferBytes {
-			if h.stderrBuf.Len() > 0 {
-				h.stderrBuf.WriteByte('\n')
-			}
-			h.stderrBuf.WriteString(line)
-		}
+		appendStderrTail(&h.stderrBuf, line, h.config.StderrBufferBytes)
 		h.stderrMu.Unlock()
 	}
+}
+
+// appendStderrTail appends one line and drops whole lines from the front until
+// the buffer fits limit. A single line longer than limit keeps its last bytes.
+func appendStderrTail(buf *strings.Builder, line string, limit int) {
+	if limit <= 0 {
+		return
+	}
+	if buf.Len() > 0 {
+		buf.WriteByte('\n')
+	}
+	buf.WriteString(line)
+	if buf.Len() <= limit {
+		return
+	}
+	data := buf.String()
+	excess := len(data) - limit
+	if cut := strings.IndexByte(data[excess:], '\n'); cut >= 0 && excess+cut+1 < len(data) {
+		excess += cut + 1
+	}
+	kept := data[excess:]
+	buf.Reset()
+	buf.WriteString(kept)
+}
+
+// stderrTail returns at most maxBytes of the newest captured stderr, redacted.
+func (h *SessionHost) stderrTail(maxBytes int) string {
+	text := strings.TrimSpace(h.peekStderr())
+	if text == "" || maxBytes <= 0 {
+		return ""
+	}
+	return redactAgentDiagnosticText(tailBytes(text, maxBytes))
 }
 
 func (h *SessionHost) getAndClearStderr() string {

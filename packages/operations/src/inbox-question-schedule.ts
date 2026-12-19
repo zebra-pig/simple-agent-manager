@@ -15,6 +15,7 @@ type QuestionLimits = Pick<
   | 'questionSecondReminderPercent'
   | 'questionUndeliveredGraceMinutes'
   | 'questionMaxWaitMinutes'
+  | 'openQuestionReminderMinutes'
 >;
 
 /** Reminder points as fractions of the window, ascending, without duplicates or zeros. */
@@ -39,11 +40,25 @@ export function questionSchedule(
   };
 }
 
+/**
+ * A non-blocking question never expires, so it gets one reminder after
+ * `inbox.openQuestionReminderMinutes` instead of the blocking window's percentages; null when off.
+ */
+export function openQuestionReminderAt(
+  limits: Pick<QuestionLimits, 'openQuestionReminderMinutes'>,
+  now: number
+): number | null {
+  const minutes = limits.openQuestionReminderMinutes;
+  return minutes > 0 ? now + minutes * MINUTE_MS : null;
+}
+
 /** When the reminder after `escalationCount` is due, or null when none is left. */
 export function nextQuestionReminderAt(
   ask: { createdAt: number; expiresAt: number | null; escalationCount: number },
   limits: QuestionLimits
 ): number | null {
+  // A question without a window (non-blocking) has its single reminder only.
+  if (ask.expiresAt === null) return null;
   const fraction = questionReminderFractions(limits)[ask.escalationCount + 1];
   if (fraction === undefined) return null;
   const window = Math.max(0, (ask.expiresAt ?? ask.createdAt) - ask.createdAt);

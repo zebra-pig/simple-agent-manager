@@ -135,7 +135,10 @@ export async function parkTaskForProviderLimit(
       credentialKey: key,
       previous,
       now,
-      resetsAt: Math.max(input.resetsAt ?? 0, window?.resetsAt ?? 0) || null,
+      // The reset the provider stated with this rejection names the window that refused;
+      // the credential-wide windows only fill in an unknown one. Taking the later of the two
+      // parked a 5-hour rejection until the weekly window's reset.
+      resetsAt: input.resetsAt ?? window?.resetsAt ?? null,
       snapshotExpiresAt: Number.isFinite(expiry)
         ? expiry
         : now + getSessionSnapshotConfig(env).ttlDays * 24 * 60 * 60_000,

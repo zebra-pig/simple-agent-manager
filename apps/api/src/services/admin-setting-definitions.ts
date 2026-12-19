@@ -18,6 +18,7 @@ import type { LibraryMultipartSettingName } from './admin-settings-library-defin
 import type { NodeTunnelSettingName } from './admin-settings-node-tunnel-definitions';
 import type { OrchestratorSettingName } from './admin-settings-orchestrator-definitions';
 import { type OutboundSettingName } from './admin-settings-outbound-definitions';
+import type { StallWatchSettingName } from './admin-settings-stall-watch-definitions';
 import { type AgentEmailSettingName } from './agent-email/setting-definitions';
 import { type AgentModelSettingKey } from './agent-models/settings-definition';
 import type { AiProxySettingName } from './ai-proxy-settings';
@@ -75,6 +76,7 @@ export type AdminSettingName =
   | AppRouteDnsSettingName
   | DeploymentNodeExistenceSettingName
   | OrchestratorSettingName
+  | StallWatchSettingName
   | GcpCatalogSettingName
   | InfomaniakSettingName
   | InstructionBudgetSettingName

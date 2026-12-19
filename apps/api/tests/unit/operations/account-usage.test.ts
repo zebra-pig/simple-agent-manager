@@ -375,6 +375,51 @@ describe('summarizePoolUsage', () => {
     });
   });
 
+  it("a prompt rejection in force shows 0 % remaining and names the refusal, not an open window's 100 %", () => {
+    const open = {
+      ...base,
+      windowType: 'codex.secondary',
+      utilizationPercent: 0,
+      observedAt: NOW - 30 * MIN,
+    };
+    const rejection = {
+      ...base,
+      windowType: 'provider.prompt_rejection',
+      status: 'rejected' as const,
+      utilizationPercent: null,
+      resetsAt: NOW + 3 * 24 * 60 * MIN,
+      observedAt: NOW - 10 * MIN,
+    };
+    expect(summarizePoolUsage([open, rejection], NOW, 60 * MIN)).toMatchObject({
+      exhausted: true,
+      remainingPercent: 0,
+      blockedBy: ['provider.prompt_rejection'],
+    });
+  });
+
+  it('fresh quota samples taken after a prompt rejection supersede it, as admission does', () => {
+    const rejection = {
+      ...base,
+      windowType: 'provider.prompt_rejection',
+      status: 'rejected' as const,
+      utilizationPercent: null,
+      resetsAt: NOW + 3 * 24 * 60 * MIN,
+      observedAt: NOW - 10 * MIN,
+    };
+    const primary = {
+      ...base,
+      windowType: 'codex.primary',
+      utilizationPercent: 0,
+      observedAt: NOW - MIN,
+    };
+    const secondary = { ...primary, windowType: 'codex.secondary' };
+    expect(summarizePoolUsage([rejection, primary, secondary], NOW, 60 * MIN)).toMatchObject({
+      exhausted: false,
+      remainingPercent: 100,
+      blockedBy: [],
+    });
+  });
+
   it('a window that reset since its sample is not exhausted and says so', () => {
     const reset = {
       ...base,

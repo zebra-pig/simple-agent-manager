@@ -6,7 +6,7 @@
  * expiry. Replaced edges only: ProjectData RPCs (prompt delivery, live events, expiry outcome),
  * the agent-wake policy, the shared-answer audit and push receipts.
  */
-import { answerInboxItem, archiveInboxItem } from '@simple-agent-manager/operations';
+import { answerInboxItem, archiveInboxItem, fileAgentAsk } from '@simple-agent-manager/operations';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -619,6 +619,98 @@ describe('the sweep runs a question’s schedule from asks', () => {
     await runInboxAskSweep(env, created + 91 * MINUTE);
     expect(edges.resendPush).toHaveBeenCalledTimes(2);
     expect(askRow(id)).toMatchObject({ escalation_count: 2, next_escalation_at: null });
+  });
+
+  it('a non-blocking question gets exactly one reminder after the open-question delay and never expires', async () => {
+    const ctx = {
+      env,
+      ports: createOperationPorts(env),
+      requestId: '',
+      actor: {
+        userId: 'owner',
+        via: 'workspace-agent' as const,
+        scopes: new Set(['sam.write'] as const),
+        workspace: { workspaceId: 'ws-1', taskId: 'task-1', projectId: P1 },
+      },
+    };
+    const filed = await fileAgentAsk(
+      ctx,
+      {
+        projectId: P1,
+        sessionId: 'chat-1',
+        taskId: 'task-1',
+        workspaceId: 'ws-1',
+        userId: 'owner',
+      },
+      { title: 'Should the release go out today?', blocking: false }
+    );
+    const { id } = filed;
+    await linkQuestionNotification(env, P1, id, 'notif-open');
+    const created = Number(askRow(id).created_at);
+    expect(askRow(id)).toMatchObject({ blocking: 0, expires_at: null, escalation_count: 0 });
+    // Default: one reminder three hours in.
+    expect(Number(askRow(id).next_escalation_at) - created).toBe(180 * MINUTE);
+    await runInboxAskSweep(env, created + 179 * MINUTE);
+    expect(edges.resendPush).not.toHaveBeenCalled();
+    await runInboxAskSweep(env, created + 181 * MINUTE);
+    expect(edges.resendPush).toHaveBeenCalledWith(env, 'owner', 'notif-open');
+    expect(askRow(id)).toMatchObject({ escalation_count: 1, next_escalation_at: null });
+    // No second reminder and no expiry, however long it stays open.
+    await runInboxAskSweep(env, created + 3 * 1_440 * MINUTE);
+    expect(edges.resendPush).toHaveBeenCalledOnce();
+    expect(askRow(id)).toMatchObject({ status: 'open', expires_at: null });
+  });
+
+  it('the open-question reminder follows its admin setting; 0 turns it off', async () => {
+    const ctx = {
+      env,
+      ports: createOperationPorts(env),
+      requestId: '',
+      actor: {
+        userId: 'owner',
+        via: 'workspace-agent' as const,
+        scopes: new Set(['sam.write'] as const),
+        workspace: { workspaceId: 'ws-1', taskId: 'task-1', projectId: P1 },
+      },
+    };
+    const source = {
+      projectId: P1,
+      sessionId: 'chat-1',
+      taskId: 'task-1',
+      workspaceId: 'ws-1',
+      userId: 'owner',
+    };
+    setting('inbox.openQuestionReminderMinutes', '60');
+    const hourly = await fileAgentAsk(ctx, source, { title: 'First question?', blocking: false });
+    const row = askRow(hourly.id);
+    expect(Number(row.next_escalation_at) - Number(row.created_at)).toBe(60 * MINUTE);
+  });
+
+  it('an open-question reminder setting of 0 files the non-blocking question without one', async () => {
+    const ctx = {
+      env,
+      ports: createOperationPorts(env),
+      requestId: '',
+      actor: {
+        userId: 'owner',
+        via: 'workspace-agent' as const,
+        scopes: new Set(['sam.write'] as const),
+        workspace: { workspaceId: 'ws-1', taskId: 'task-1', projectId: P1 },
+      },
+    };
+    setting('inbox.openQuestionReminderMinutes', '0');
+    const off = await fileAgentAsk(
+      ctx,
+      {
+        projectId: P1,
+        sessionId: 'chat-1',
+        taskId: 'task-1',
+        workspaceId: 'ws-1',
+        userId: 'owner',
+      },
+      { title: 'Second question?', blocking: false }
+    );
+    expect(askRow(off.id).next_escalation_at).toBeNull();
   });
 
   it('extends an undelivered question by the grace, then expires it at the hard limit', async () => {

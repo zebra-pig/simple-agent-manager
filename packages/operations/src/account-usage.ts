@@ -13,6 +13,8 @@ import {
   type CredentialLimitLevel,
   credentialLimitWindowLabel,
   type CredentialLimitWindowSummary,
+  isRejectionSupersededByFreshQuota,
+  PROMPT_REJECTION_WINDOW_TYPE,
   worstCredentialLimitLevel,
 } from '@simple-agent-manager/shared';
 import { log } from '@simple-agent-manager/worker-core';
@@ -112,6 +114,12 @@ function worstFreshness(freshnesses: ReadonlySet<UsageFreshness>): UsageFreshnes
  * Pool usage from its windows. `exhausted` is true when a provider refused at least one window
  * that has not reset since; `nextResetAt` is then the latest reset among those refusals (null if
  * any refusal has no known reset), otherwise the soonest upcoming reset.
+ *
+ * A recorded prompt rejection (`provider.prompt_rejection`) counts only until fresh quota samples
+ * outrank it (`isRejectionSupersededByFreshQuota`), the rule admission applies before it parks or
+ * releases a task (`provider-limit-window.ts`), so this read and the task's parking agree. While
+ * a refusal is in force the pool shows 0 % remaining and names the refusing windows
+ * (`blockedBy`), never the 100 % of an unrelated open window.
  */
 export function summarizePoolUsage(
   windows: readonly CredentialLimitWindowSummary[],
@@ -124,13 +132,27 @@ export function summarizePoolUsage(
       level: null,
       exhausted: null,
       remainingPercent: null,
+      blockedBy: [],
       nextResetAt: null,
       observedAt: null,
       freshness: null,
       windows: [],
     };
   }
-  const refused = windows.filter((window) => window.status === 'rejected' && !window.resetElapsed);
+  const quota = windows.map((window) => ({
+    windowType: window.windowType,
+    status: window.status,
+    observedAt: window.observedAt,
+  }));
+  const refused = windows.filter(
+    (window) =>
+      window.status === 'rejected' &&
+      !window.resetElapsed &&
+      !(
+        window.windowType === PROMPT_REJECTION_WINDOW_TYPE &&
+        isRejectionSupersededByFreshQuota(window.observedAt, quota)
+      )
+  );
   const exhausted = refused.length > 0;
   const known = windows
     .map((window) => window.utilizationPercent)
@@ -140,8 +162,12 @@ export function summarizePoolUsage(
     state: 'reported' as const,
     level: worstCredentialLimitLevel(windows.map((window) => window.level)) as CredentialLimitLevel,
     exhausted,
-    remainingPercent:
-      known.length > 0 ? Math.max(0, Math.round((100 - Math.max(...known)) * 10) / 10) : null,
+    remainingPercent: exhausted
+      ? 0
+      : known.length > 0
+        ? Math.max(0, Math.round((100 - Math.max(...known)) * 10) / 10)
+        : null,
+    blockedBy: refused.map((window) => window.windowType),
     nextResetAt: iso(nextPoolReset(windows, refused, now)),
     observedAt: iso(Math.max(...windows.map((window) => window.observedAt))),
     freshness: worstFreshness(freshnesses),

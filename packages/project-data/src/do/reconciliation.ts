@@ -213,7 +213,10 @@ function handleObservePrompt(
       candidate.sessionId,
       Math.max(
         Date.now() + reconciliationCandidateLeaseMs(env),
-        (candidate.promptStartedAt ?? Date.now()) + promptHardStallMs(env)
+        // Revisit when the turn's silence reaches its stall ceiling; any activity before then
+        // moves the candidate's clock and the next pass defers it again.
+        candidate.stallDeadlineAt ??
+          (candidate.promptStartedAt ?? Date.now()) + promptHardStallMs(env)
       )
     );
   } else {
@@ -645,9 +648,7 @@ async function sendCheckinToAgent(
 function computeRowCandidateTime(
   row: Record<string, unknown>,
   idleThresholdMs: number,
-  softPromptMs: number,
-  hardPromptMs: number,
-  now: number
+  softPromptMs: number
 ): number | null {
   const lastActivity = row.last_activity as number | null | undefined;
   if (lastActivity === null || lastActivity === undefined) return null;
@@ -658,9 +659,9 @@ function computeRowCandidateTime(
       (row.prompt_started_at as number | null | undefined) ||
       (row.session_activity_at as number | null | undefined) ||
       lastActivity;
-    const promptAgeMs = Math.max(0, now - promptStartedAt);
-    const promptThreshold = promptAgeMs < softPromptMs ? softPromptMs : hardPromptMs;
-    candidateTime = Math.max(candidateTime, promptStartedAt + promptThreshold);
+    // Silence-based (`resolvePromptAction`): an open turn is first looked at when it is both
+    // idle and as old as the soft stall; an observation then gates it to its stall deadline.
+    candidateTime = Math.max(candidateTime, promptStartedAt + softPromptMs);
   }
   const gate = parseReconciliationCandidateGate(row.reconciliation_gate);
   if (gate?.excludedTaskId === row.task_id) return null;
@@ -678,7 +679,6 @@ function computeRowCandidateTime(
 export function computeReconciliationAlarmTime(sql: SqlStorage, env: DOEnv): number | null {
   const idleThresholdMs = reconciliationIdleMs(env);
   const softPromptMs = promptSoftStallMs(env);
-  const hardPromptMs = promptHardStallMs(env);
   const minAlarmDelayMs = minReconciliationAlarmDelayMs(env);
 
   const rows = sql
@@ -741,8 +741,7 @@ export function computeReconciliationAlarmTime(sql: SqlStorage, env: DOEnv): num
       ? readProjectEventWakeLeaseUntil(sql, sessionId, now)
       : null;
     const candidateTime =
-      eventWakeLeaseUntil ??
-      computeRowCandidateTime(row, idleThresholdMs, softPromptMs, hardPromptMs, now);
+      eventWakeLeaseUntil ?? computeRowCandidateTime(row, idleThresholdMs, softPromptMs);
     if (candidateTime === null) continue;
     nextCheck = nextCheck === null ? candidateTime : Math.min(nextCheck, candidateTime);
   }

@@ -9,9 +9,11 @@ import (
 
 // SelectAgent handles agent selection requests from a browser.
 // It fetches credentials, installs the binary, starts the process,
-// and initializes the ACP session.
-func (h *SessionHost) SelectAgent(ctx context.Context, agentType string) {
-	_ = h.selectAgent(ctx, agentType, false)
+// and initializes the ACP session. The returned error is why selection
+// failed; browser callers may ignore it (the status broadcast reports it),
+// the task-driven start reports it as the prompt failure's cause.
+func (h *SessionHost) SelectAgent(ctx context.Context, agentType string) error {
+	return h.selectAgent(ctx, agentType, false)
 }
 
 // RestoreAgent restores an exact prior ACP session. Unlike normal interactive

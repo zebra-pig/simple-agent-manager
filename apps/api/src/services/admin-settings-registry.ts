@@ -19,6 +19,7 @@ import { ORCHESTRATOR_SETTINGS } from './admin-settings-orchestrator-definitions
 import { OUTBOUND_SETTINGS } from './admin-settings-outbound-definitions';
 import { OVERVIEW_BRIEF_SETTINGS } from './admin-settings-overview-brief-definitions';
 import { PROJECT_EVENT_SETTINGS } from './admin-settings-project-event-definitions';
+import { STALL_WATCH_SETTINGS } from './admin-settings-stall-watch-definitions';
 import { AI_PROXY_SETTINGS } from './ai-proxy-settings';
 import { REPOSITORY_SETTINGS } from './artifacts/settings';
 import { llmEndpointSettingDefinitions } from './llm-endpoint-settings';
@@ -56,6 +57,7 @@ const definitions = [
   ...INFOMANIAK_SETTINGS,
   ...OPERATOR_SETTINGS,
   ...ORCHESTRATOR_SETTINGS,
+  ...STALL_WATCH_SETTINGS,
   ...LIFECYCLE_LATENCY_SETTINGS,
   ...OPERATIONS_TELEMETRY_SETTINGS,
   ...OUTBOUND_SETTINGS,

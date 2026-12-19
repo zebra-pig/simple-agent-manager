@@ -154,13 +154,31 @@ function waitingOn(task: TeamTaskRow, attentionKind: string | null): string[] {
   return reasons;
 }
 
-function providerLimitReset(task: TeamTaskRow) {
+/**
+ * The task's provider-limit hold, only while it holds (`admission_state` waiting or blocked). A
+ * released wait keeps its JSON as history; showing its old reset made a resumed task read as
+ * still limited. `resetPassed` says when the stated reset is already behind us, so a past time is
+ * never presented as an upcoming one.
+ */
+function providerLimitReset(task: TeamTaskRow, now: number) {
+  if (
+    task.admissionState !== 'provider_limit_waiting' &&
+    task.admissionState !== 'provider_limit_blocked'
+  )
+    return null;
   const wait = parseJson(task.providerLimitWaitJson);
-  if (!wait || typeof wait !== 'object') return null;
-  const record = wait as Record<string, unknown>;
-  return typeof record.resetsAt === 'string' || typeof record.resetsAt === 'number'
-    ? { resetsAt: record.resetsAt, source: 'provider_reported' }
-    : null;
+  const record = wait && typeof wait === 'object' ? (wait as Record<string, unknown>) : {};
+  const resetsAt =
+    typeof record.resetsAt === 'string' || typeof record.resetsAt === 'number'
+      ? record.resetsAt
+      : null;
+  const resetMs = typeof resetsAt === 'number' ? resetsAt : resetsAt ? Date.parse(resetsAt) : NaN;
+  return {
+    phase: task.admissionState === 'provider_limit_waiting' ? 'waiting' : 'blocked',
+    resetsAt,
+    resetPassed: Number.isFinite(resetMs) ? resetMs <= now : null,
+    source: 'provider_reported',
+  };
 }
 
 function sessionAttention(
@@ -270,7 +288,7 @@ function projectTeamTask(
     executionStep: task.executionStep,
     activity: sources.activity,
     waitingOn: waitingOn(task, attention?.kind ?? null),
-    providerLimit: providerLimitReset(task),
+    providerLimit: providerLimitReset(task, Date.now()),
     attention,
     error: diagnostic(task.errorMessage, 'TASK_ERROR'),
     chat: task.chatSessionId
