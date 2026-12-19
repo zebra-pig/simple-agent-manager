@@ -548,6 +548,38 @@ describe('providerFetch', () => {
     }
   });
 
+  it("extracts Nova's quota fault message from an OpenStack fault body", async () => {
+    const message = 'Quota exceeded for cores: Requested 8, but already used 200 of 200 cores';
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ forbidden: { message, code: 403 } }), { status: 403 })
+      );
+
+    const error = await providerFetch('infomaniak', 'https://compute.test/servers').catch(
+      (caught: unknown) => caught
+    );
+
+    expect(error).toBeInstanceOf(ProviderError);
+    expect((error as ProviderError).message).toBe(`infomaniak API error (403): ${message}`);
+  });
+
+  it('keeps the raw body for a one-key JSON body without a fault message', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ detail: { reason: 'x' } }), { status: 400 })
+      );
+
+    const error = await providerFetch('infomaniak', 'https://compute.test/servers').catch(
+      (caught: unknown) => caught
+    );
+
+    expect((error as ProviderError).message).toBe(
+      'infomaniak API error (400): {"detail":{"reason":"x"}}'
+    );
+  });
+
   it('extracts message from JSON error with top-level message field', async () => {
     globalThis.fetch = vi
       .fn()

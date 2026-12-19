@@ -200,6 +200,7 @@ async function assertProviderResponseOk(
         (typeof error?.message === 'string' ? error.message : undefined) ||
           stringError ||
           (typeof json.message === 'string' ? json.message : undefined) ||
+          openStackFaultMessage(json) ||
           body
       );
     } catch {
@@ -217,6 +218,21 @@ async function assertProviderResponseOk(
     `${providerName} API error (${response.status}): ${errorMessage}`,
     { providerCode, ...(context ? { context } : {}) }
   );
+}
+
+/**
+ * OpenStack (Nova, Cinder) wraps a fault in one key named after it:
+ * `{"forbidden": {"message": "Quota exceeded for cores: Requested 8, but already used 200 of 200 cores", "code": 403}}`.
+ * Without this the raw JSON body became the error text people saw while a task waited.
+ */
+function openStackFaultMessage(json: Record<string, unknown>): string | undefined {
+  const values = Object.values(json);
+  const fault = values.length === 1 ? values[0] : undefined;
+  return fault && typeof fault === 'object' && !Array.isArray(fault)
+    ? typeof (fault as Record<string, unknown>).message === 'string'
+      ? ((fault as Record<string, unknown>).message as string)
+      : undefined
+    : undefined;
 }
 
 function normalizeProviderFetchError(
