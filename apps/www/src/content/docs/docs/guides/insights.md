@@ -99,7 +99,9 @@ choice stays in the page's address. The runs are the same ones Flow counts.
   tokens are left out and the figure says how many did report; with none it reads **Not
   reported**. SAM never estimates tokens.
 - **Memory p90 / requested**: the 90th percentile of each run's peak memory against the memory the
-  runs asked for, with any out-of-memory kills. **Not recorded** when the runs have no resource
+  runs asked for, with any out-of-memory kills. Peak memory is the working set: memory in use minus
+  reclaimable file cache, which would otherwise fill any idle machine. Runs recorded before the
+  working set was measured count their raw peak. **Not recorded** when the runs have no resource
   telemetry.
 
 A figure that covers only some of a setup's runs says **partial**, and a setup with fewer finished

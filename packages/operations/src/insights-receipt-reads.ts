@@ -63,7 +63,8 @@ const TASK_SQL = `
          w.resolved_reservation_json AS workspace_reservation,
          ${FIRST_EVENT_JD_SQL('delegated', 't.id')} AS delegated_jd,
          ${FIRST_EVENT_JD_SQL('in_progress', 't.id')} AS in_progress_jd,
-         (SELECT json_object('rows', COUNT(*), 'memoryPeak', MAX(memory_peak_bytes),
+         (SELECT json_object('rows', COUNT(*),
+                 'memoryPeak', COALESCE(MAX(memory_working_set_peak_bytes), MAX(memory_peak_bytes)),
                  'cpuPeak', MAX(cpu_peak_millis), 'oom', COALESCE(SUM(oom_count), 0))
             FROM workspace_resource_summaries r
            WHERE r.project_id = t.project_id AND r.task_id = t.id) AS resources,

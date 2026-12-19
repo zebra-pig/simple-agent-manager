@@ -549,6 +549,36 @@ describe('projectSetups', () => {
     expect(oom.suggestions.filter((s) => s.kind === 'request_size')).toEqual([]);
   });
 
+  /**
+   * 2026-12-19: the p90 was the raw cgroup peak, which counts reclaimable page cache and fills any
+   * idle node (a 15 GB request showed a 14 GB "p90" with 2 GB really in use). It is now the
+   * working set; a summary without one keeps the raw peak.
+   */
+  it('measures memory by the working set, not by page cache', async () => {
+    skill('do', 'do', {
+      resource_requirements_json: JSON.stringify({ minMemoryGb: 15, minVcpu: 8 }),
+    });
+    for (let i = 0; i < 10; i += 1) {
+      run(`r${i}`, { skill_id: 'do' });
+      memory(`r${i}`, 14, {
+        memory_working_set_peak_bytes: Math.round((3 + i * 0.4) * GIB),
+        memory_working_set_sample_count: 10,
+      });
+    }
+    run('legacy', { skill_id: 'do' });
+    memory('legacy', 5);
+
+    const result = await projectSetups(ctx(), { projectId: 'p', groupBy: 'skill', nowMs: NOW });
+    const group = result.groups.find((g) => g.key === 'do');
+    // Eleven peaks: 3.0..6.6 GB working sets plus the legacy 5 GB; nearest-rank p90 is the 10th.
+    expect(group?.memory).toMatchObject({ state: 'measured', runs: 11 });
+    const measured = group?.memory.state === 'measured' ? group.memory : null;
+    expect(measured?.p90Bytes).toBe(Math.round(6.2 * GIB));
+    expect(measured?.maxBytes).toBe(Math.round(6.6 * GIB));
+    const size = result.suggestions.find((s) => s.kind === 'request_size');
+    expect(size).toMatchObject({ currentGb: 15, suggestedGb: 8 });
+  });
+
   it('says when the run cap cut the range short, keeping the newest runs', async () => {
     for (let i = 0; i < 105; i += 1) run(`t${i}`, { created_at: iso(6 * DAY - i * 60_000) });
     const base = ctx();

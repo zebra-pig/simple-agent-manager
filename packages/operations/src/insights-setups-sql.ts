@@ -53,7 +53,11 @@ export function setupRunsStatement(
     SELECT task_id, min(created_jd) AS first_pr_jd FROM run_pr GROUP BY task_id
   ),
   mem AS (
-    SELECT rs.task_id, count(*) AS mem_rows, max(rs.memory_peak_bytes) AS mem_peak,
+    -- Working set (cgroup memory.current minus inactive_file): what the workload really holds.
+    -- memory_peak_bytes counts reclaimable page cache, which fills any idle RAM; only summaries
+    -- recorded before the working set existed fall back to it.
+    SELECT rs.task_id, count(*) AS mem_rows,
+           coalesce(max(rs.memory_working_set_peak_bytes), max(rs.memory_peak_bytes)) AS mem_peak,
            total(rs.oom_count) AS mem_oom
       FROM picked k
       CROSS JOIN workspace_resource_summaries rs ON rs.project_id = ? AND rs.task_id = k.id

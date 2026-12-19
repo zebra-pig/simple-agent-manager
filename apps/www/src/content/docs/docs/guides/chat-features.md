@@ -435,7 +435,8 @@ rather than guessing.
   message until the pull request's last check finished). While the run is live, the phases it has
   not reached read **not yet**.
 - **Tiles**: tokens, the account the agent ran on (its name only for the person who ran it;
-  everyone else sees which kind of account), peak memory against what the run requested, and tool
+  everyone else sees which kind of account), peak memory (working set, without file cache) against
+  what the run requested, and tool
   calls by kind. A count with `+` is a floor: the run had more tool calls than one receipt reads.
 - **Tokens by model**: the tokens the run used per model, split into fresh input, output, cache and
   reasoning (where the agent reports reasoning on its own). SAM never estimates tokens. They come

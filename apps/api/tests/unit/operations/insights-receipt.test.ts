@@ -377,6 +377,19 @@ describe('runReceipt', () => {
     expect(JSON.stringify(receipt)).not.toContain('FOREIGN');
   });
 
+  it('reports the working-set peak, not the cache-inflated one, when it was recorded', async () => {
+    sqlite
+      .prepare(
+        `UPDATE workspace_resource_summaries
+            SET memory_peak_bytes = 15_000_000_000, memory_working_set_peak_bytes = 2_400_000_000,
+                memory_working_set_sample_count = 400
+          WHERE id = 'res-own'`
+      )
+      .run();
+    const receipt = await runReceipt(ctx(), { projectId: 'p', taskId: 'task-own' });
+    expect(receipt.resources.peakMemoryBytes).toBe(2_400_000_000);
+  });
+
   describe('CI first try (the Flow rule, on the opening commit SAM recorded)', () => {
     const OWN_HEAD = 'a'.repeat(40);
     function head(projectId: string, sha = OWN_HEAD, fromOpen = 1) {
