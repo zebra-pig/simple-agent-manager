@@ -1492,11 +1492,11 @@ func (s *Server) makeTaskCompletionCallback(
 		if stopReason == fatalErrorStopReason {
 			reason := "Agent prompt failed"
 			errorMessage := taskCallbackErrorMessage(promptErr)
-			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptCompletionIdentity(map[string]interface{}{
+			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptFailureDetail(withPromptCompletionIdentity(map[string]interface{}{
 				"toStatus":     "failed",
 				"reason":       reason,
 				"errorMessage": errorMessage,
-			}, completion))
+			}, completion), promptErr, true))
 			return
 		}
 
@@ -1504,17 +1504,17 @@ func (s *Server) makeTaskCompletionCallback(
 			if taskMode == config.TaskModeConversation {
 				body := awaitingFollowupCallbackBody(nil)
 				body["errorMessage"] = taskCallbackErrorMessage(promptErr)
-				s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptCompletionIdentity(body, completion))
+				s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptFailureDetail(withPromptCompletionIdentity(body, completion), promptErr, false))
 				return
 			}
 
 			reason := "Agent prompt failed"
 			errorMessage := taskCallbackErrorMessage(promptErr)
-			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptCompletionIdentity(map[string]interface{}{
+			s.postTaskCallback(callbackURL, taskID, s.callbackTokenForWorkspace(workspaceID), withPromptFailureDetail(withPromptCompletionIdentity(map[string]interface{}{
 				"toStatus":     "failed",
 				"reason":       reason,
 				"errorMessage": errorMessage,
-			}, completion))
+			}, completion), promptErr, false))
 			return
 		}
 
@@ -1539,6 +1539,17 @@ func withPromptCompletionIdentity(body map[string]interface{}, completion []acp.
 		body["providerLimitCredentialGeneration"] = completion[0].CredentialGeneration
 		body["providerLimitPromptAttemptId"] = completion[0].PromptAttemptID
 	}
+	return body
+}
+
+// withPromptFailureDetail adds the failure's redacted, bounded cause
+// (errorDetail) and whether the agent session ended with it (promptFailureFatal).
+// errorMessage stays the stable code the control plane classifies on.
+func withPromptFailureDetail(body map[string]interface{}, promptErr error, fatal bool) map[string]interface{} {
+	if detail := acp.PromptFailureDetail(promptErr); detail != "" {
+		body["errorDetail"] = detail
+	}
+	body["promptFailureFatal"] = fatal
 	return body
 }
 

@@ -1510,7 +1510,7 @@ func (s *Server) startAgentWithPromptObserved(host *acp.SessionHost, workspaceID
 		slog.Info("Agent already running, skipping SelectAgent",
 			"workspace", workspaceID, "session", sessionID)
 	} else {
-		host.SelectAgent(ctx, agentType)
+		selectErr := host.SelectAgent(ctx, agentType)
 
 		if host.Status() != acp.HostReady {
 			errMsg := "Agent failed to start for task-driven session"
@@ -1523,6 +1523,11 @@ func (s *Server) startAgentWithPromptObserved(host *acp.SessionHost, workspaceID
 			// Fire the completion callback with error so the control plane
 			// can transition the task to failed.
 			promptErr := fmt.Errorf("%s: agent status is %s", errMsg, host.Status())
+			if selectErr != nil {
+				// Keep the real start failure (credential fetch, install, process
+				// exit) so the task records why, not only the resulting status.
+				promptErr = fmt.Errorf("%s: agent status is %s: %w", errMsg, host.Status(), selectErr)
+			}
 			if cb := host.OnPromptCompleteCallback(); cb != nil {
 				cb("error", promptErr)
 			}

@@ -56,13 +56,7 @@ func (h *SessionHost) stderrTail(maxBytes int) string {
 	if text == "" || maxBytes <= 0 {
 		return ""
 	}
-	if len(text) > maxBytes {
-		text = text[len(text)-maxBytes:]
-		if cut := strings.IndexByte(text, '\n'); cut >= 0 && cut+1 < len(text) {
-			text = text[cut+1:]
-		}
-	}
-	return redactAgentDiagnosticText(text)
+	return redactAgentDiagnosticText(tailBytes(text, maxBytes))
 }
 
 func (h *SessionHost) getAndClearStderr() string {
