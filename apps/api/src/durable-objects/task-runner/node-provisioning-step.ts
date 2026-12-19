@@ -297,6 +297,10 @@ export async function handleNodeProvisioning(
         providerInstanceImage: state.config.providerInstanceImage ?? null,
         providerInstanceArchitecture: state.config.providerInstanceArchitecture ?? null,
         capacityPlacementSnapshot: state.stepResults.capacityPlacementSnapshot ?? null,
+        // Durable provenance (2026-12-19): node 01M9AC72 lost its task link when its conversation
+        // was woken, so no lifetime or idle sweep looked at it again and one sleeping workspace
+        // pinned a running 16 GB VM for 11 days.
+        taskProvisioned: true,
       });
     } catch (error) {
       if (

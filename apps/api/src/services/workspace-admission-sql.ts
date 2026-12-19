@@ -3,7 +3,10 @@
  * the node scope, the requested and active reservations, and the eligibility predicate.
  * Split out of `workspace-placement.ts` (`.claude/rules/18-file-size-limits.md`).
  */
-import { type WorkspaceAdmissionPolicy } from '@simple-agent-manager/scheduler-core';
+import {
+  WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB,
+  type WorkspaceAdmissionPolicy,
+} from '@simple-agent-manager/scheduler-core';
 import { resolveResourceReservation } from '@simple-agent-manager/shared';
 
 import { lifetimeAdmissionCutoffSql } from './node-lifetime-admission';
@@ -213,14 +216,20 @@ export function workspaceAdmissionEligibilitySql(): string {
 
 /**
  * SQL twin of `measuredHostOverheadMb` (`packages/scheduler-core/src/workspace-resource-capacity.ts`): the host reserve, or the
- * measured use no workspace observation explains when that is larger. Charging measured use on top
+ * measured use no workspace observation explains when that is larger; on an empty node, use
+ * within `WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB` (an integer constant; at most half
+ * the reserve, integer division) above the reserve is charged as the reserve. Charging measured use on top
  * of the reserve counted host overhead twice; see the evaluator for the condition this encodes.
  */
 function measuredHostOverheadMbSql(): string {
   const measured = `(n.trusted_provider_instance_memory_mb *
     CAST(json_extract(n.metrics_json, '$.memoryPercent') AS REAL) / 100.0)`;
-  return `MAX(policy.host_memory_reserve_mb,
-    ${measured} - MIN(active.observed_memory_credit_mb, ${measured}))`;
+  const unattributed = `(${measured} - MIN(active.observed_memory_credit_mb, ${measured}))`;
+  const tolerance = `(CASE WHEN active.active_count = 0
+    THEN MIN(${WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB}, policy.host_memory_reserve_mb / 2)
+    ELSE 0 END)`;
+  return `(CASE WHEN ${unattributed} <= policy.host_memory_reserve_mb + ${tolerance}
+    THEN policy.host_memory_reserve_mb ELSE ${unattributed} END)`;
 }
 
 /** Match the advisory evaluator's credit; creating/recovery rows always retain

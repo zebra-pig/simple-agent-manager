@@ -553,7 +553,7 @@ by the read-only cron-liveness check.
 - `CLI_RECEIPT_REQUEST_MAX_BYTES` — Bounded keyed-intent buffer (default: `262144` bytes)
 - `CLI_RECEIPT_RESPONSE_MAX_BYTES` — Bounded completed receipt cache (default: `65536` bytes); oversized replies leave reconciliation pending
 
-- `MAX_NODES_PER_USER` — Runtime node cap
+- `MAX_NODES_PER_USER` — Runtime node cap (default 30; counts running/creating/recovery managed workspace nodes, warm ones included)
 - `MAX_AGENT_SESSIONS_PER_WORKSPACE` — Runtime session cap
 - `VM_ADMISSION_CONTROL_MODE` — VM task/session admission mode for node-packing backpressure (`off`, `shadow`, `enforce`; default: `enforce`)
 - `VM_ADMISSION_LEASE_TTL_MS` — Fenced VM provisioning claim lease duration (default: `1200000`)
@@ -620,8 +620,8 @@ by the read-only cron-liveness check.
 - `TASK_CALLBACK_RETRY_MAX_ATTEMPTS` — Retry budget for delegated-task callback processing
 - `TASK_RECONCILIATION_IDLE_MS` — Idle threshold before a visible task reconciliation check-in (default: 300000)
 - `TASK_RECONCILIATION_RESPONSE_DEADLINE_MS` — Response deadline after a visible task reconciliation check-in (default: 60000)
-- `TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS` — In-flight prompt observation threshold before SAM records a non-interrupting reconciliation event (default: 1800000)
-- `TASK_RECONCILIATION_PROMPT_HARD_STALL_MS` — In-flight prompt hard-stall threshold before SAM requests prompt cancellation and retries check-in later (default: 7200000)
+- `TASK_RECONCILIATION_PROMPT_SOFT_STALL_MS` — Silence (no transcript message or work progress) after which an in-flight prompt with no tool call or harness work in flight is cancelled so the check-in can resume the agent; younger prompts are never touched (default: 1800000)
+- `TASK_RECONCILIATION_PROMPT_HARD_STALL_MS` — Silence after which an in-flight prompt is cancelled even while a tool call or harness work is in flight (long builds, subagents); heartbeat re-reports of unchanged work do not count as progress (default: 7200000)
 - `TASK_RECONCILIATION_ACTIVE_WORK_HARD_STALL_MS` — Hard ceiling for deferring an expired check-in because prompt/tool work is still active (default: 7200000)
 - `TASK_RECONCILIATION_MIN_ALARM_DELAY_MS` — Minimum delay before the next reconciliation alarm can fire (default: 10000)
 - `TASK_RECONCILIATION_MAX_CANDIDATES_PER_SWEEP` — Maximum D1/runtime assessments per ProjectData alarm pass (default: 5)
@@ -637,7 +637,7 @@ by the read-only cron-liveness check.
 - `TERMINAL_SESSION_RECONCILE_BATCH_SIZE` — Maximum active ProjectData `chat_sessions` candidates reconciled per project per 5-minute sweep (default: 25; capped at 200)
 - `TERMINAL_SESSION_SUMMARY_RECONCILE_BATCH_SIZE` — Maximum active D1 `session_summaries` candidates reconciled globally per 5-minute sweep (default: 25; capped at 200)
 - `TERMINAL_SESSION_RECONCILE_DEFER_MS` — Retry delay for live-head, snapshot-protected, or temporarily ineligible terminal-session ledger candidates (default: 3600000; capped at 86400000)
-- `TASK_RUN_ABSOLUTE_CEILING_MS` — Absolute runaway-cost ceiling that first queues conversation sleep within the bounded grace, then fails runtimes unable to sleep, even a demonstrably live task (default: 86400000 / 24h). Aged from the current runtime generation (`workspaces.created_at`), not `tasks.started_at`. Skipped when no runtime generation is allocated or the chat session holds a restorable sleep record; a sleep that is only in flight defers it for at most `TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS`
+- `TASK_RUN_ABSOLUTE_CEILING_MS` — Absolute runaway-cost ceiling that first queues conversation sleep within the bounded grace, then fails runtimes unable to sleep, even a demonstrably live task (default: 86400000 / 24h). Aged from the current runtime generation (`workspaces.created_at`), not `tasks.started_at`. Skipped when no runtime generation is allocated or the chat session holds a restorable sleep record; a sleep that is only in flight defers it for at most `TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS`; real agent work within admin setting `operations.runtimeCeilingRecentWorkWindowMinutes` defers it until `operations.runtimeCeilingActiveWorkMaxHours`
 - `TASK_RUN_ABSOLUTE_CEILING_SLEEP_GRACE_MS` — Longest the absolute ceiling allows a conversation sleep request or defers to a sleep still in flight (scheduled, capturing, stopping or retrying) once passed, measured on runtime-generation age so sleep retries cannot renew it; keep it above `SESSION_SLEEP_IN_FLIGHT_MAX_AGE_MS` (default: 3600000 / 1h)
 - `SESSION_ACTIVITY_STALE_THRESHOLD_MS` — Threshold before stale working activity is checked against authoritative SessionHost inventory (default: 300000)
 - `NODE_HEARTBEAT_STALE_SECONDS` — Staleness threshold for node health

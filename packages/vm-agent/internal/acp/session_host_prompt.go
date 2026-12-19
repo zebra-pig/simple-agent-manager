@@ -588,6 +588,11 @@ func (h *SessionHost) finishPromptAttemptWithErrorLocked(attempt *promptAttempt,
 			"duration": time.Since(info.startedAt).String(),
 		})
 		h.broadcastMessage(h.marshalJSONRPCError(reqID, -32603, errMsg))
+		deadlineDetail := errMsg
+		if err != nil {
+			deadlineDetail = errMsg + ": " + safePromptErrorText(err)
+		}
+		err = withPromptFailureDetail(err, h.promptFailureDetailWithStderr(deadlineDetail))
 		attempt.completeWith(h, fatalErrorStopReason, err, func() {
 			h.setStatus(HostError, errMsg)
 			h.stopPromptActivityRereport()
@@ -656,6 +661,8 @@ func (h *SessionHost) finishPromptAttemptWithErrorLocked(attempt *promptAttempt,
 	slog.Warn("ACP Prompt failed (non-fatal)", logArgs...)
 	h.reportLifecycle("warn", "ACP Prompt failed", fields)
 	h.broadcastMessage(h.marshalJSONRPCError(reqID, -32603, errMsg))
+	// The task callback carries this as errorDetail; error_message keeps the code.
+	err = withPromptFailureDetail(err, h.promptFailureDetailWithStderr(safePromptErrorText(err)))
 	attempt.completeWith(h, "error", err, func() { h.markPromptDoneForAttempt(attempt) })
 }
 
@@ -705,7 +712,11 @@ func (h *SessionHost) finishUnrecoverableCrashPrompt(attempt *promptAttempt, req
 	h.broadcastMessage(h.marshalJSONRPCError(reqID, -32603, message))
 	h.setStatus(HostError, message)
 	h.broadcastAgentStatus(StatusError, agentType, message)
-	attempt.completeWith(h, fatalErrorStopReason, fmt.Errorf("%s: %w", message, err), func() {
+	crashDetail := message + ": " + safePromptErrorText(err)
+	if trimmed := strings.TrimSpace(stderr); trimmed != "" {
+		crashDetail += "\nagent stderr: " + tailBytes(redactAgentDiagnosticText(trimmed), promptFailureStderrTailBytes)
+	}
+	attempt.completeWith(h, fatalErrorStopReason, withPromptFailureDetail(fmt.Errorf("%s: %w", message, err), crashDetail), func() {
 		h.stopPromptActivityRereport()
 		h.reportActivity("error")
 	})

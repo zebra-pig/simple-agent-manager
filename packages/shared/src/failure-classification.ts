@@ -150,7 +150,8 @@ const FAILURE_RULES: FailureRule[] = [
   {
     code: 'agent-prompt-failed',
     label: 'Agent request failed',
-    explanation: 'The agent could not complete this request. The cause is not yet known.',
+    explanation:
+      'The agent could not complete this request. Its details show the cause the agent reported, when it reported one.',
     guidance: 'Retry the request. If it fails again, copy the debug report for investigation.',
     retryable: true,
     diagnosable: true,

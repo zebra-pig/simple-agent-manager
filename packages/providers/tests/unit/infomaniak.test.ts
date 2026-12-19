@@ -372,6 +372,66 @@ describe('InfomaniakProvider', () => {
     expect(fetchMock).toHaveBeenCalled();
   });
 
+  it("fails the create at once with Nova's fault when the server goes to ERROR", async () => {
+    let serverReads = 0;
+    let deletes = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/tokens')) return auth();
+      if (url.startsWith(`${IMAGE}/v2/images`))
+        return json({ images: [{ id: 'image-1', name: 'Ubuntu 24.04 LTS Noble Numbat' }] });
+      if (url.startsWith(`${COMPUTE}/flavors/detail`))
+        return json({ flavors: [{ id: 'flavor-1', name: 'a2-ram4-disk20-perf1' }] });
+      if (url.startsWith(`${NETWORK}/v2.0/networks`))
+        return json({ networks: [{ id: 'network-1', name: 'ext-net1' }] });
+      if (url === `${COMPUTE}/servers` && init?.method === 'POST')
+        return json({ server: { id: 'server-error' } }, 202);
+      if (url === `${COMPUTE}/servers/server-error` && init?.method === 'DELETE') {
+        deletes += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (url === `${COMPUTE}/servers/server-error`) {
+        serverReads += 1;
+        return json({
+          server: {
+            id: 'server-error',
+            name: 'sam-node',
+            status: 'ERROR',
+            fault: {
+              code: 500,
+              message: 'No valid host was found. There are not enough hosts available.',
+            },
+            addresses: {},
+            flavor: { id: 'flavor-1' },
+            created: '2026-12-19T00:00:00Z',
+            metadata: {},
+          },
+        });
+      }
+      throw new Error(`Unexpected request ${init?.method ?? 'GET'} ${url}`);
+    });
+    const provider = new InfomaniakProvider('id', 'secret', {
+      authUrl: AUTH_URL,
+      ipPollTimeoutMs: 60_000,
+      ipPollIntervalMs: 10,
+    });
+
+    const error = await provider
+      .createVM({ name: 'sam-node', size: 'small', location: 'dc4-a', userData: '#cloud-config' })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ProviderError);
+    expect(error).toMatchObject({
+      message:
+        'Infomaniak server server-error failed to build: No valid host was found. There are not enough hosts available.',
+      category: 'transient_capacity',
+      providerCode: 'server_error',
+    });
+    expect(serverReads).toBe(1);
+    // The failed server is removed so it does not hold a project instance slot.
+    expect(deletes).toBe(1);
+  });
+
   it('lists only VMs carrying every exact ownership marker', async () => {
     vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(auth())
@@ -476,6 +536,22 @@ describe('InfomaniakProvider', () => {
     expect(mapInfomaniakStatus('SHUTOFF')).toBe('off');
     expect(classifyInfomaniakError(401, '')).toBe('auth_error');
     expect(classifyInfomaniakError(409, 'Quota exceeded')).toBe('quota_exceeded');
+    // Nova's real quota responses are 403 (and 413 on older releases), not auth failures.
+    expect(
+      classifyInfomaniakError(
+        403,
+        'Quota exceeded for cores: Requested 8, but already used 200 of 200 cores'
+      )
+    ).toBe('quota_exceeded');
+    expect(
+      classifyInfomaniakError(
+        413,
+        'VolumeLimitExceeded: Maximum number of volumes allowed (100) exceeded'
+      )
+    ).toBe('quota_exceeded');
+    expect(classifyInfomaniakError(403, 'Policy does not allow compute:servers:create')).toBe(
+      'auth_error'
+    );
     expect(classifyInfomaniakError(503, 'No valid host')).toBe('transient_capacity');
     expect(new ProviderError('infomaniak', 400, 'bad').providerName).toBe('infomaniak');
   });

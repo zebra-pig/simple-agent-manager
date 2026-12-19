@@ -152,8 +152,14 @@ export function classifyInfomaniakError(
   status: number | undefined,
   message: string
 ): ProviderErrorCategory {
+  // Nova reports an exceeded project quota as 403 "Quota exceeded for cores/ram/instances" (older
+  // releases 413 OverLimit); Cinder as 413 VolumeLimitExceeded. Those are capacity, not auth.
+  if (
+    (status === 403 || status === 409 || status === 413) &&
+    /quota|over ?limit|limit ?exceeded|exceeds? .*limit/i.test(message)
+  )
+    return 'quota_exceeded';
   if (status === 401 || status === 403) return 'auth_error';
-  if (status === 409 && /quota/i.test(message)) return 'quota_exceeded';
   if (status === 409 || status === 503 || /capacity|no valid host/i.test(message))
     return 'transient_capacity';
   if (status === 429) return 'rate_limited';
@@ -195,4 +201,29 @@ export function infomaniakVolumeStatus(status: string): VolumeStatus {
     default:
       return 'unknown';
   }
+}
+
+/** A server that went to ERROR, as a classified provider error carrying Nova's fault message. */
+export function infomaniakServerFaultError(serverId: string, fault: unknown): ProviderError {
+  const record =
+    fault && typeof fault === 'object' && !Array.isArray(fault)
+      ? (fault as Record<string, unknown>)
+      : {};
+  const code = typeof record.code === 'number' ? record.code : undefined;
+  const reason =
+    typeof record.message === 'string' && record.message.trim()
+      ? record.message.trim().slice(0, 300)
+      : 'no fault reported';
+  // A build fault carries Nova's own code (usually 500), so classify by its words first.
+  const category: ProviderErrorCategory = /quota|limit ?exceeded|over ?limit/i.test(reason)
+    ? 'quota_exceeded'
+    : /no valid host|exhausted all hosts|not enough hosts/i.test(reason)
+      ? 'transient_capacity'
+      : classifyInfomaniakError(code, reason);
+  return new ProviderError(
+    'infomaniak',
+    code,
+    `Infomaniak server ${serverId} failed to build: ${reason}`,
+    { providerCode: 'server_error', category }
+  );
 }

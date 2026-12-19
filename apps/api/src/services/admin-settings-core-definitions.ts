@@ -21,6 +21,9 @@ import {
   DEFAULT_NODE_PROVIDER_DELETION_REQUEST_TIMEOUT_MS,
   DEFAULT_NODE_PROVISIONING_ATTEMPT_DEADLINE_MS,
   DEFAULT_RUN_USAGE_MAX_ROWS_PER_SESSION,
+  DEFAULT_RUNTIME_CEILING_ACTIVE_WORK_MAX_HOURS,
+  DEFAULT_RUNTIME_CEILING_RECENT_WORK_WINDOW_MINUTES,
+  DEFAULT_VM_PROVISIONING_CONCURRENCY,
   DEFAULT_WEBHOOK_QUEUE_MAX_PENDING,
   DEFAULT_WEBHOOK_QUEUE_TTL_SECONDS,
   DEFAULT_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
@@ -113,6 +116,27 @@ export const CORE_SETTINGS: AdminSettingDefinition[] = [
     'Operations',
     'Leeway in milliseconds after a node reaches its absolute lifetime before any session whose agent turn is still running is stopped and force-slept.',
     { min: 1, max: 86400000 }
+  ),
+  integerDefinition(
+    'operations.runtimeCeilingRecentWorkWindowMinutes',
+    DEFAULT_RUNTIME_CEILING_RECENT_WORK_WINDOW_MINUTES,
+    'Operations',
+    'Minutes of recent agent work that keep a task and its auto-provisioned node running past their 24-hour runtime ceilings (TASK_RUN_ABSOLUTE_CEILING_MS, NODE_ABSOLUTE_MAX_LIFETIME_MS). Only real work counts: a new prompt, agent output or background-work progress, never a heartbeat. A task or node with no work in this window is still stopped at the ceiling. 0 turns the extension off.',
+    { min: 0, max: 1440 }
+  ),
+  integerDefinition(
+    'operations.runtimeCeilingActiveWorkMaxHours',
+    DEFAULT_RUNTIME_CEILING_ACTIVE_WORK_MAX_HOURS,
+    'Operations',
+    'Hours after which recent agent work no longer keeps a task or its auto-provisioned node running past the 24-hour runtime ceilings, so stuck or looping work is still bounded. Measured on the runtime age (workspace age for a task, node age for a node).',
+    { min: 1, max: 720 }
+  ),
+  integerDefinition(
+    'operations.vmProvisioningConcurrency',
+    DEFAULT_VM_PROVISIONING_CONCURRENCY,
+    'Operations',
+    'How many new VMs may be created and booting at the same time for one user and cloud account. Queued tasks wait for a free slot; the node cap (MAX_NODES_PER_USER) still applies, counting VMs that are still booting. 1 boots one VM at a time.',
+    { min: 1, max: 20 }
   ),
   integerDefinition(
     'operations.sessionStaleTurnNoWorkMinutes',

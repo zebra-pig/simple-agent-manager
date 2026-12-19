@@ -47,6 +47,8 @@ export type VmAdmissionReason =
   | 'provider_transient_capacity'
   | 'user_node_limit'
   | 'capacity_pool_node_limit'
+  /** Final placement was refused repeatedly; reselect when the backoff fires. */
+  | 'workspace_placement_refused'
   | 'lease_expired_recovered'
   | 'provisioning_lease_held'
   | 'provisioning_started'

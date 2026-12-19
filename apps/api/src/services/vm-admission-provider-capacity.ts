@@ -42,12 +42,13 @@ export async function activeProviderCapacityCooldown(
  * task is parked on `provider_account_capacity` until capacity returns.
  *
  * Every Hetzner account limit qualifies — servers, vCPU cores and anything else
- * `resource_limit_exceeded` covers. A core quota reaches this only after the attempt chain has no
+ * `resource_limit_exceeded` covers — and an Infomaniak project quota. A core quota reaches this only after the attempt chain has no
  * smaller offering left to descend to (`node-provisioning-quota-descent.ts`); until then a smaller
  * offering may still fit, and a domain-wide cooldown would stall every other task in it.
  */
 export function classifyVmProviderCapacityError(err: unknown): VmProviderCapacityInfo | null {
-  if (!(err instanceof ProviderError) || !classifyHetznerAccountLimit(err)) return null;
+  if (!(err instanceof ProviderError)) return null;
+  if (!classifyHetznerAccountLimit(err) && !isInfomaniakProjectCapacityError(err)) return null;
   return {
     provider: err.providerName,
     providerCategory: err.category,
@@ -55,6 +56,17 @@ export function classifyVmProviderCapacityError(err: unknown): VmProviderCapacit
     providerStatusCode: err.statusCode ?? null,
     providerMessage: err.message,
   };
+}
+
+/**
+ * An Infomaniak (OpenStack) project quota (Nova 403/413 "Quota exceeded for cores/ram/instances",
+ * Cinder volume limits): every flavor in the project is refused until capacity frees up, so the
+ * domain cools down and the task waits. Before 2026-12-19 these failed the task at once (quota was
+ * even misread as an auth error). A host shortage for one flavor ("No valid host") is not
+ * account-wide: it follows the pool's exhaustion policy (next offering, queue or fail).
+ */
+function isInfomaniakProjectCapacityError(err: ProviderError): boolean {
+  return err.providerName === 'infomaniak' && err.category === 'quota_exceeded';
 }
 
 /**

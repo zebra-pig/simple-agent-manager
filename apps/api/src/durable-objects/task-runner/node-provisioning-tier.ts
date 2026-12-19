@@ -32,7 +32,7 @@ import {
   type ProvisioningAttempt,
   type ProvisioningExhaustionPlan,
 } from './node-provisioning-exhaustion';
-import { enforceComputeQuota } from './node-provisioning-gates';
+import { enforceComputeQuota, enforceUserNodeLimitAfterLease } from './node-provisioning-gates';
 import {
   acquirePrimaryProvisioningLease,
   providerCooldownSkipReason,
@@ -77,6 +77,9 @@ export async function enterProvisioningTier(
   const cooldown = providerCooldownSkipReason(candidate.provider, lease);
   if (cooldown) return { kind: 'skipped', reason: cooldown };
   if ((await handleLeaseResult(state, rc, lease)) === 'waiting') return { kind: 'waiting' };
+  if ((await enforceUserNodeLimitAfterLease(state, rc, admissionIdentity)) === 'waiting') {
+    return { kind: 'waiting' };
+  }
   return { kind: 'entered', admissionIdentity };
 }
 

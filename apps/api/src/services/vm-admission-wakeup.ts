@@ -115,12 +115,18 @@ export async function getVmAdmissionDiagnostics(
     `SELECT * FROM vm_task_admissions WHERE task_id = ? LIMIT 1`,
     [taskId]
   );
+  // The task's own lease (any provisioning slot), else the scope's base slot for context.
   const lease = admission?.scope_key
-    ? await first<Record<string, unknown>>(
+    ? ((await first<Record<string, unknown>>(
+        env.DATABASE,
+        `SELECT * FROM vm_provisioning_leases WHERE owner_task_id = ? LIMIT 1`,
+        [taskId]
+      )) ??
+      (await first<Record<string, unknown>>(
         env.DATABASE,
         `SELECT * FROM vm_provisioning_leases WHERE scope_key = ? LIMIT 1`,
         [admission.scope_key]
-      )
+      )))
     : null;
   const providerCapacity = admission?.provider_domain_key
     ? await first<Record<string, unknown>>(

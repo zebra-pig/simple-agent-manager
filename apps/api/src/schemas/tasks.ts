@@ -138,6 +138,13 @@ export const UpdateTaskStatusSchema = v.object({
   outputBranch: v.optional(v.string()),
   outputPrUrl: v.optional(v.string()),
   errorMessage: v.optional(v.string()),
+  /**
+   * Why the prompt failed, redacted and bounded by the VM agent (`acp.PromptFailureDetail`).
+   * `errorMessage` stays the stable code; this is the cause behind it.
+   */
+  errorDetail: v.optional(v.string()),
+  /** The failure ended the agent session (crash, timeout, force stop); false when it is ready. */
+  promptFailureFatal: v.optional(v.boolean()),
   promptSucceeded: v.optional(v.boolean()),
   promptStartedAt: v.optional(
     v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(Number.MAX_SAFE_INTEGER))

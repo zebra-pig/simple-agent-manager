@@ -223,6 +223,8 @@ export interface TaskRunnerState {
   workspacePlacementRejections?: number;
   /** One fallback per execution: never re-adopt this capacity-rejected provisioned node. */
   rejectedAutoProvisionedNodeId?: string;
+  /** Epoch ms of the first wait after repeated placement refusals; bounds all such waits. */
+  placementRefusalWaitStartedAt?: number | null;
   /**
    * Final reservations refused only because the chosen node's startup backlog grew after it was
    * ranked (`workspace-placement-rejection.ts`), counted since this run's last successful

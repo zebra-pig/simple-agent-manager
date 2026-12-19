@@ -260,6 +260,7 @@ export async function checkAutomaticSessionSleepEligibility(
   // sleep ends the turn itself (`sleepWorkspaceSession`), so nothing here may defer it.
   const requirement = await resolveSleepRequirement(env, workspace, now, {
     requestedByPerson: input.requiredByPerson === true,
+    workspace: { id: input.workspaceId, projectId: workspace.projectId },
   });
   if (requirement === 'required') {
     // Required sleep deliberately bypasses the idle classifier and state read.

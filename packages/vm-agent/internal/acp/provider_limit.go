@@ -266,6 +266,10 @@ func (h *SessionHost) promptProviderLimit(err error, accepted ...credentialAttri
 		return limit
 	}
 	now := h.now().UnixMilli()
+	// A reset the provider stated in the rejection itself names the window that
+	// refused. Observed windows only fill in an unknown reset: raising a stated
+	// 5h reset to a weekly window parked tasks for days (2026-12).
+	statedReset := limit != nil && limit.ResetsAt != nil
 	for _, window := range observation.windows {
 		if !window.rejected || window.observedAt > now || now-window.observedAt > providerLimitObservationFreshness.Milliseconds() || (window.resetsAt != nil && *window.resetsAt <= now) {
 			continue
@@ -273,7 +277,7 @@ func (h *SessionHost) promptProviderLimit(err error, accepted ...credentialAttri
 		if limit == nil {
 			limit = &ProviderLimitError{AgentSessionID: h.config.SessionID, CredentialGeneration: attr.CredentialGeneration}
 		}
-		if window.resetsAt != nil && (limit.ResetsAt == nil || *window.resetsAt > *limit.ResetsAt) {
+		if !statedReset && window.resetsAt != nil && (limit.ResetsAt == nil || *window.resetsAt > *limit.ResetsAt) {
 			reset := *window.resetsAt
 			limit.ResetsAt = &reset
 		}

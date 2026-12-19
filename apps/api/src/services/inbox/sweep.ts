@@ -1,6 +1,7 @@
 /**
  * Five-minute inbox sweep, isolated in the cron (`scheduled/handler.ts`):
- * 0. send due question reminders (push resend at the `inbox.question*Percent` points; slice G);
+ * 0. send due question reminders (push resend at the `inbox.question*Percent` points of a blocking
+ *    question's window; a non-blocking question gets one at `inbox.openQuestionReminderMinutes`);
  * 1. expire open asks past `expires_at` (compare-and-set on `open`) and tell the agent. A question
  *    whose push no device confirmed is first extended by `inbox.questionUndeliveredGraceMinutes`,
  *    up to its `max_expires_at` (the delivery contract of rule 47 requirement 8); an expired

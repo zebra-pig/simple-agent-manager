@@ -62,6 +62,12 @@ const PROVIDER_DOMAIN = 'hetzner:platform:hetzner:vm-admission-races';
 const SCOPE_KEY = `user:${USER_ID}:workspace-vm:${PROVIDER_DOMAIN}`;
 
 beforeAll(async () => {
+  // These races pin the serialized single-slot lease; parallel slots are covered in
+  // `vm-admission-provisioning-slots.test.ts`.
+  await env.DATABASE.prepare(
+    `INSERT OR REPLACE INTO platform_settings (key, value, updated_at, updated_by)
+     VALUES ('operations.vmProvisioningConcurrency', '1', '2026-12-19T00:00:00Z', NULL)`
+  ).run();
   await seedUser(USER_ID);
   await seedUser(OTHER_USER_ID);
   await seedInstallation(INSTALLATION_ID, USER_ID);

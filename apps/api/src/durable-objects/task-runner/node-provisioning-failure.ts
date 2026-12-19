@@ -239,7 +239,9 @@ export async function handleProvisioningAttemptFailure(
         const detail =
           accountLimit && providerError
             ? ` ${accountLimitMessage(state, accountLimit, providerError)}`
-            : '';
+            : providerError
+              ? ` The cloud provider kept refusing new machines: ${providerError.message}`
+              : '';
         throw Object.assign(new Error(`Timed out waiting for cloud capacity.${detail}`), {
           permanent: true,
         });

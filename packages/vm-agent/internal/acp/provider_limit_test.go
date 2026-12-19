@@ -251,3 +251,24 @@ func TestProviderLimitUsageCacheBoundsUnrecognizedWindows(t *testing.T) {
 		t.Fatal("excess window classified a failure")
 	}
 }
+
+func TestProviderLimitStatedResetIsNotRaisedToObservedWindow(t *testing.T) {
+	host := newTestSessionHost(t)
+	defer host.Stop()
+	host.credentialAttribution.Store(credentialAttribution{CredentialReference: "credential", CredentialSource: "user", CredentialGeneration: 1})
+	now := host.now().UnixMilli()
+	weekly := now + 5*24*3600000
+	host.usageReportMu.Lock()
+	host.observeProviderLimitLocked(usageReportPayload{CredentialReference: "credential", CredentialGeneration: 1, ObservedAt: now - 1, RateLimits: []usageLimitPayload{{WindowType: "codex.secondary", Status: "rejected", ResetsAt: &weekly}}})
+	host.usageReportMu.Unlock()
+	stated := (now/1000 + 2*3600) * 1000
+	got := host.promptProviderLimit(acpsdk.NewInternalError(map[string]any{"codexErrorInfo": "usageLimitExceeded", "resetsAt": stated / 1000}))
+	if got == nil || got.ResetsAt == nil || *got.ResetsAt != stated {
+		t.Fatalf("stated 5h reset was replaced: %+v", got)
+	}
+	// Without a stated reset the observed window still supplies one.
+	got = host.promptProviderLimit(acpsdk.NewInternalError(map[string]any{"errorKind": "rate_limit"}))
+	if got == nil || got.ResetsAt == nil || *got.ResetsAt != weekly {
+		t.Fatalf("observed reset lost: %+v", got)
+	}
+}

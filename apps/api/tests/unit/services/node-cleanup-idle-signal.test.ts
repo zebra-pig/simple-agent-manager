@@ -21,6 +21,7 @@ import * as schema from '../../../src/db/schema';
 import type { Env } from '../../../src/env';
 import { runNodeCleanupSweep } from '../../../src/scheduled/node-cleanup';
 import { deleteNodeResourcesStrict } from '../../../src/services/nodes';
+import { getSessionState } from '../../../src/services/project-data';
 import { createAllSchemaTables, createSqliteD1 } from '../../helpers/sqlite-d1';
 
 const deleteCalls: string[] = [];
@@ -47,6 +48,7 @@ vi.mock('../../../src/services/project-data', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../src/services/project-data')>()),
   stopSession: vi.fn().mockResolvedValue(undefined),
   cleanupWorkspaceActivity: vi.fn().mockResolvedValue(undefined),
+  getSessionState: vi.fn().mockResolvedValue(null),
 }));
 vi.mock('../../../src/scheduled/node-cleanup/unhealthy-nodes', () => ({
   sweepUnhealthyNodes: vi.fn().mockResolvedValue(undefined),
@@ -167,6 +169,59 @@ afterEach(() => {
   sqlite?.close();
   sqlite = null;
   vi.clearAllMocks();
+});
+
+/**
+ * 2026-12-19: node 01M9AC72 (task_provisioned 0) lost its task link when its conversation was
+ * woken, and no sweep looked at it again for 11 days. A TaskRunner node now carries the
+ * node-local proof, so the sweeps keep seeing it without the task link.
+ */
+describe('task provenance survives a cleared task link', () => {
+  it('reaps an idle node with the node-local proof and no task link', async () => {
+    seedNode({ id: 'woken-away', createdAt: ago(3 * HOUR), updatedAt: ago(2 * 1000) });
+    sqlite?.prepare('UPDATE nodes SET task_provisioned = 1 WHERE id = ?').run('woken-away');
+    seedWorkspace({
+      id: 'ws-woken-away',
+      nodeId: 'woken-away',
+      status: 'stopped',
+      updatedAt: ago(7 * HOUR),
+    });
+
+    const result = await runNodeCleanupSweep(makeEnv());
+
+    expect(deleteCalls).toContain('woken-away');
+    expect(result.orphanedNodesDestroyed).toBe(1);
+  });
+
+  it('control: without the proof or a task link no sweep touches it (the 01M9AC72 shape)', async () => {
+    seedNode({ id: 'immortal', createdAt: ago(3 * HOUR), updatedAt: ago(2 * 1000) });
+    seedWorkspace({
+      id: 'ws-immortal',
+      nodeId: 'immortal',
+      status: 'stopped',
+      updatedAt: ago(7 * HOUR),
+    });
+
+    await runNodeCleanupSweep(makeEnv());
+
+    expect(deleteCalls).not.toContain('immortal');
+  });
+
+  it('still refuses to destroy a node that holds a sleeping workspace with no runtime deletion proof', async () => {
+    seedNode({ id: 'sleeping-holder', createdAt: ago(30 * HOUR), updatedAt: ago(2 * 1000) });
+    sqlite?.prepare('UPDATE nodes SET task_provisioned = 1 WHERE id = ?').run('sleeping-holder');
+    seedWorkspace({
+      id: 'ws-sleeping-holder',
+      nodeId: 'sleeping-holder',
+      status: 'sleeping',
+      updatedAt: ago(20 * HOUR),
+    });
+
+    await runNodeCleanupSweep(makeEnv());
+
+    // Its state has no preserved snapshot: the node is surfaced as blocked, never destroyed.
+    expect(deleteCalls).not.toContain('sleeping-holder');
+  });
 });
 
 describe('idle reaping is immune to heartbeat activity', () => {
@@ -317,6 +372,60 @@ describe('idle reaping is immune to heartbeat activity', () => {
     // Control: a busy node inside its absolute lifetime is still left alone.
     expect(requested('young-busy')).toEqual([]);
     expect(deleteCalls).not.toContain('absolute-busy');
+  });
+
+  it('keeps a node past the 24h ceiling while its agent is visibly working, up to the hard ceiling', async () => {
+    // 2026-12-19: work in progress must not be force-slept at 24h. Recent real work (the
+    // session work clock) keeps the node until operations.runtimeCeilingActiveWorkMaxHours (72h).
+    const seedBusy = (id: string, nodeAgeMs: number) => {
+      seedNode({ id, createdAt: ago(nodeAgeMs), updatedAt: ago(1000) });
+      seedAutoProvisionedTask(id, 'in_progress', ago(nodeAgeMs));
+      seedWorkspace({ id: `ws-${id}`, nodeId: id, status: 'running', updatedAt: ago(5 * MINUTE) });
+      sqlite
+        ?.prepare(`UPDATE workspaces SET project_id = 'project-1' WHERE id = ?`)
+        .run(`ws-${id}`);
+      sqlite
+        ?.prepare(
+          `INSERT INTO agent_sessions (id, workspace_id, user_id, status, created_at, updated_at)
+           VALUES (?, ?, 'user-1', 'running', ?, ?)`
+        )
+        .run(`acp-${id}`, `ws-${id}`, ago(nodeAgeMs), ago(nodeAgeMs));
+    };
+    seedBusy('working', 25 * HOUR);
+    seedBusy('quiet', 25 * HOUR);
+    seedBusy('working-past-hard-ceiling', 73 * HOUR);
+    const workAgeBySession: Record<string, number> = {
+      'acp-working': 5 * MINUTE,
+      'acp-quiet': 2 * HOUR,
+      'acp-working-past-hard-ceiling': MINUTE,
+    };
+    vi.mocked(getSessionState).mockImplementation(
+      async (_env, _projectId, sessionId) =>
+        ({
+          workAt: Date.now() - workAgeBySession[sessionId]!,
+        }) as Awaited<ReturnType<typeof getSessionState>>
+    );
+    const env = {
+      ...makeEnv(),
+      MAX_AUTO_NODE_LIFETIME_MS: String(4 * HOUR),
+      NODE_WORKSPACE_IDLE_TIMEOUT_MS: String(30 * MINUTE),
+    } as Env;
+
+    await runNodeCleanupSweep(env);
+
+    const requested = (nodeId: string) =>
+      sqlite
+        ?.prepare(
+          `SELECT reason FROM node_health_events
+           WHERE node_id = ? AND event = 'absolute_lifetime_preservation_requested'`
+        )
+        .all(nodeId);
+    expect(requested('working')).toEqual([]);
+    expect(requested('quiet')).toEqual([{ reason: 'ws-quiet' }]);
+    expect(requested('working-past-hard-ceiling')).toEqual([
+      { reason: 'ws-working-past-hard-ceiling' },
+    ]);
+    expect(deleteCalls).toEqual([]);
   });
 
   it('does NOT reap a freshly provisioned node that has no workspace yet', async () => {

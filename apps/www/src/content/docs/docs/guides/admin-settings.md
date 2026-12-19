@@ -327,16 +327,32 @@ items agents file (`packages/operations/src/inbox-settings-definition.ts`).
 A question an agent asks with `request_human_input` is an inbox item, and these settings set its
 schedule (`apps/api/src/services/inbox/sweep.ts`, every five minutes):
 
-| Setting                                 | Default | Range   | What it controls                                                                     |
-| --------------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------ |
-| `inbox.questionTimeoutMinutes`          | 120     | 1–1,440 | Minutes a question stays open once its notification reached you; then the task stops |
-| `inbox.questionFirstReminderPercent`    | 25      | 0–99    | Point in that window (percent) where the push is sent again; 0 turns it off          |
-| `inbox.questionSecondReminderPercent`   | 75      | 0–99    | Point in that window (percent) where the push is sent a last time; 0 turns it off    |
-| `inbox.questionUndeliveredGraceMinutes` | 120     | 1–1,440 | Extra minutes, with the push resent, when no device confirmed the notification       |
-| `inbox.questionMaxWaitMinutes`          | 1,440   | 1–4,320 | Most minutes a question stays open even when its notification never arrived          |
+| Setting                                 | Default | Range   | What it controls                                                                      |
+| --------------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------- |
+| `inbox.questionTimeoutMinutes`          | 120     | 1–1,440 | Minutes a question stays open once its notification reached you; then the task stops  |
+| `inbox.questionFirstReminderPercent`    | 25      | 0–99    | Point in that window (percent) where the push is sent again; 0 turns it off           |
+| `inbox.questionSecondReminderPercent`   | 75      | 0–99    | Point in that window (percent) where the push is sent a last time; 0 turns it off     |
+| `inbox.questionUndeliveredGraceMinutes` | 120     | 1–1,440 | Extra minutes, with the push resent, when no device confirmed the notification        |
+| `inbox.questionMaxWaitMinutes`          | 1,440   | 1–4,320 | Most minutes a question stays open even when its notification never arrived           |
+| `inbox.openQuestionReminderMinutes`     | 180     | 0–2,880 | Minutes before a non-blocking question (no deadline) gets its push once more; 0 = off |
 
 A changed setting applies to questions asked afterwards; an open question keeps the deadline it was
 given, and its reminders follow the current percentages.
+
+## Stalled-task watch
+
+Listed under **Operations**. A task-mode task that went to sleep without finishing and without
+registering a wait (event subscription, schedule, subtask wait or inbox item) is woken with a
+continue prompt; after the wakes are used up, or when SAM's automatic check-ins already gave up,
+its owner gets one inbox item with a push notification
+(`apps/api/src/scheduled/stalled-task-watch.ts`, every five minutes).
+
+| Setting                    | Default | Range   | What it controls                                                                            |
+| -------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------- |
+| `stallWatch.quietMinutes`  | 30      | 0–1,440 | Minutes without chat activity before a sleeping, unfinished task counts as stopped; 0 = off |
+| `stallWatch.maxWakes`      | 2       | 0–10    | Continue prompts SAM sends before it files the inbox item instead                           |
+| `stallWatch.batchSize`     | 10      | 1–50    | Stopped tasks one sweep wakes or reports at most                                            |
+| `stallWatch.lookbackHours` | 48      | 1–336   | How long after it went to sleep a task is still watched                                     |
 
 ## Run receipt
 
@@ -398,6 +414,26 @@ started is never cut or repeated: if it outlives the attempt, the next attempt (
 | Setting                                        | Default | Range         | What it controls                                                                                                                                                   |
 | ---------------------------------------------- | ------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `operations.nodeProvisioningAttemptDeadlineMs` | 60,000  | 5,000–180,000 | Milliseconds one attempt may run before it is cut and resumed. A Google Cloud create takes 9–12 seconds and a Hetzner create 1–2. 5,000 restores the old behaviour |
+
+### Parallel VM boots and waiting for capacity
+
+`operations.vmProvisioningConcurrency` sets how many new VMs may be created and booting at the
+same time for one user and cloud account (default 3, range 1–20). Before this setting existed only
+one VM booted at a time, so queued tasks whose workspace fills a whole VM waited for each other's
+boots even when the node cap had room. The node cap (`MAX_NODES_PER_USER`, 30) still holds:
+after a task wins a slot, SAM counts running nodes plus the slots won earlier that have no node yet
+(`enforceUserNodeLimitAfterLease`), and later winners wait.
+
+A task never fails just because no machine is free. It waits on the admission queue
+(`waiting_for_node_capacity`) and retries with backoff when the node cap is reached, when a VM
+refused its workspace several times in a row, or when the cloud refused a new VM (an Infomaniak
+project quota such as "Quota exceeded for cores", or "No valid host"). The provider's own message is
+kept with the wait. Only after the admission wait deadline (`VM_ADMISSION_WAIT_TIMEOUT_MS`, 2 hours)
+does the task fail, with that message, and task status diagnostics file it under `capacity`.
+
+| Setting                                | Default | Range | What it controls                            |
+| -------------------------------------- | ------- | ----- | ------------------------------------------- |
+| `operations.vmProvisioningConcurrency` | 3       | 1–20  | VMs that may boot at once per cloud account |
 
 ## Eviction recovery
 
@@ -473,6 +509,22 @@ turn ends, and SAM removes the VM once its sessions have slept.
 before it stops the agent and sleeps the session anyway. The default is 1,800,000 milliseconds
 (30 minutes); admins can set a whole number from 1 to 86,400,000 milliseconds. The chat keeps its
 transcript and checkpoint, and the next message wakes it on another machine.
+
+### Work in progress past 24 hours
+
+A task whose agent is visibly working is not stopped at 24 hours. Past the task's runtime ceiling
+(`TASK_RUN_ABSOLUTE_CEILING_MS`) and past the node lifetime above, SAM checks when the agent last
+did real work: a new prompt, agent output or background-work progress. A heartbeat never counts.
+If that was within `operations.runtimeCeilingRecentWorkWindowMinutes` (default 30, range 0–1,440),
+the task keeps running, its VM is kept, and its session sleeps only when it goes idle, as on a younger VM. Each 5-minute sweep checks again, so a task that goes
+quiet for longer than the window is stopped as before. `operations.runtimeCeilingActiveWorkMaxHours`
+(default 72, range 1–720) is the hard limit: past that age even a working task is stopped, so stuck
+or looping work stays bounded. Setting the window to 0 turns the extension off.
+
+| Setting                                            | Default | Range  | What it controls                                    |
+| -------------------------------------------------- | ------- | ------ | --------------------------------------------------- |
+| `operations.runtimeCeilingRecentWorkWindowMinutes` | 30      | 0–1440 | How recent real work must be to pass a 24 h ceiling |
+| `operations.runtimeCeilingActiveWorkMaxHours`      | 72      | 1–720  | Age past which recent work no longer extends a run  |
 
 So that new work does not start on a VM that is about to be retired, a VM takes no new
 workspaces in the last part of its lifetime. `operations.nodeLifetimeAdmissionCutoffPercent` sets

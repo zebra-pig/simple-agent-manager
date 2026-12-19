@@ -26,6 +26,7 @@ import {
 } from './reconciliation-thresholds';
 import { parseRowOrNull } from './row-schemas';
 import { freshRuntimeWorkProgressAt } from './runtime-work-progress';
+import { hasRegisteredWait } from './stalled-task-watch';
 import type { Env } from './types';
 
 const log = createModuleLogger('reconciliation');
@@ -41,6 +42,8 @@ export interface ReconciliationCandidate {
   action: 'checkin' | 'observe_prompt' | 'cancel_prompt';
   promptStartedAt: number | null;
   promptAgeMs: number | null;
+  /** For an observed open turn: when its silence reaches the stall ceiling (cancel is due). */
+  stallDeadlineAt?: number | null;
 }
 
 const SessionStateRowSchema = v.object({
@@ -57,6 +60,7 @@ interface LocalCandidateRow {
   workspace_id: unknown;
   task_id: unknown;
   last_activity_at: unknown;
+  last_message_at?: unknown;
 }
 
 function selectLocalCandidatePage(
@@ -85,7 +89,8 @@ function selectLocalCandidatePage(
              cs.updated_at,
              cs.created_at,
              ics.created_at
-           ) AS last_activity_at
+           ) AS last_activity_at,
+           wa.last_message_at AS last_message_at
          FROM chat_sessions cs
          LEFT JOIN idle_cleanup_schedule ics ON ics.session_id = cs.id
          LEFT JOIN workspace_activity wa
@@ -112,7 +117,7 @@ function selectLocalCandidatePage(
                AND sam.kind IN ('needs_input', 'reconciliation_checkin')
            )
        )
-       SELECT session_id, workspace_id, task_id, last_activity_at
+       SELECT session_id, workspace_id, task_id, last_activity_at, last_message_at
        FROM local_candidates
        WHERE last_activity_at <= ?
          AND (
@@ -269,11 +274,62 @@ function resolveAcpSessionId(
   return acpRow.id;
 }
 
+/** How soon a chat that is waiting on something registered is looked at again. */
+const REGISTERED_WAIT_RECHECK_MS = 15 * 60_000;
+
+/**
+ * Whether a tool call of this turn (a build, a test run, a subagent) is still running: one of the
+ * turn's newest tool rows has a non-terminal status and no later terminal row for the same call.
+ * Parallel calls are covered: a short call that finished after a long one started does not hide
+ * it. Claude's foreground tools are not harness work, so the transcript is the only place that
+ * shows one in flight. Bounded to the turn's newest 200 tool rows; terminal statuses are
+ * completed, failed, cancelled/canceled, error and success.
+ */
+function hasOpenToolCall(sql: SqlStorage, sessionId: string, since: number): boolean {
+  return (
+    sql
+      .exec(
+        `WITH recent AS (
+           SELECT rowid AS rid, created_at,
+                  json_extract(tool_metadata, '$.toolCallId') AS call_id,
+                  json_extract(tool_metadata, '$.status') AS status
+             FROM chat_messages
+            WHERE session_id = ? AND role = 'tool' AND created_at >= ?
+              AND json_valid(tool_metadata)
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 200
+         )
+         SELECT 1 FROM recent opened
+          WHERE COALESCE(opened.status, '') NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'error', 'success')
+            AND NOT EXISTS (
+              SELECT 1 FROM recent closed
+               WHERE closed.call_id IS NOT NULL AND closed.call_id = opened.call_id
+                 AND closed.status IN ('completed', 'failed', 'cancelled', 'canceled', 'error', 'success')
+                 AND (closed.created_at > opened.created_at
+                   OR (closed.created_at = opened.created_at AND closed.rid > opened.rid))
+            )
+          LIMIT 1`,
+        sessionId,
+        since
+      )
+      .toArray().length > 0
+  );
+}
+
+/**
+ * An open turn is judged by how long it has been silent, not how old it is: no transcript,
+ * terminal or runtime-work progress since `silentSince`. With no tool call or harness work in
+ * flight a turn silent for the soft stall (30 min) is stuck — the model call or the agent hung —
+ * and is cancelled, after which the idle check-in tells the agent to continue. Work in flight (a
+ * long build, a subagent) gets the active-work ceiling (2 h) of silence instead. A turn younger
+ * than the soft stall is never touched.
+ */
 function resolvePromptAction(
   sql: SqlStorage,
   sessionId: string,
   acpSessionId: string,
   lastActivityAt: number,
+  lastMessageAt: number | null,
   now: number,
   softPromptMs: number,
   hardPromptMs: number
@@ -281,6 +337,7 @@ function resolvePromptAction(
   action: ReconciliationCandidate['action'];
   promptStartedAt: number;
   promptAgeMs: number;
+  stallDeadlineAt: number | null;
 } | null {
   const stateRow = parseRowOrNull(
     sql
@@ -295,7 +352,30 @@ function resolvePromptAction(
     'reconciliation.session_state'
   );
   if (stateRow?.activity !== 'prompting') {
-    return { action: 'checkin', promptStartedAt: 0, promptAgeMs: 0 };
+    // A finished turn that registered a wait (CI event subscription, wake-up schedule, subtask
+    // wait, queued message, question marker) is waiting, not stalled: no check-in, whose
+    // unanswered marker would fail a healthy task. Looked at again later; the wait's own wake
+    // (or the stalled-task watch once the chat sleeps) takes over.
+    if (hasRegisteredWait(sql, sessionId, now)) {
+      deferReconciliationCandidateUntil(sql, sessionId, now + REGISTERED_WAIT_RECHECK_MS);
+      return null;
+    }
+    // Background work the agent left running (a CI watch loop, a dev server) after its turn
+    // ended counts as waiting up to the active-work ceiling from the turn's end.
+    const turnEndedAt = stateRow?.activity_at ?? lastActivityAt;
+    if (
+      stateRow?.runtime_work_state === 'active' &&
+      typeof turnEndedAt === 'number' &&
+      now - turnEndedAt < hardPromptMs
+    ) {
+      deferReconciliationCandidateUntil(
+        sql,
+        sessionId,
+        Math.min(turnEndedAt + hardPromptMs, now + REGISTERED_WAIT_RECHECK_MS)
+      );
+      return null;
+    }
+    return { action: 'checkin', promptStartedAt: 0, promptAgeMs: 0, stallDeadlineAt: null };
   }
   const promptStartedAt = stateRow.prompt_started_at || stateRow.activity_at || lastActivityAt;
   const promptAgeMs = Math.max(0, now - promptStartedAt);
@@ -303,19 +383,29 @@ function resolvePromptAction(
     deferReconciliationCandidateUntil(sql, sessionId, promptStartedAt + softPromptMs);
     return null;
   }
-  const hasProgress =
-    freshRuntimeWorkProgressAt(
-      {
-        runtimeWorkState: stateRow.runtime_work_state,
-        runtimeWorkProgressAt: stateRow.runtime_work_progress_at,
-        runtimeWorkUpdatedAt: stateRow.runtime_work_updated_at,
-      },
-      now,
-      hardPromptMs,
-      promptStartedAt
-    ) !== null;
-  const action = promptAgeMs >= hardPromptMs && !hasProgress ? 'cancel_prompt' : 'observe_prompt';
-  return { action, promptStartedAt, promptAgeMs };
+  const progressAt = freshRuntimeWorkProgressAt(
+    {
+      runtimeWorkState: stateRow.runtime_work_state,
+      runtimeWorkProgressAt: stateRow.runtime_work_progress_at,
+      runtimeWorkUpdatedAt: stateRow.runtime_work_updated_at,
+    },
+    now,
+    hardPromptMs,
+    promptStartedAt
+  );
+  const workInFlight =
+    stateRow.runtime_work_state === 'active' ||
+    stateRow.runtime_work_state === 'settling' ||
+    hasOpenToolCall(sql, sessionId, promptStartedAt);
+  // Transcript messages, not terminal-token requests: a person opening a stuck chat requests a
+  // token, and that must not count as the agent doing something.
+  const silentSince = Math.max(lastMessageAt ?? lastActivityAt, promptStartedAt, progressAt ?? 0);
+  const ceilingMs = workInFlight ? hardPromptMs : softPromptMs;
+  const stallDeadlineAt = silentSince + ceilingMs;
+  if (now >= stallDeadlineAt) {
+    return { action: 'cancel_prompt', promptStartedAt, promptAgeMs, stallDeadlineAt };
+  }
+  return { action: 'observe_prompt', promptStartedAt, promptAgeMs, stallDeadlineAt };
 }
 
 async function buildCandidate(input: CandidateBuildInput): Promise<CandidateBuildResult> {
@@ -365,6 +455,7 @@ async function buildCandidate(input: CandidateBuildInput): Promise<CandidateBuil
     sessionId,
     acpSessionId,
     lastActivityAt,
+    typeof row.last_message_at === 'number' && row.last_message_at > 0 ? row.last_message_at : null,
     now,
     softPromptMs,
     hardPromptMs
@@ -383,6 +474,7 @@ async function buildCandidate(input: CandidateBuildInput): Promise<CandidateBuil
       action: promptResult.action,
       promptStartedAt: promptResult.action === 'checkin' ? null : promptResult.promptStartedAt,
       promptAgeMs: promptResult.action === 'checkin' ? null : promptResult.promptAgeMs,
+      stallDeadlineAt: promptResult.stallDeadlineAt,
     },
   };
 }

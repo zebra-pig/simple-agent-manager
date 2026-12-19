@@ -123,6 +123,11 @@ describe('sam_team_status', () => {
         status: 'failed',
         execution_step: null,
         error_message: 'Rate limit exceeded on provider',
+        // A released wait stays as history; it must not read as a current limit.
+        provider_limit_wait_json: JSON.stringify({
+          phase: 'released',
+          resetsAt: '2026-12-25T12:00:00.000Z',
+        }),
       })
     );
     insertTask(task('grandchild', { parent_task_id: 'child', dispatch_depth: 2 }));
@@ -249,11 +254,18 @@ describe('sam_team_status', () => {
   it('reports state, waits, questions, pull request, evidence and measured usage with sources', async () => {
     const team = await samTeamStatus.run(ctx(), { projectId: 'p', taskId: 'root' });
     const child = team.tasks.find((row) => row.taskId === 'child')!;
+    expect(team.tasks.find((row) => row.taskId === 'retry')?.providerLimit).toBeNull();
 
     expect(child).toMatchObject({
       activity: 'working',
       waitingOn: ['person', 'provider_limit_reset'],
-      providerLimit: { resetsAt: '2026-10-25T12:00:00.000Z', source: 'provider_reported' },
+      providerLimit: {
+        phase: 'waiting',
+        resetsAt: '2026-10-25T12:00:00.000Z',
+        // The fixture's reset is long past: it is reported as passed, not as upcoming.
+        resetPassed: true,
+        source: 'provider_reported',
+      },
       attention: { markerId: 'marker-1', kind: 'needs_input', options: ['merge', 'wait'] },
       chat: { sessionId: 'chat-child', status: 'active' },
       agent: { agentType: 'claude-code', providerMode: 'sam', credentialSource: 'platform' },

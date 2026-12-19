@@ -189,10 +189,10 @@ describe('node limit enforcement', () => {
     }
   );
 
-  it('uses the default limit of ten and rejects counts above it', async () => {
-    for (let index = 0; index < 11; index++) seedNode(`existing-${index}`);
+  it('uses the default limit of thirty and rejects counts above it', async () => {
+    for (let index = 0; index < 31; index++) seedNode(`existing-${index}`);
     await expect(handleNodeProvisioning(makeState(), makeContext())).rejects.toMatchObject({
-      message: 'Maximum 10 nodes allowed. Cannot auto-provision.',
+      message: 'Maximum 30 nodes allowed. Cannot auto-provision.',
       permanent: true,
     });
     expect(createNodeRecord).not.toHaveBeenCalled();
@@ -237,6 +237,8 @@ describe('provisioning service handoff', () => {
         vmSize: 'medium',
         vmLocation: 'hel1',
         cloudProvider: 'hetzner',
+        // Durable provenance: survives a wake clearing tasks.auto_provisioned_node_id.
+        taskProvisioned: true,
       })
     );
     expect(provisionNode).toHaveBeenCalledWith(
