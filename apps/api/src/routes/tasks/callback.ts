@@ -30,6 +30,11 @@ import {
   type TerminalTaskCleanupStatus,
 } from '../../services/task-terminal-cleanup';
 import {
+  boundedPromptFailureDetail,
+  isTransientPromptFailure,
+  queueTransientPromptRetry,
+} from '../../services/transient-prompt-retry';
+import {
   callbackTokenIssuedAtMs,
   getInstantStaleCallbackMarginMs,
   isSupersededInstantCallback,
@@ -210,6 +215,7 @@ taskCallbackRoute.post(
                 title: task.title,
                 executionStep: body.executionStep,
                 errorMessage: recoverableErrorMessage,
+                errorDetail: boundedPromptFailureDetail(body.errorDetail),
               }
             );
           })().catch((err) => {
@@ -374,6 +380,76 @@ taskCallbackRoute.post(
       if (handled) return c.json(toTaskResponse(handled));
     }
 
+    // Why the prompt failed, as the VM agent reported it (redacted and bounded there and here).
+    const failureDetail =
+      body.toStatus === 'failed' ? boundedPromptFailureDetail(body.errorDetail) : null;
+
+    // A temporary failure of a still-ready agent gets one automatic retry: the task keeps running
+    // and the agent is told to continue (`transient-prompt-retry.ts`).
+    if (
+      body.toStatus === 'failed' &&
+      task.taskMode !== 'conversation' &&
+      task.chatSessionId &&
+      body.promptFailureFatal === false &&
+      isTransientPromptFailure(body.errorMessage, failureDetail)
+    ) {
+      const code = body.errorMessage?.trim() || 'agent_prompt_failed';
+      await revalidateWorkspace();
+      const outcome = await queueTransientPromptRetry(c.env, {
+        projectId,
+        taskId,
+        chatSessionId: task.chatSessionId,
+        code,
+      });
+      if (outcome !== 'unavailable') {
+        const retried =
+          outcome === 'queued'
+            ? await updateTaskExecutionStepFromCallback(
+                db,
+                task,
+                {
+                  executionStep: 'awaiting_followup',
+                  errorMessage: null,
+                  updatedAt: new Date().toISOString(),
+                },
+                { env: c.env, expected: workspaceSnapshot }
+              )
+            : task;
+        if (outcome === 'queued') {
+          log.warn('task.transient_prompt_failure_retried', {
+            projectId,
+            taskId,
+            code,
+            fatal: false,
+          });
+          c.executionCtx.waitUntil(
+            projectDataService
+              .recordActivityEvent(
+                c.env,
+                projectId,
+                'task.transient_retry',
+                'workspace_callback',
+                payload.workspace,
+                task.workspaceId,
+                task.chatSessionId,
+                taskId,
+                { title: task.title, errorMessage: code, errorDetail: failureDetail }
+              )
+              .catch((e) => {
+                log.warn('task.transient_retry_activity_failed', { taskId, error: String(e) });
+              })
+          );
+        }
+        const blocked = await computeBlockedForTask(db, task.id);
+        return c.json(toTaskResponse(retried, blocked));
+      }
+    }
+    // The stable code stays in `error_message`; the cause goes with the status event's reason.
+    const statusReason =
+      failureDetail !== null
+        ? `${body.reason?.trim() || 'Agent prompt failed'}: ${failureDetail}`
+        : body.reason;
+
     const prUpdate = await callbackPr.prepareStatusCallbackPullRequest(db, projectId, task, body);
     if (body.toStatus === 'cancelled') {
       await retireTaskCancellationPrompts(c.env, task, revalidateWorkspace);
@@ -386,7 +462,7 @@ taskCallbackRoute.post(
       'workspace_callback',
       payload.workspace,
       {
-        reason: body.reason,
+        reason: statusReason,
         outputSummary: body.outputSummary,
         outputBranch: body.outputBranch,
         outputPrUrl: body.outputPrUrl,
@@ -410,7 +486,7 @@ taskCallbackRoute.post(
             workspaceId: task.workspaceId,
             actorType: 'workspace_callback',
             actorId: payload.workspace,
-            reason: body.reason ?? body.errorMessage ?? null,
+            reason: statusReason ?? body.errorMessage ?? null,
             source: 'tasks.callback_status',
             occurredAt: updatedTask.updatedAt,
             title: task.title,
@@ -434,7 +510,14 @@ taskCallbackRoute.post(
           task.workspaceId,
           null,
           taskId,
-          { title: task.title, fromStatus: task.status, toStatus: body.toStatus }
+          {
+            title: task.title,
+            fromStatus: task.status,
+            toStatus: body.toStatus,
+            ...(failureDetail !== null
+              ? { errorMessage: body.errorMessage ?? null, errorDetail: failureDetail }
+              : {}),
+          }
         );
       })().catch((e) => {
         log.warn('task.callback_activity_event_failed', { taskId, error: String(e) });
