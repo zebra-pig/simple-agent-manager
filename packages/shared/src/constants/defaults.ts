@@ -27,7 +27,7 @@ export const DEVCONTAINER_CONFIG_NAME_MAX_LENGTH = 128;
 
 /** Default max nodes per user (auto-provisioned workspace nodes that are running, creating or
  * recovering; warm nodes count). Override via MAX_NODES_PER_USER env var. */
-export const DEFAULT_MAX_NODES_PER_USER = 20;
+export const DEFAULT_MAX_NODES_PER_USER = 30;
 
 /** Default max agent sessions per workspace. Override via MAX_AGENT_SESSIONS_PER_WORKSPACE env var. */
 export const DEFAULT_MAX_AGENT_SESSIONS_PER_WORKSPACE = 10;

@@ -1,6 +1,6 @@
 /**
  * The per-user node cap the TaskRunner provisioning gate enforces (`enforceUserNodeLimit`):
- * 20 by default for this installation (2026-12-19), overridable by MAX_NODES_PER_USER, counting
+ * 30 by default for this installation (2026-12-19), overridable by MAX_NODES_PER_USER, counting
  * running/creating/recovery managed workspace nodes (warm included) but never user-owned ones.
  */
 import Database from 'better-sqlite3';
@@ -32,13 +32,13 @@ const running = (count: number, status = 'running') =>
   Array.from({ length: count }, () => ({ status }));
 
 describe('enforceUserNodeLimit', () => {
-  it('allows the 20th node by default and refuses the 21st', async () => {
-    await expect(setup(running(19), {})()).resolves.toBe('proceed');
-    await expect(setup(running(20), {})()).rejects.toThrow('Maximum 20 nodes allowed');
+  it('allows the 30th node by default and refuses the 31st', async () => {
+    await expect(setup(running(29), {})()).resolves.toBe('proceed');
+    await expect(setup(running(30), {})()).rejects.toThrow('Maximum 30 nodes allowed');
   });
 
   it('reads MAX_NODES_PER_USER', async () => {
-    await expect(setup(running(20), { MAX_NODES_PER_USER: '24' })()).resolves.toBe('proceed');
+    await expect(setup(running(30), { MAX_NODES_PER_USER: '34' })()).resolves.toBe('proceed');
     await expect(setup(running(5), { MAX_NODES_PER_USER: '5' })()).rejects.toThrow(
       'Maximum 5 nodes allowed'
     );
@@ -46,7 +46,7 @@ describe('enforceUserNodeLimit', () => {
 
   it('counts creating and recovering nodes but not destroyed or user-owned ones', async () => {
     const nodes = [
-      ...running(10),
+      ...running(20),
       ...running(5, 'creating'),
       ...running(4, 'recovery'),
       ...running(6, 'destroying'),
@@ -55,7 +55,7 @@ describe('enforceUserNodeLimit', () => {
     ];
     await expect(setup(nodes, {})()).resolves.toBe('proceed');
     await expect(setup([...nodes, { status: 'creating' }], {})()).rejects.toThrow(
-      'Maximum 20 nodes allowed'
+      'Maximum 30 nodes allowed'
     );
   });
 });
