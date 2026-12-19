@@ -2,6 +2,7 @@ import {
   DEPLOYMENT_ENVIRONMENT_NAME_RE,
   type TaskExecutionStep,
   type TaskStatus,
+  type WakeWaitReason,
 } from '@simple-agent-manager/shared';
 
 // ---------------------------------------------------------------------------
@@ -86,6 +87,8 @@ export interface ProvisioningState {
   /** The task is held by a provider usage limit before it starts: no VM is being provisioned,
    * so the provisioning slab is hidden and the chat's provider-limit notice speaks for it. */
   providerLimitHeld?: boolean;
+  /** Why a task in `waiting_for_node_capacity` is waiting (`tasks.admission_reason`), when known. */
+  waitReason?: WakeWaitReason | null;
 }
 
 /** True while a provider-limit hold (waiting or blocked) keeps the task from starting. */

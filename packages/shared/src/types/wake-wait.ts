@@ -27,7 +27,7 @@ export const WAKE_WAIT_REASON_LABELS: Record<WakeWaitReason, string> = {
   compatible_node_provisioning: 'Waiting for a new server to finish starting...',
   compatible_node_building_workspace: 'Waiting for a server that is still setting up...',
   provider_transient_capacity: 'Your cloud provider has no capacity right now. Retrying...',
-  provider_account_capacity: "Your cloud account's server limit is reached. Retrying...",
+  provider_account_capacity: "Your cloud account's quota is used up. Retrying...",
   user_node_limit: 'Your SAM server limit is reached. Waiting for a free slot...',
   capacity_pool_node_limit: "This project's server limit is reached. Waiting for a free slot...",
 };
