@@ -234,6 +234,7 @@ export async function runSessionSleepFallback(
     const requirement = await resolveSleepRequirement(env, workspace, now, {
       // The fallback of a person's failed Sleep is still required (migration 0217).
       requestedByPerson: isPersonRequiredSleepEpisode(await loadEpisode(db, chatSessionId)),
+      workspace,
     });
     if (requirement === 'required') {
       // The attempt budget is spent and the runtime is about to be torn down, so the turn

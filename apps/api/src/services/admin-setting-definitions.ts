@@ -117,6 +117,8 @@ export type AdminSettingName =
   | 'operations.nodeProviderDeletionConfirmMaxMs'
   | 'operations.nodeProvisioningAttemptDeadlineMs'
   | 'operations.nodeLifetimeForceSleepAfterMs'
+  | 'operations.runtimeCeilingRecentWorkWindowMinutes'
+  | 'operations.runtimeCeilingActiveWorkMaxHours'
   | 'operations.sessionStaleTurnNoWorkMinutes'
   | 'operations.projectDataArchiveMinStorageUsagePercent'
   | 'operations.projectDataArchiveStorageTelemetryMaxAgeHours'
