@@ -432,6 +432,84 @@ describe('InfomaniakProvider', () => {
     expect(deletes).toBe(1);
   });
 
+  it('keeps polling a created server through a timed-out read instead of losing its ID', async () => {
+    // Production 2026-12-09: one 30 s GET timeout after the POST failed the create, and the
+    // server it had allocated ran unadopted for nine days.
+    let serverReads = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/tokens')) return auth();
+      if (url.startsWith(`${IMAGE}/v2/images`))
+        return json({ images: [{ id: 'image-1', name: 'Ubuntu 24.04 LTS Noble Numbat' }] });
+      if (url.startsWith(`${COMPUTE}/flavors/detail`))
+        return json({ flavors: [{ id: 'flavor-1', name: 'a8-ram16-disk0-perf1' }] });
+      if (url.startsWith(`${NETWORK}/v2.0/networks`))
+        return json({ networks: [{ id: 'network-1', name: 'ext-net1' }] });
+      if (url === `${COMPUTE}/servers` && init?.method === 'POST')
+        return json({ server: { id: 'server-1' } }, 202);
+      if (url === `${COMPUTE}/servers/server-1`) {
+        serverReads += 1;
+        if (serverReads === 1) throw new TypeError('read timed out');
+        if (serverReads === 2) return json({ error: { message: 'upstream' } }, 503);
+        return json({
+          server: {
+            id: 'server-1',
+            name: 'sam-node',
+            status: 'ACTIVE',
+            addresses: { 'ext-net1': [{ version: 4, addr: '203.0.113.10' }] },
+            flavor: { original_name: 'a8-ram16-disk0-perf1', vcpus: 8, ram: 16384, disk: 0 },
+            created: '2026-12-09T18:02:45Z',
+            metadata: { node: 'n1' },
+          },
+        });
+      }
+      throw new Error(`Unexpected request ${init?.method ?? 'GET'} ${url}`);
+    });
+    const provider = new InfomaniakProvider('id', 'secret', {
+      authUrl: AUTH_URL,
+      ipPollTimeoutMs: 60_000,
+      ipPollIntervalMs: 1,
+    });
+
+    const vm = await provider.createVM({
+      name: 'sam-node',
+      size: 'small',
+      location: 'dc4-a',
+      instanceType: 'a8-ram16-disk0-perf1',
+      userData: '#cloud-config',
+    });
+
+    expect(serverReads).toBe(3);
+    // Reads go through the credential region's endpoint, so that is the server's location.
+    expect(vm).toMatchObject({ id: 'server-1', ip: '203.0.113.10', location: 'dc4-a' });
+  });
+
+  it('fails the create once created-server reads keep failing past the poll deadline', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/tokens')) return auth();
+      if (url.startsWith(`${IMAGE}/v2/images`))
+        return json({ images: [{ id: 'image-1', name: 'Ubuntu 24.04 LTS Noble Numbat' }] });
+      if (url.startsWith(`${COMPUTE}/flavors/detail`))
+        return json({ flavors: [{ id: 'flavor-1', name: 'a2-ram4-disk20-perf1' }] });
+      if (url.startsWith(`${NETWORK}/v2.0/networks`))
+        return json({ networks: [{ id: 'network-1', name: 'ext-net1' }] });
+      if (url === `${COMPUTE}/servers` && init?.method === 'POST')
+        return json({ server: { id: 'server-1' } }, 202);
+      if (url === `${COMPUTE}/servers/server-1`) throw new TypeError('read timed out');
+      throw new Error(`Unexpected request ${init?.method ?? 'GET'} ${url}`);
+    });
+    const provider = new InfomaniakProvider('id', 'secret', {
+      authUrl: AUTH_URL,
+      ipPollTimeoutMs: 20,
+      ipPollIntervalMs: 5,
+    });
+
+    await expect(
+      provider.createVM({ name: 'sam-node', size: 'small', location: 'dc4-a', userData: '#c' })
+    ).rejects.toThrow(/read timed out/);
+  });
+
   it('lists only VMs carrying every exact ownership marker', async () => {
     vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(auth())

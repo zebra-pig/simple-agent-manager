@@ -47,3 +47,10 @@ create.
 ## Reconciliation (2026-11-23, weekly queue reconciliation)
 
 Still open, partly shipped. Operator removal for stranded nodes shipped; the automatic time-bounded retire as runtime_terminated plus alert is not implemented. Evidence: #2900 (6e1c998e5) operator-attested removal path; apps/api/src/services/strict-node-providerless-reconcile.ts:186-189 still throws teardown_allocation_unresolved with no bounded automatic retirement.
+
+## Reconciliation (2026-12-19, providerless adoption fix)
+
+A matching server no longer just keeps the fence: its ID is recorded and it is deleted by ID
+(`adoptStrictProviderlessVm()`). The empty-inventory case is now escalated by a one-time
+notification to whoever can attest (`notifyNodeTeardownBlocked()`); automatic time-bounded
+retirement is still not implemented (deliberately: absence is not finality).

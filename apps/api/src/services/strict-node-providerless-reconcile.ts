@@ -1,17 +1,16 @@
 /**
  * Providerless strict teardown: a `destroying` VM row whose provider create response was lost.
- * Split out of `strict-node-deletion.ts` (rule 18); behavior unchanged.
+ * Split out of `strict-node-deletion.ts` (rule 18).
  */
-import { type ProviderRequestContext, type VMInstance } from '@simple-agent-manager/providers';
+import { type ProviderRequestContext } from '@simple-agent-manager/providers';
 
 import type { Env } from '../env';
 import { getCredentialEncryptionKey } from '../lib/secrets';
+import { resolveEnvironmentLabel, resolveInstallationId } from './node-provider-labels';
 import {
-  buildNodeProviderLabels,
-  nodeProviderLabelsMatch,
-  resolveEnvironmentLabel,
-  resolveInstallationId,
-} from './node-provider-labels';
+  adoptProviderlessServer,
+  findExactProviderlessServer,
+} from './node-providerless-inventory';
 import { NodeTeardownBlockedError } from './node-teardown-authority';
 import { hasExactProviderCredentialGenerationProof } from './provider-credential-exact';
 import { diagnoseExactCredentialUnresolved } from './provider-credential-exact-diagnosis';
@@ -26,15 +25,6 @@ import {
   requireSameNodeIncarnation,
 } from './strict-node-deletion-shared';
 import { getProvisioningTimeoutMs } from './timeout';
-
-function sameProviderInventoryIdentity(current: VMInstance, discovered: VMInstance): boolean {
-  return (
-    current.id === discovered.id &&
-    current.createdAt === discovered.createdAt &&
-    current.location === discovered.location &&
-    current.serverType === discovered.serverType
-  );
-}
 
 /**
  * Resolve ONLY the exact credential generation this node was placed with. A providerless node has
@@ -101,19 +91,22 @@ async function requirePinnedProviderlessCredential(
  * already be destroying, carry a complete server-authored placement snapshot, and
  * resolve the exact credential generation used for allocation. Provider filtering is
  * never trusted by itself; every returned server must repeat the node, incarnation,
- * environment, installation, role, and managed labels locally. A discovered server is
- * re-read immediately before deletion. Only Hetzner's fail-closed, fully paginated
- * inventory is accepted here. Empty inventory cannot prove allocation finality;
- * retain the unresolved record so a late resource remains discoverable.
+ * environment, installation, role, and managed labels locally, and is re-read by ID.
+ *
+ * A server found that way is adopted: its ID is recorded on the node and the row is returned, so
+ * the caller deletes and confirms it by ID like any other node. That holds for every provider:
+ * presence under the exact credential is evidence whether or not the provider's listing is
+ * complete. Absence is never allocation finality (a listing can be partial, a create can land
+ * late): the node stays blocked as `teardown_allocation_unresolved` until a person attests the
+ * server is gone (`OPERATOR_REMOVABLE_BLOCK_REASONS`).
  */
-export async function reconcileStrictProviderlessVm(
+export async function adoptStrictProviderlessVm(
   db: NodeDb,
   node: NodeRow,
   userId: string,
   env: Env,
-  requestContext?: ProviderRequestContext,
-  beforeDestroy?: () => Promise<void>
-): Promise<'deleted'> {
+  requestContext?: ProviderRequestContext
+): Promise<NodeRow> {
   // A node whose capacity source was released is not admitted here: the release means its
   // pinned credential was deleted, and this path resolves only that exact credential
   // (`requirePinnedProviderlessCredential`). Such a node stays `destroying` and surfaces through
@@ -132,92 +125,40 @@ export async function reconcileStrictProviderlessVm(
   ) {
     throw new Error('Node allocation is still within its provisioning recovery window');
   }
-  // Only Hetzner currently guarantees that a successful filtered inventory read is
-  // complete. Other adapters may deliberately return partial multi-region inventory,
-  // so an empty generic list cannot prove provider-side absence.
-  // No later attempt can change that, so this is a named refusal for an operator to resolve
-  // (attest, or remove the VM by hand), recorded once and retried on the full failure backoff,
-  // not a transient error retried within minutes (idea 01M7GVRC956Q8JMGCRP1PQ4R5B).
-  if (node.cloudProvider !== 'hetzner') {
-    throw new NodeTeardownBlockedError(
-      'teardown_allocation_unresolved',
-      `node=${node.id} provider=${node.cloudProvider ?? 'unknown'}: provider inventory ` +
-        'completeness is not guaranteed, so an empty list cannot prove the create never produced a server'
-    );
-  }
-  const installationId = resolveInstallationId(env);
-  const environmentLabel = resolveEnvironmentLabel(env);
-  if (!installationId || !environmentLabel || !node.runtimeIncarnationId) {
+
+  // Without the exact ownership labels no inventory answer can be attributed to this node, so
+  // no credential is resolved for it either.
+  if (!resolveInstallationId(env) || !resolveEnvironmentLabel(env) || !node.runtimeIncarnationId) {
     throw new Error(
       `Cannot reconcile providerless VM ${node.id}: exact ownership scope is unavailable`
     );
   }
-
-  const labels = buildNodeProviderLabels({
-    nodeId: node.id,
-    isDeploymentNode: node.nodeRole === 'deployment',
-    environmentLabel,
-    installationId,
-    runtimeIncarnationId: node.runtimeIncarnationId,
-  });
   const providerResult = await requirePinnedProviderlessCredential(db, node, userId, env);
   if (providerResult.providerName !== node.cloudProvider) {
     throw new Error(
       `Cannot reconcile providerless VM ${node.id}: persisted provider binding did not resolve exactly`
     );
   }
-  const servers = requestContext
-    ? await providerResult.provider.listVMs(labels, requestContext)
-    : await providerResult.provider.listVMs(labels);
-
-  if (servers.some((server) => !nodeProviderLabelsMatch(server.labels, labels))) {
-    throw new Error(
-      `Cannot reconcile providerless VM ${node.id}: provider inventory returned foreign or ambiguous ownership`
-    );
-  }
-  if (servers.length > 1) {
-    throw new Error(
-      `Cannot reconcile providerless VM ${node.id}: provider inventory returned duplicate exact ownership`
-    );
-  }
-
-  const discovered = servers[0];
+  const discovered = await findExactProviderlessServer(
+    providerResult.provider,
+    node,
+    env,
+    requestContext
+  );
   if (!discovered) {
+    // No later attempt can turn an empty list into proof, so this is a named refusal for an
+    // operator to resolve (attest, or remove the VM by hand), recorded once and retried on the
+    // full failure backoff (idea 01M7GVRC956Q8JMGCRP1PQ4R5B). A retry still adopts a server
+    // that shows up later.
     throw new NodeTeardownBlockedError(
       'teardown_allocation_unresolved',
-      `node=${node.id}: allocation remains unresolved despite empty inventory`
+      node.cloudProvider === 'hetzner'
+        ? `node=${node.id}: allocation remains unresolved despite empty inventory`
+        : `node=${node.id} provider=${node.cloudProvider ?? 'unknown'}: allocation remains ` +
+            'unresolved despite empty inventory; provider inventory completeness is not ' +
+            'guaranteed, so an empty list cannot prove the create never produced a server'
     );
   }
-  const createdAt = Date.parse(discovered.createdAt);
-  const nodeCreatedAt = Date.parse(node.createdAt);
-  if (
-    !Number.isFinite(createdAt) ||
-    !Number.isFinite(nodeCreatedAt) ||
-    createdAt < Math.floor(nodeCreatedAt / 1000) * 1000 ||
-    createdAt > Date.now() ||
-    discovered.location !== node.vmLocation ||
-    discovered.serverType !== node.providerInstanceType
-  ) {
-    throw new Error(
-      `Cannot reconcile providerless VM ${node.id}: provider inventory identity is inconsistent`
-    );
-  }
-
-  const current = requestContext
-    ? await providerResult.provider.getVM(discovered.id, requestContext)
-    : await providerResult.provider.getVM(discovered.id);
-  if (
-    !current ||
-    !sameProviderInventoryIdentity(current, discovered) ||
-    !nodeProviderLabelsMatch(current.labels, labels)
-  ) {
-    throw new Error(
-      `Cannot reconcile providerless VM ${node.id}: exact ownership changed before deletion`
-    );
-  }
-  await requireSameNodeIncarnation(db, node, 'providerless inventory delete');
-  await beforeDestroy?.();
-  if (requestContext) await providerResult.provider.deleteVM(current.id, requestContext);
-  else await providerResult.provider.deleteVM(current.id);
-  return 'deleted';
+  await requireSameNodeIncarnation(db, node, 'providerless inventory adoption');
+  return await adoptProviderlessServer(db, node, discovered);
 }
