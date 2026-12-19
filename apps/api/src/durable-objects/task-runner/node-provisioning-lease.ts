@@ -13,6 +13,7 @@ import {
   type VmProvisioningLeaseResult,
   type VmTaskAdmissionIdentity,
 } from '../../services/vm-admission-control';
+import { provisioningLeaseBaseScopeKey } from '../../services/vm-provisioning-slots';
 import {
   countActiveManagedPoolNodes,
   effectiveCapacityPoolMaxNodes,
@@ -22,6 +23,7 @@ import {
   handleLeaseResult,
   waitOrThrowForCapacityPoolNodeLimit,
 } from './node-provisioning-admission';
+import { enforceUserNodeLimitAfterLease } from './node-provisioning-gates';
 import { trySelectReusableNodeForProvisioning } from './node-provisioning-reuse';
 import { adoptReusableNodeSelection } from './node-selection-shared';
 import { persistPlacementDiagnostics } from './placement-diagnostics';
@@ -33,7 +35,10 @@ export async function acquirePrimaryProvisioningLease(
   admissionIdentity: VmTaskAdmissionIdentity,
   options: { skipOnCooldown: boolean }
 ): Promise<{ kind: 'proceed' } | { kind: 'step-finished' } | { kind: 'skipped'; reason: string }> {
-  if (state.admissionScopeKey && state.admissionScopeKey !== admissionIdentity.scopeKey) {
+  if (
+    state.admissionScopeKey &&
+    provisioningLeaseBaseScopeKey(state.admissionScopeKey) !== admissionIdentity.scopeKey
+  ) {
     // A lease left by a later provider tier before a crash or wait: this run starts again
     // from the most preferred tier, so give the other domain's lease back first.
     await releaseVmProvisioningLease(
@@ -98,6 +103,10 @@ export async function acquirePrimaryProvisioningLease(
     state.admissionScopeKey = null;
     state.admissionLeaseToken = null;
     await waitOrThrowForCapacityPoolNodeLimit(state, rc, admissionIdentity, poolMaxNodesAfterLease);
+    return { kind: 'step-finished' };
+  }
+  // Several slots can boot at once: re-check the user node cap against slots won earlier.
+  if ((await enforceUserNodeLimitAfterLease(state, rc, admissionIdentity)) === 'waiting') {
     return { kind: 'step-finished' };
   }
   return { kind: 'proceed' };

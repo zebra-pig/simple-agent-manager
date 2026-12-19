@@ -1161,6 +1161,52 @@ describe('shared host-overhead accounting in the atomic claim', () => {
     expect(advisory.admitted, advisory.reasons.join('; ')).toBe(admitted);
   });
 
+  /**
+   * 2026-12-19 FilmKit: 15360 MB (an a8-ram16 minus the reserve) on a fresh node idling above the
+   * reserve was refused every time. An empty node tolerates idle overhead; a real leak is refused.
+   */
+  it.each([
+    ['fresh a8-ram16 idling at 1278 MB admits the exact-fit request', 1278, true],
+    ['fresh a8-ram16 idling at 1536 MB still admits it', 1536, true],
+    ['empty a8-ram16 holding 3000 MB of unexplained use refuses it', 3000, false],
+  ])('%s', async (_name, usedMb, admitted) => {
+    const database = createDb();
+    seedNode({
+      observed_provider_instance_type: 'a8-ram16-disk20-perf1',
+      observed_provider_instance_vcpu_count: 8,
+      observed_provider_instance_memory_mb: 16384,
+      observed_provider_instance_disk_gb: 100,
+      last_metrics: JSON.stringify({
+        version: 1,
+        cpuLoadAvg1: 0,
+        memoryPercent: (usedMb / 16384) * 100,
+        diskPercent: 5,
+        creatingWorkspaces: 0,
+      }),
+    });
+    const request = reservation({ cpuMillis: 8000, memoryMb: 15360, diskMb: 20_480 });
+    await expect(
+      reserveWorkspacePlacement(
+        database,
+        { ...reserveInput(capacitySnapshot()), resolvedReservation: request },
+        defaultPolicy()
+      )
+    ).resolves.toBe(admitted);
+    const node = sqlite
+      ?.prepare(
+        `SELECT id, node_role AS nodeRole, provider_instance_id AS providerInstanceId,
+           observed_provider_instance_vcpu_count AS observedProviderInstanceVcpuCount,
+           observed_provider_instance_memory_mb AS observedProviderInstanceMemoryMb,
+           observed_provider_instance_disk_gb AS observedProviderInstanceDiskGb,
+           observed_hardware_source AS observedHardwareSource,
+           last_metrics AS lastMetrics, last_heartbeat_at AS lastHeartbeatAt
+         FROM nodes WHERE id = 'node-1'`
+      )
+      .get() as Parameters<typeof evaluateWorkspaceReservationCapacity>[0];
+    const advisory = evaluateWorkspaceReservationCapacity(node, undefined, request, defaultPolicy());
+    expect(advisory.admitted, advisory.reasons.join('; ')).toBe(admitted);
+  });
+
   it('still charges a co-tenant running past its reservation', async () => {
     const database = createDb();
     // 16 GB host using 75% (12 GB) while its one tenant declared 1 GB: about 11 GB is unattributed.

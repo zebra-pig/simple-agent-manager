@@ -1,6 +1,9 @@
 import type { ResolvedResourceReservation } from '@simple-agent-manager/shared';
 
-import type { WorkspaceAdmissionPolicy } from './workspace-admission-policy';
+import {
+  WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB,
+  type WorkspaceAdmissionPolicy,
+} from './workspace-admission-policy';
 import {
   type ActiveWorkspaceReservationUsage,
   emptyUsage,
@@ -255,7 +258,12 @@ export function evaluateWorkspaceReservationCapacity(
     node.nodeRole !== 'deployment' &&
     memoryMb !== null &&
     measuredMemoryMb !== null &&
-    measuredHostOverheadMb(measuredMemoryMb, observedMemoryCreditMb, policy) +
+    measuredHostOverheadMb(
+      measuredMemoryMb,
+      observedMemoryCreditMb,
+      policy,
+      active.activeCount === 0 ? WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB : 0
+    ) +
       active.memoryMb +
       request.memoryMb >
       memoryMb
@@ -307,13 +315,25 @@ export function cpuBudgetMillis(vcpuCount: number, policy: WorkspaceAdmissionPol
  * so the default reserve must stay at or above real host overhead
  * (`DEFAULT_WORKSPACE_ADMISSION_HOST_MEMORY_RESERVE_MB`).
  */
+/**
+ * Host overhead admission charges: the reserve, or the measured use no workspace observation
+ * explains when larger. Unexplained use within `toleranceMb` above the reserve is charged as the
+ * reserve (bounded by half the reserve); beyond it the full measured use is charged, so a node
+ * that is really full is still refused. Callers pass `WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB` for an empty node.
+ */
 export function measuredHostOverheadMb(
   measuredMemoryMb: number,
   observedMemoryCreditMb: number,
-  policy: Pick<WorkspaceAdmissionPolicy, 'hostMemoryReserveMb'>
+  policy: Pick<WorkspaceAdmissionPolicy, 'hostMemoryReserveMb'>,
+  toleranceMb = 0
 ): number {
   const unattributedMb = measuredMemoryMb - Math.min(measuredMemoryMb, observedMemoryCreditMb);
-  return Math.max(policy.hostMemoryReserveMb, unattributedMb);
+  // Never more than half the reserve: an operator who sets no reserve gets no tolerance.
+  const boundedToleranceMb = Math.min(toleranceMb, Math.floor(policy.hostMemoryReserveMb / 2));
+  if (unattributedMb <= policy.hostMemoryReserveMb + boundedToleranceMb) {
+    return policy.hostMemoryReserveMb;
+  }
+  return unattributedMb;
 }
 
 export function usableMemoryMb(memoryMb: number, policy: WorkspaceAdmissionPolicy): number {

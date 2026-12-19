@@ -35,7 +35,7 @@ describe('getRuntimeLimits', () => {
     const defaults = getRuntimeLimits({});
 
     it('maxNodesPerUser defaults to 10', () => {
-      expect(defaults.maxNodesPerUser).toBe(10);
+      expect(defaults.maxNodesPerUser).toBe(20);
     });
 
     it('maxAgentSessionsPerWorkspace defaults to 10', () => {
@@ -200,7 +200,7 @@ describe('getRuntimeLimits', () => {
     });
 
     it('ignores zero', () => {
-      expect(getRuntimeLimits({ MAX_NODES_PER_USER: '0' }).maxNodesPerUser).toBe(10);
+      expect(getRuntimeLimits({ MAX_NODES_PER_USER: '0' }).maxNodesPerUser).toBe(20);
     });
 
     it('ignores negative numbers', () => {

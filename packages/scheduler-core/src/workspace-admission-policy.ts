@@ -20,6 +20,16 @@ export const DEFAULT_WORKSPACE_ADMISSION_CPU_SHARE_BUDGET_PERCENT = 100;
  * nearly all of them, so a node provisioned for an exact-fit request could never admit it.
  */
 export const DEFAULT_WORKSPACE_ADMISSION_HOST_MEMORY_RESERVE_MB = 1024;
+/**
+ * Measured host overhead above the reserve that admission tolerates on an EMPTY node. The idle
+ * range above (16 GB nodes up to 1278 MB) exceeds the 1024 MB reserve, so the guard refused the
+ * very exact-fit request (offering minus reserve) a fresh node had been provisioned for: on
+ * 2026-12-19 FilmKit tasks asking 15360 MB of an a8-ram16 failed after repeated refusals. With no
+ * tenant to protect, a few hundred MB of host overhead only shaves the workload's own headroom;
+ * real leaked usage (GBs) is still refused. Nodes with tenants keep the strict guard. Bounded by
+ * half the configured reserve, so a reserve of 0 means no tolerance.
+ */
+export const WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB = 512;
 export const DEFAULT_WORKSPACE_ADMISSION_DISK_PRESSURE_THRESHOLD_PERCENT = 80;
 export const DEFAULT_WORKSPACE_ADMISSION_METRICS_TTL_MS = 180_000;
 export const DEFAULT_WORKSPACE_ADMISSION_CPU_SCORE_WEIGHT_PERCENT = 40;

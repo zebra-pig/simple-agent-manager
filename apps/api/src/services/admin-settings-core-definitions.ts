@@ -23,6 +23,7 @@ import {
   DEFAULT_RUN_USAGE_MAX_ROWS_PER_SESSION,
   DEFAULT_RUNTIME_CEILING_ACTIVE_WORK_MAX_HOURS,
   DEFAULT_RUNTIME_CEILING_RECENT_WORK_WINDOW_MINUTES,
+  DEFAULT_VM_PROVISIONING_CONCURRENCY,
   DEFAULT_WEBHOOK_QUEUE_MAX_PENDING,
   DEFAULT_WEBHOOK_QUEUE_TTL_SECONDS,
   DEFAULT_WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
@@ -129,6 +130,13 @@ export const CORE_SETTINGS: AdminSettingDefinition[] = [
     'Operations',
     'Hours after which recent agent work no longer keeps a task or its auto-provisioned node running past the 24-hour runtime ceilings, so stuck or looping work is still bounded. Measured on the runtime age (workspace age for a task, node age for a node).',
     { min: 1, max: 720 }
+  ),
+  integerDefinition(
+    'operations.vmProvisioningConcurrency',
+    DEFAULT_VM_PROVISIONING_CONCURRENCY,
+    'Operations',
+    'How many new VMs may be created and booting at the same time for one user and cloud account. Queued tasks wait for a free slot; the node cap (MAX_NODES_PER_USER) still applies, counting VMs that are still booting. 1 boots one VM at a time.',
+    { min: 1, max: 20 }
   ),
   integerDefinition(
     'operations.sessionStaleTurnNoWorkMinutes',

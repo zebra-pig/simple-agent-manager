@@ -16,7 +16,11 @@
  * account-capacity test stubbed `recordVmProviderCapacityFailure` itself, which hand-feeds the
  * decision this file exists to exercise.
  */
-import { HetznerProvider, ProviderError } from '@simple-agent-manager/providers';
+import {
+  classifyInfomaniakError,
+  HetznerProvider,
+  ProviderError,
+} from '@simple-agent-manager/providers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { handleNodeProvisioning } from '../../../src/durable-objects/task-runner/node-steps';
@@ -558,6 +562,88 @@ describe('when no permitted offering fits under the quota', () => {
     // It still descended through every offering before giving up.
     expect(attemptedTypes()).toEqual(['cx53', 'cx43', 'cx33', 'cx23']);
     expect(cooldownWrites(runs)).toHaveLength(0);
+  });
+});
+
+/**
+ * 2026-12-19: Infomaniak (OpenStack) answers an exceeded project quota with 403 "Quota exceeded
+ * for cores", which was classified as an auth error and failed the task at once. It now parks
+ * the task on the admission queue with the provider's own words, like a Hetzner account limit.
+ */
+describe('Infomaniak project quota and host shortage', () => {
+  const novaQuota = () =>
+    new ProviderError(
+      'infomaniak',
+      403,
+      'Quota exceeded for cores: Requested 8, but already used 200 of 200 cores',
+      {
+        category: classifyInfomaniakError(
+          403,
+          'Quota exceeded for cores: Requested 8, but already used 200 of 200 cores'
+        ),
+      }
+    );
+
+  it("parks the task on provider_account_capacity with Nova's message", async () => {
+    provisionOutcomes({ cx53: novaQuota() });
+    const { rc, runs } = createContext();
+
+    await expect(handleNodeProvisioning(createState(), rc)).resolves.toBeUndefined();
+
+    expect(attemptedTypes()).toEqual(['cx53']);
+    expect(cooldownWrites(runs)).toHaveLength(1);
+    expect(waitForVmAdmissionCapacity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ scopeKey: SCOPE.scopeKey }),
+      'provider_account_capacity',
+      expect.any(String),
+      expect.objectContaining({
+        provider: 'infomaniak',
+        providerCategory: 'quota_exceeded',
+        providerMessage: 'Quota exceeded for cores: Requested 8, but already used 200 of 200 cores',
+      })
+    );
+    expect(rc.updateD1ExecutionStep).toHaveBeenCalledWith('task-1', 'waiting_for_node_capacity');
+  });
+
+  it('a host shortage for one flavor tries the next offering without cooling the account down', async () => {
+    const shortage = new ProviderError(
+      'infomaniak',
+      500,
+      'Infomaniak server s-1 failed to build: No valid host was found.',
+      { providerCode: 'server_error', category: 'transient_capacity' }
+    );
+    provisionOutcomes({ cx53: shortage });
+    const { rc, runs } = createContext();
+
+    await handleNodeProvisioning(createState(), rc);
+
+    expect(attemptedTypes().slice(0, 2)).toEqual(['cx53', 'cx43']);
+    expect(cooldownWrites(runs)).toHaveLength(0);
+    expect(waitForVmAdmissionCapacity).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      'provider_account_capacity',
+      expect.anything(),
+      expect.anything()
+    );
+  });
+
+  it('names the provider error when the wait finally expires', async () => {
+    provisionOutcomes({ cx53: novaQuota() });
+    waitForVmAdmissionCapacity.mockResolvedValue({
+      kind: 'expired',
+      reason: 'wait_deadline_expired',
+      waitDeadlineAt: new Date().toISOString(),
+    });
+    const { rc } = createContext();
+
+    await expect(handleNodeProvisioning(createState(), rc)).rejects.toMatchObject({
+      permanent: true,
+      message:
+        'Timed out waiting for cloud capacity. The cloud provider kept refusing new machines: ' +
+        'Quota exceeded for cores: Requested 8, but already used 200 of 200 cores',
+    });
   });
 });
 

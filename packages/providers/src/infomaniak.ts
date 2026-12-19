@@ -29,6 +29,7 @@ import {
   INFOMANIAK_VOLUME_CAPABILITIES,
   infomaniakBase64,
   infomaniakMetadata,
+  infomaniakServerFaultError,
   mapInfomaniakStatus,
   mergeInfomaniakLegacySizes,
   optionalNonNegativeInteger,
@@ -367,10 +368,25 @@ export class InfomaniakProvider implements Provider {
       'server.id'
     );
     const deadline = Date.now() + this.pollTimeout;
-    let vm = await this.getVM(id, context);
-    while (vm && !vm.ip && Date.now() < deadline) {
-      await providerDelay(Math.min(this.pollInterval, deadline - Date.now()), context);
-      vm = await this.getVM(id, context);
+    let vm: VMInstance | null;
+    try {
+      vm = await this.getVMFailingOnError(id, context);
+      while (vm && !vm.ip && Date.now() < deadline) {
+        await providerDelay(Math.min(this.pollInterval, deadline - Date.now()), context);
+        vm = await this.getVMFailingOnError(id, context);
+      }
+    } catch (error) {
+      // A server in ERROR still holds an instance in the project quota: remove it before the
+      // caller retries, best effort (the orphan sweep is the backstop).
+      if (error instanceof ProviderError && error.providerCode === 'server_error') {
+        await this.deleteVM(id).catch((deleteError: unknown) =>
+          this.logger.warn('Infomaniak failed server could not be deleted', {
+            serverId: id,
+            error: deleteError instanceof Error ? deleteError.message : String(deleteError),
+          })
+        );
+      }
+      throw error;
     }
     throwIfProviderRequestAborted(context);
     if (!vm) throw new ProviderError('infomaniak', undefined, `Created server ${id} was not found`);
@@ -417,6 +433,30 @@ export class InfomaniakProvider implements Provider {
       createdAt: asString(server.created, 'server.created'),
       labels,
     };
+  }
+  /**
+   * `getVM` that throws Nova's own fault when the server went to ERROR (no valid host, quota,
+   * flavor): `mapInfomaniakStatus` reports ERROR as initializing, so the create poll used to wait
+   * out its whole timeout and the task saw only a generic provisioning timeout.
+   */
+  private async getVMFailingOnError(
+    id: string,
+    context?: ProviderRequestContext
+  ): Promise<VMInstance | null> {
+    throwIfProviderRequestAborted(context);
+    const s = await this.authenticate(false, context);
+    const r = await this.request(
+      `${s.endpoints.compute}/servers/${id}`,
+      { headers: INFOMANIAK_SERVER_READ_HEADERS },
+      true,
+      context
+    );
+    if (!r) return null;
+    const server = asRecord(asRecord(await r.json(), 'root').server, 'server');
+    if (typeof server.status === 'string' && server.status.toUpperCase() === 'ERROR') {
+      throw infomaniakServerFaultError(id, server.fault);
+    }
+    return this.vm(server);
   }
   async getVM(id: string, context?: ProviderRequestContext): Promise<VMInstance | null> {
     throwIfProviderRequestAborted(context);

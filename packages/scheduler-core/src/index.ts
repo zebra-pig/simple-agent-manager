@@ -149,6 +149,7 @@ export {
   type PlacementAdmissionPolicy,
   resolveEffectiveNodeHostMemoryReserveMb,
   resolveWorkspaceAdmissionPolicy,
+  WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB,
   type WorkspaceAdmissionPolicy,
 } from './workspace-admission-policy';
 export {

@@ -92,6 +92,10 @@ export const DEFAULT_VM_ADMISSION_CONTROL_MODE: VmAdmissionControlMode = 'enforc
 /** Lease TTL while a task is the sole owner allowed to provision a new VM. */
 export const DEFAULT_VM_ADMISSION_LEASE_TTL_MS = 20 * 60 * 1000;
 
+/** VM provisioning leases per user and provider credential: how many nodes may boot at once.
+ * Admin setting `operations.vmProvisioningConcurrency`; 1 restores fully serialized boots. */
+export const DEFAULT_VM_PROVISIONING_CONCURRENCY = 3;
+
 /** Minimum delay before retrying a waiting admission. */
 export const DEFAULT_VM_ADMISSION_RETRY_MIN_MS = 15 * 1000;
 
