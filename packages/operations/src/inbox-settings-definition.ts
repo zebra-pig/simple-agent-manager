@@ -130,6 +130,13 @@ export const INBOX_SETTINGS = [
       'Most minutes a question may stay open, even when its notification never reached a device. Never shorter than the question window.',
     range: { min: 1, max: 4_320 },
   },
+  {
+    name: 'inbox.openQuestionReminderMinutes',
+    defaultValue: 180,
+    description:
+      'Minutes after which a non-blocking agent question that is still open gets its push notification sent once more. Such a question never expires. 0 turns this reminder off.',
+    range: { min: 0, max: 2_880 },
+  },
   // Human tasks (slice H1).
   {
     name: 'inbox.openTasksPerChat',
