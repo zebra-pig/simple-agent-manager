@@ -19,7 +19,8 @@ symptom; its first-send cause is not yet reproduced.
 - [x] Finish the running-agent iOS probe.
 - [x] Test immediate editor-to-submission handoff without waiting for a view update.
 - [x] Verify error retention and explicit retry in the real iOS project chat.
-- [ ] Prepare a branch TestFlight diagnostic build whose error survives polling.
+- [x] Start a branch TestFlight diagnostic build whose error survives polling.
+- [ ] Verify the diagnostic build is available to internal testers.
 - [ ] Observe the actual first-attempt error on the device, then identify its cause.
   The error-retention change alone does not resolve this.
 - [ ] Validate the eventual delivery fix, review it and complete release gates.
@@ -64,3 +65,20 @@ message, the draft clears and the badge disappears. The shared test.sh entry
 point runs chat-send alone or in apple-ui/apple-all. All 123 core tests passed
 again, together with 22 Swift host tests. The next step is the branch diagnostic
 TestFlight build, followed by observing the real device's retained failure reason.
+
+## Cloud wait checkpoint
+
+Xcode Cloud run 171: `70498d5a-a0a9-4e7c-b06b-ea456388e1d1`, app `6834915601`.
+Source commit: `fa5eef50319a0855030373289b0d03fb237d9008` (verified by API).
+At 13:35 UTC on 2026-12-21 both Archive actions were running; the existing
+TestFlight internal-distribution action was pending. No XCTest step was added to
+Cloud. The original workflow's main-only automatic condition, null manual
+condition and Archive actions were restored and structurally verified after a
+temporary manual allowance for this branch. Main is unchanged.
+
+Primary scheduled check: `dec44a1e-31c9-46f9-a820-93697412cf7e`, due
+2026-12-21 13:48:07 UTC, expires 14:48:07 UTC, accepted in pending state. This is
+an explicit timed Cloud poll, not a GitHub event subscription. On resume reconcile
+the run and TestFlight processing; do not start another build. If available, file
+one inbox review asking for the retained error on the next first-send failure.
+Keep the task open until that failure is diagnosed and fixed.
