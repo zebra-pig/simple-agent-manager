@@ -82,3 +82,17 @@ an explicit timed Cloud poll, not a GitHub event subscription. On resume reconci
 the run and TestFlight processing; do not start another build. If available, file
 one inbox review asking for the retained error on the next first-send failure.
 Keep the task open until that failure is diagnosed and fixed.
+
+## Device diagnostic checkpoint
+
+The scheduled check resumed successfully. Run 171 completed SUCCEEDED at
+2026-12-21 13:46:57 UTC. Both Archive actions and the existing internal
+TestFlight distribution succeeded. ASC build
+`749ffc03-a048-4179-90e9-69d6dc42b597` is version 171, VALID and
+IN_BETA_TESTING; pre-release version 0.1 / iOS. Source SHA remains the verified
+candidate above. No second build was started and the workflow was not modified.
+
+Inbox review `ask:01MACDWFACF7XM8BT5Z3GTJK7T` asks the person to install 171,
+reproduce in any project chat, and return the retained error text or screenshot
+before retrying (or report no error / first-send success). Waiting on that device
+observation. Original delivery cause is still unresolved; task remains open.
