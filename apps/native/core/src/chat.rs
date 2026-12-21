@@ -170,6 +170,8 @@ struct ChatHistory {
     generation: u64,
     refreshing: bool,
     started: Option<StartedChat>,
+    /// A transcript read cannot confirm a rejected prompt was delivered.
+    send_error: Option<UserError>,
 }
 
 impl ChatHistory {
@@ -388,9 +390,9 @@ impl ChatViewModel {
                     let items = &s.items;
                     // Accepted messages leave the outbox once the chat has them.
                     s.outbox.retain(|m| !m.accepted || user_count(items, &m.text, &m.attachments) <= m.baseline);
-                    s.error = None;
+                    s.error = history.send_error.clone();
                 }
-                Err(e) => s.error = Some(UserError::from(&e)),
+                Err(e) => s.error = history.send_error.clone().or_else(|| Some(UserError::from(&e))),
             }
         });
         _load.active = false;
@@ -468,7 +470,7 @@ impl ChatViewModel {
         let local_id = format!("local-{}", NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed));
         let mut started = false;
         let mut intent = DeliveryIntent::Queue;
-        self.update(|s| {
+        self.update_data(|s, history| {
             if s.sending || s.project_id != project_id || s.session_id != session_id {
                 return;
             }
@@ -477,6 +479,7 @@ impl ChatViewModel {
                 intent = s.delivery_intent;
             }
             s.sending = true;
+            history.send_error = None;
             s.error = None;
             let attachments = attached.iter().filter_map(crate::documents::from_attachment).collect::<Vec<_>>();
             let display_content =
@@ -506,7 +509,7 @@ impl ChatViewModel {
             )
             .await;
         let ok = result.is_ok();
-        self.update(|s| {
+        self.update_data(|s, history| {
             if s.project_id != project_id || s.session_id != session_id {
                 return;
             }
@@ -521,7 +524,8 @@ impl ChatViewModel {
                 }
                 Err(e) => {
                     s.outbox.retain(|m| m.id != local_id);
-                    s.error = Some(UserError::from(&e));
+                    history.send_error = Some(UserError::from(&e));
+                    s.error = history.send_error.clone();
                 }
             }
         });

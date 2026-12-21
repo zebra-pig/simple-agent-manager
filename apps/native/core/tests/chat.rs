@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 struct Server {
     rows: Mutex<Vec<Value>>,
+    fail_read: Mutex<Option<u16>>,
     /// The next prompt fails with this status.
     fail_prompt: Mutex<Option<u16>>,
     /// Prompts the server took, stored on the next GET (as durable delivery does).
@@ -21,6 +22,9 @@ async fn chat(server: Arc<Server>) -> Arc<ChatViewModel> {
     let s = server.clone();
     let origin = serve(Arc::new(move |r: &Request| match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/api/projects/p1/sessions/s1") => {
+            if let Some(status) = s.fail_read.lock().unwrap().take() {
+                return (status, r#"{"error":"UNAVAILABLE","message":"Transcript unavailable"}"#.into());
+            }
             let mut rows = s.rows.lock().unwrap();
             for text in s.pending.lock().unwrap().drain(..) {
                 let n = rows.len();
@@ -62,6 +66,7 @@ async fn builds_the_timeline_and_follows_a_reply_through_the_outbox() {
                    "toolMetadata": {"toolCallId": "x", "title": "`ls`", "kind": "execute", "status": "in_progress"}}),
         ]),
         fail_prompt: Mutex::new(None),
+        fail_read: Mutex::new(None),
         pending: Mutex::new(vec![]),
     });
     let vm = chat(server.clone()).await;
@@ -85,13 +90,28 @@ async fn builds_the_timeline_and_follows_a_reply_through_the_outbox() {
     assert!(state.outbox.is_empty() && !state.sending);
     assert_eq!(state.error, Some(UserError::Server { message: "The agent is busy".into() }));
 
+    // The screen polls independently of sending. A successful transcript read
+    // is not a receipt for the rejected prompt and must not hide its failure.
+    vm.refresh().await;
+    assert_eq!(vm.state().error, state.error, "polling must preserve the failed send's reason");
+    *server.fail_read.lock().unwrap() = Some(503);
+    vm.refresh().await;
+    assert_eq!(vm.state().error, state.error, "a failed read must not replace the rejected prompt's reason");
+    assert!(vm.send("again".into()).await, "the next explicit attempt can succeed");
+    assert!(vm.state().error.is_none(), "a successful retry clears the failure");
+
     // Blank text sends nothing.
     assert!(!vm.send("  ".into()).await);
 }
 
 #[tokio::test]
 async fn rejects_duplicate_sends_and_does_not_leak_outbox_across_projects() {
-    let server = Arc::new(Server { rows: Mutex::new(vec![]), fail_prompt: Mutex::new(None), pending: Mutex::new(vec![]) });
+    let server = Arc::new(Server {
+        rows: Mutex::new(vec![]),
+        fail_read: Mutex::new(None),
+        fail_prompt: Mutex::new(None),
+        pending: Mutex::new(vec![]),
+    });
     let vm = chat(server.clone()).await;
     let (first, duplicate) = tokio::join!(vm.send("first".into()), vm.send("duplicate".into()));
     assert!(first);
@@ -105,4 +125,20 @@ async fn rejects_duplicate_sends_and_does_not_leak_outbox_across_projects() {
     assert_eq!(state.project_id, "p2");
     assert!(state.outbox.is_empty());
     assert!(!state.sending);
+}
+
+#[tokio::test]
+async fn a_failed_send_does_not_hide_errors_in_another_conversation() {
+    let server = Arc::new(Server {
+        rows: Mutex::new(vec![]),
+        fail_read: Mutex::new(None),
+        fail_prompt: Mutex::new(Some(409)),
+        pending: Mutex::new(vec![]),
+    });
+    let vm = chat(server).await;
+    assert!(!vm.send("rejected".into()).await);
+    assert_eq!(vm.state().error, Some(UserError::Server { message: "The agent is busy".into() }));
+    vm.load("p2".into(), "s1".into()).await;
+    assert_eq!(vm.state().project_id, "p2");
+    assert_eq!(vm.state().error, Some(UserError::Server { message: "Not found".into() }));
 }

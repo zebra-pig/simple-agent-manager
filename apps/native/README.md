@@ -267,7 +267,8 @@ appear as notices with optional details. Markdown supports headings, inline styl
 lists, task lists, quotes, code and tables; wide code and tables scroll horizontally.
 
 Follow-ups appear immediately in an outbox and remain marked as sending or queued until the
-server transcript contains them. Failed sends restore the draft. Reading older messages pauses
+server transcript contains them. Failed sends restore the draft and retain their failure reason
+across background refreshes until the next send attempt. Reading older messages pauses
 following; the down-arrow button returns to the latest messages. Earlier messages load automatically as the top of the conversation comes into view. A small
 spinner appears while a page loads; failures show a retry action. Loaded messages keep stable
 identities so adding history preserves the reading position. Page boundaries keep already
