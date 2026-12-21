@@ -5,7 +5,8 @@
 The iOS project chat repeatedly shows a composer loader on the first send attempt,
 without immediately adding the message to the transcript. The loader disappears
 without delivery; a second attempt succeeds. The user clarified that this occurs
-for practically every message. Preserve that symptom; it is not yet reproduced.
+for practically every message and across all iOS project chats. Preserve that
+symptom; its first-send cause is not yet reproduced.
 
 ## Checklist
 
@@ -16,8 +17,11 @@ for practically every message. Preserve that symptom; it is not yet reproduced.
   the next send attempt; keep conversation changes isolated.
 - [x] Update the native behavior documentation.
 - [x] Finish the running-agent iOS probe.
-- [ ] Obtain a production chat and failed-attempt timestamp, then identify why
-  that first send fails. The error-retention change alone does not resolve this.
+- [x] Test immediate editor-to-submission handoff without waiting for a view update.
+- [x] Verify error retention and explicit retry in the real iOS project chat.
+- [ ] Prepare a branch TestFlight diagnostic build whose error survives polling.
+- [ ] Observe the actual first-attempt error on the device, then identify its cause.
+  The error-retention change alone does not resolve this.
 - [ ] Validate the eventual delivery fix, review it and complete release gates.
 
 ## Implementation notes
@@ -43,8 +47,20 @@ unmodified native files; strict Clippy reports an existing unnecessary closure a
 core/src/project.rs:97.
 
 Tests and generated evidence are in ignored scratch space. No claim of a full
-production fix, Apple verification of the modified core, or release is made.
+production delivery fix or release is made.
 
-The error-retention implementation is pushed to the task branch. The task stays
-active, waiting for a concrete production chat, failed-attempt time and preferably
-the installed build number. No pull request or TestFlight release has been made.
+The user confirmed all chats are affected, so work no longer depends on a specific
+chat link. The immediate mounted-draft probe passed (22 Swift host tests in total).
+Direct production log access with the existing Cloudflare credential returned
+403 / invalid access token. Prepare a diagnostic TestFlight candidate from this
+branch so the next real failure can be read without it disappearing at the next
+poll. Keep main unchanged and do not submit an App Store release.
+
+The new chat-send UI regression fails at the intended assertion when the error
+retention assignment is removed: the new row proves a poll was rendered, and the
+rejection badge has disappeared. With the corrected core restored, the same test
+passed on iPhone 18 Pro / iOS 27.0: the reason survives polling, retry delivers the
+message, the draft clears and the badge disappears. The shared test.sh entry
+point runs chat-send alone or in apple-ui/apple-all. All 123 core tests passed
+again, together with 22 Swift host tests. The next step is the branch diagnostic
+TestFlight build, followed by observing the real device's retained failure reason.

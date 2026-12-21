@@ -42,6 +42,7 @@ bash apps/native/scripts/test.sh apple-host .tmp/native-host
 bash apps/native/scripts/test.sh apple-integration .tmp/native-integration
 bash apps/native/scripts/test.sh apple-ui .tmp/native-composer composer
 bash apps/native/scripts/test.sh apple-ui .tmp/native-errors errors
+bash apps/native/scripts/test.sh apple-ui .tmp/native-send chat-send
 bash apps/native/scripts/test.sh apple-ui .tmp/native-scroll chat-scroll
 bash apps/native/scripts/test.sh apple-ui .tmp/native-gallery gallery
 bash apps/native/scripts/test.sh apple-ui .tmp/native-lock app-lock
@@ -72,7 +73,7 @@ SAM_TEST_ONLY=NativeUITests/ChatScrollUITests/testActualJumpAfterMultiplePagesSt
   bash apps/native/scripts/test.sh apple-ui .tmp/native-jump chat-scroll
 ```
 
-`apple-ui` without a suite runs composer, errors, chat-scroll, gallery, session-tools,
+`apple-ui` without a suite runs composer, errors, chat-scroll, chat-send, gallery, session-tools,
 app-lock, split-view and ports. split-view runs twice: on an iPhone for compact navigation
 and on an iPad for the three-column (Projects, Agents, Conversation), rotation and notification-route cases.
 The split-view suite also changes the server's session list after opening a
@@ -86,6 +87,11 @@ They are opt-in, not silently counted as CI coverage.
 
 The chat-scroll suite also opens the system keyboard through the production
 composer and compares message/composer frames to catch excess upward movement.
+
+The chat-send suite opens a project and conversation through production navigation,
+rejects a reply through the local HTTP fixture, and waits for a new transcript row
+from a later poll before asserting that the failure remains visible. It then retries
+and checks that the message arrives, the draft clears and the error disappears.
 
 The project-loading and slash-command suites are assertion-based app harnesses
 that report failures through process exit/result files. The new shared suites

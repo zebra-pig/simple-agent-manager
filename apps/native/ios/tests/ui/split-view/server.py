@@ -24,6 +24,7 @@ def session(project):
 def make_server(port=0):
     reads = []
     submitted = {}
+    replies = {}
     options = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -35,6 +36,7 @@ def make_server(port=0):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             if path == "/fixture/reset":
                 submitted.clear()
+                replies.clear()
                 TOPICS.pop("research", None)
                 REPLIES.pop("research", None)
                 options.clear()
@@ -54,6 +56,16 @@ def make_server(port=0):
                 self.respond(200 if count == options["frozenReads"] else 409, {"reads": count})
                 return
             assert self.headers.get("Cookie") == "fixture=split-view"
+            if path == "/api/projects/atlas/sessions/atlas-session/prompt":
+                assert body["content"].strip(), body
+                assert body["deliveryIntent"] in ("queue", "steer"), body
+                if options.pop("rejectReplyOnce", False):
+                    options["replyRejected"] = True
+                    self.respond(503, {"error": "UNAVAILABLE", "message": "Reply was rejected. Please retry."})
+                    return
+                replies.setdefault("atlas", []).append(body["content"])
+                self.respond(202, {"accepted": True})
+                return
             assert path == "/api/projects/research/tasks/submit", path
             assert body["message"].strip(), body
             if options.pop("rejectNext", False):
@@ -129,6 +141,17 @@ def make_server(port=0):
                         {"id": project + "-agent", "role": "assistant", "content": REPLIES[project],
                          "createdAt": 1794819601000, "sequence": 2},
                     ]}
+                    if options.get("replyRejected"):
+                        body["messages"].append({
+                            "id": project + "-after-rejection", "role": "user",
+                            "content": "Transcript refreshed after rejection.",
+                            "createdAt": 1794819602000, "sequence": 3,
+                        })
+                    for index, content in enumerate(replies.get(project, [])):
+                        body["messages"].append({
+                            "id": project + "-reply-" + str(index), "role": "user", "content": content,
+                            "createdAt": 1794819603000 + index, "sequence": 4 + index,
+                        })
                 else:
                     status = 404
             else:

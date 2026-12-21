@@ -39,13 +39,13 @@ case "$mode" in
         bash "$here/ui/gallery/gallery-macos.sh" "$output/gallery"
         ;;
     ui)
-        if [ -n "${3:-}" ]; then suites=("$3"); else suites=(composer errors chat-scroll gallery session-tools app-lock split-view ports); fi
+        if [ -n "${3:-}" ]; then suites=("$3"); else suites=(composer errors chat-scroll chat-send gallery session-tools app-lock split-view ports); fi
         # Run every suite and fail at the end, so one run reports all failing suites.
         failed=()
         run() { "$@" || failed+=("$suite"); }
         for suite in "${suites[@]}"; do
             case "$suite" in
-                composer|errors|chat-scroll|gallery|session-tools|app-lock|ports) run bash "$here/support/run-ui.sh" "$here/ui/$suite" "$output/$suite" ;;
+                composer|errors|chat-scroll|chat-send|gallery|session-tools|app-lock|ports) run bash "$here/support/run-ui.sh" "$here/ui/$suite" "$output/$suite" ;;
                 split-view)
                     # Sidebar cases need a regular-width iPad; compact navigation runs on an iPhone.
                     run bash "$here/support/run-ui.sh" "$here/ui/$suite" "$output/$suite-iphone"
