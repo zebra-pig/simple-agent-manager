@@ -7,7 +7,6 @@ import {
   type ProviderRequestContext,
   type VMInstance,
 } from '@simple-agent-manager/providers';
-
 import { and, sql } from 'drizzle-orm';
 
 import * as schema from '../db/schema';
