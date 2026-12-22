@@ -1,6 +1,6 @@
 /**
  * Providerless strict teardown: a `destroying` VM row whose provider create response was lost.
- * Split out of `strict-node-deletion.ts` (rule 18); behavior unchanged.
+ * Split out of `strict-node-deletion.ts` (rule 18).
  */
 import {
   type Provider,
@@ -11,13 +11,13 @@ import {
 import type { Env } from '../env';
 import { getCredentialEncryptionKey } from '../lib/secrets';
 import { recordNodeLifecycleDecision } from './node-lifecycle-decisions';
-import { adoptProviderlessServer } from './node-providerless-inventory';
 import {
   buildNodeProviderLabels,
   nodeProviderLabelsMatch,
   resolveEnvironmentLabel,
   resolveInstallationId,
 } from './node-provider-labels';
+import { adoptProviderlessServer } from './node-providerless-inventory';
 import { NodeTeardownBlockedError } from './node-teardown-authority';
 import { hasExactProviderCredentialGenerationProof } from './provider-credential-exact';
 import { diagnoseExactCredentialUnresolved } from './provider-credential-exact-diagnosis';
@@ -188,8 +188,10 @@ function assertProviderlessInventoryIdentity(
  * never trusted by itself; every returned server must repeat the node, incarnation,
  * environment, installation, role, and managed labels locally. A discovered server is
  * re-read before adoption, then persisted for normal guarded teardown (including deletion
- * receipts). GCP's unique name in the recorded zone proves absence after the provisioning
- * window; an empty Hetzner label inventory still cannot establish allocation finality.
+ * receipts). That holds for every provider: presence under the exact credential is evidence
+ * whether or not the provider's listing is complete. GCP's unique name in the recorded zone
+ * proves absence after the provisioning window; on every other provider an empty inventory
+ * cannot establish allocation finality, so the node stays blocked until a person attests.
  */
 export async function reconcileStrictProviderlessVm(
   db: NodeDb,
