@@ -307,22 +307,24 @@ describe('the max-lifetime phase uses the configured retirement deadline', () =>
   });
 });
 
-describe('uncertain creates on providers without complete inventory', () => {
+describe('uncertain creates whose exact inventory is empty', () => {
   it('records a named operator refusal with the full backoff, not a retry within minutes', async () => {
     const f = await placeholderFixture({
       status: 'error',
       taskLinked: true,
       keepFingerprint: true,
     });
-    // A Vultr create has no authoritative exact-name lookup: preserve the generic refusal.
-    f.sqlite
-      .exec(`UPDATE nodes SET cloud_provider = 'vultr', runtime_termination_confirmed_at = NULL,
+    // A create that may have been sent: claimed (proof cleared, transport stamped). The exact
+    // inventory shows no server, and absence never proves the create produced nothing.
+    f.sqlite.exec(`UPDATE nodes SET runtime_termination_confirmed_at = NULL,
       transport = 'vm-public-dns', runtime_incarnation_id = 'incarnation-host' WHERE id = 'host'`);
 
     const first = await runNodeCleanupSweep(f.env);
 
     expect(first.errors).toBe(1);
-    noProviderTraffic(f);
+    expect(f.inventorySelectors).toHaveLength(1);
+    expect(f.providerGets).toEqual([]);
+    expect(f.providerDeletes).toEqual([]);
     const row = hostRow(f);
     expect(row).toMatchObject({
       status: 'destroying',
@@ -334,6 +336,7 @@ describe('uncertain creates on providers without complete inventory', () => {
     vi.setSystemTime(NOW + 6 * 60 * 1000);
     const second = await runNodeCleanupSweep(f.env);
     expect(second.errors).toBe(0);
+    expect(f.inventorySelectors).toHaveLength(1);
     expect(hostRow(f).status).toBe('destroying');
   });
 });

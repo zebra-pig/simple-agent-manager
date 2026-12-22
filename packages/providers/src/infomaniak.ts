@@ -368,12 +368,28 @@ export class InfomaniakProvider implements Provider {
       'server.id'
     );
     const deadline = Date.now() + this.pollTimeout;
-    let vm: VMInstance | null;
+    // `undefined` until a read succeeds. The server exists from here on: a read that times out
+    // or hits a 5xx is retried until the poll deadline rather than failing the create, which
+    // used to drop the only copy of the server ID (production, 2026-12-09: one 30 s GET timeout
+    // left a running server SAM never adopted). Callers still reconcile the exact inventory if
+    // every read fails (`adoptServerAfterLostCreate` in the API).
+    let vm: VMInstance | null | undefined;
     try {
-      vm = await this.getVMFailingOnError(id, context);
-      while (vm && !vm.ip && Date.now() < deadline) {
-        await providerDelay(Math.min(this.pollInterval, deadline - Date.now()), context);
-        vm = await this.getVMFailingOnError(id, context);
+      for (;;) {
+        try {
+          vm = await this.getVMFailingOnError(id, context);
+        } catch (error) {
+          if (!isRetryableCreatedServerRead(error) || Date.now() >= deadline) throw error;
+          this.logger.warn('Infomaniak created server read failed; retrying', {
+            serverId: id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (vm === null || vm?.ip || Date.now() >= deadline) break;
+        await providerDelay(
+          Math.max(0, Math.min(this.pollInterval, deadline - Date.now())),
+          context
+        );
       }
     } catch (error) {
       // A server in ERROR still holds an instance in the project quota: remove it before the
@@ -389,6 +405,8 @@ export class InfomaniakProvider implements Provider {
       throw error;
     }
     throwIfProviderRequestAborted(context);
+    if (vm === undefined)
+      throw new ProviderError('infomaniak', undefined, `Created server ${id} could not be read`);
     if (!vm) throw new ProviderError('infomaniak', undefined, `Created server ${id} was not found`);
     if (!vm.ip)
       this.logger.warn('Infomaniak VM has no public IPv4 yet', {
@@ -431,6 +449,9 @@ export class InfomaniakProvider implements Provider {
         unknownResourcesReason: observed.unknownReason,
       }),
       createdAt: asString(server.created, 'server.created'),
+      // Every read goes through the Keystone endpoint of this credential's region, so the region
+      // is where Nova reported the server from. Exact-identity checks compare it with the node.
+      location: this.region,
       labels,
     };
   }
@@ -584,4 +605,11 @@ export class InfomaniakProvider implements Provider {
   ): Promise<VolumeInstance> {
     return resizeInfomaniakVolume(this.api, config, context);
   }
+}
+
+/** A read of a just-created server that may succeed on retry: no HTTP answer, 429 or 5xx. */
+function isRetryableCreatedServerRead(error: unknown): boolean {
+  if (!(error instanceof ProviderError) || error.providerCode === 'server_error') return false;
+  const status = error.statusCode;
+  return status === undefined || status === 429 || status >= 500;
 }

@@ -32,6 +32,28 @@ describe('ProvisioningIndicator', () => {
     expect(container).toHaveTextContent('Creating workspace. This usually takes 2–4 minutes.');
   });
 
+  it('says why a task is waiting for capacity instead of promising minutes', () => {
+    const state = makeState({
+      executionStep: 'waiting_for_node_capacity',
+      waitReason: 'provider_account_capacity',
+    });
+    const { container } = render(
+      <ProvisioningIndicator state={state} bootLogCount={0} onViewLogs={vi.fn()} />
+    );
+    expect(container).toHaveTextContent("Your cloud account's quota is used up. Retrying...");
+    expect(container).not.toHaveTextContent('2–4 minutes');
+  });
+
+  it('keeps the generic capacity detail when the wait reason is unknown', () => {
+    const state = makeState({ executionStep: 'waiting_for_node_capacity', waitReason: null });
+    const { container } = render(
+      <ProvisioningIndicator state={state} bootLogCount={0} onViewLogs={vi.fn()} />
+    );
+    expect(container).toHaveTextContent(
+      `${EXECUTION_STEP_LABELS.waiting_for_node_capacity.replace(/\.+$/, '')}. This usually takes 2–4 minutes.`
+    );
+  });
+
   it('shows "Starting..." when no execution step is set', () => {
     const state = makeState({ executionStep: null });
     render(<ProvisioningIndicator state={state} bootLogCount={0} onViewLogs={vi.fn()} />);

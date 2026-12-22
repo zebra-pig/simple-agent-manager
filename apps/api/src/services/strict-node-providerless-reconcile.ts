@@ -8,10 +8,10 @@ import {
   type VMInstance,
 } from '@simple-agent-manager/providers';
 
-import * as schema from '../db/schema';
 import type { Env } from '../env';
 import { getCredentialEncryptionKey } from '../lib/secrets';
 import { recordNodeLifecycleDecision } from './node-lifecycle-decisions';
+import { adoptProviderlessServer } from './node-providerless-inventory';
 import {
   buildNodeProviderLabels,
   nodeProviderLabelsMatch,
@@ -24,7 +24,6 @@ import { diagnoseExactCredentialUnresolved } from './provider-credential-exact-d
 import { createProviderForUser } from './provider-credentials';
 import {
   describeMissingExactBinding,
-  exactNodeIncarnationPredicate,
   getStrictNodeCredentialContext,
   hasManagedVmPlacementProof,
   type NodeDb,
@@ -217,19 +216,11 @@ export async function reconcileStrictProviderlessVm(
   ) {
     throw new Error('Node allocation is still within its provisioning recovery window');
   }
-  // Only Hetzner currently guarantees that a successful filtered inventory read is
-  // complete. Other adapters may deliberately return partial multi-region inventory,
-  // so an empty generic list cannot prove provider-side absence.
-  // No later attempt can change that, so this is a named refusal for an operator to resolve
-  // (attest, or remove the VM by hand), recorded once and retried on the full failure backoff,
-  // not a transient error retried within minutes (idea 01M7GVRC956Q8JMGCRP1PQ4R5B).
-  if (node.cloudProvider !== 'hetzner' && node.cloudProvider !== 'gcp') {
-    throw new NodeTeardownBlockedError(
-      'teardown_allocation_unresolved',
-      `node=${node.id} provider=${node.cloudProvider ?? 'unknown'}: provider inventory ` +
-        'completeness is not guaranteed, so an empty list cannot prove the create never produced a server'
-    );
-  }
+  // Every provider may adopt a server its exact-credential inventory shows: presence is
+  // evidence whether or not the listing is complete (fork #127, production node 01M9DZGC on
+  // Infomaniak). Only GCP's unique name in the recorded zone proves absence; on every other
+  // provider an empty inventory stays a named refusal for an operator to resolve (attest, or
+  // remove the VM by hand), retried on the full failure backoff (idea 01M7GVRC956Q8JMGCRP1PQ4R5B).
   const installationId = resolveInstallationId(env);
   const environmentLabel = resolveEnvironmentLabel(env);
   if (!installationId || !environmentLabel || !node.runtimeIncarnationId) {
@@ -269,7 +260,11 @@ export async function reconcileStrictProviderlessVm(
     }
     throw new NodeTeardownBlockedError(
       'teardown_allocation_unresolved',
-      `node=${node.id}: allocation remains unresolved despite empty inventory`
+      node.cloudProvider === 'hetzner'
+        ? `node=${node.id}: allocation remains unresolved despite empty inventory`
+        : `node=${node.id} provider=${node.cloudProvider ?? 'unknown'}: allocation remains ` +
+            'unresolved despite empty inventory; provider inventory completeness is not ' +
+            'guaranteed, so an empty list cannot prove the create never produced a server'
     );
   }
   assertProviderlessInventoryIdentity(discovered, node, exactName);
@@ -288,19 +283,10 @@ export async function reconcileStrictProviderlessVm(
       `Cannot reconcile providerless VM ${node.id}: exact ownership changed before deletion`
     );
   }
-  const recorded = await db
-    .update(schema.nodes)
-    .set({ providerInstanceId: current.id })
-    .where(exactNodeIncarnationPredicate(node))
-    .run();
-  if (recorded.meta.changes !== 1) {
-    throw new Error(`Providerless identity recovery lost its incarnation fence: node=${node.id}`);
-  }
-  const recovered = await requireSameNodeIncarnation(
-    db,
-    { ...node, providerInstanceId: current.id },
-    'providerless identity recovery'
-  );
+  await requireSameNodeIncarnation(db, node, 'providerless identity recovery');
+  // Records the ID only on the exact, still providerless incarnation and clears the
+  // providerless block it was held under (fork #127).
+  const recovered = await adoptProviderlessServer(db, node, current);
   await recordNodeLifecycleDecision(env.DATABASE, {
     nodeId: node.id,
     source: 'cleanup_sweep',
