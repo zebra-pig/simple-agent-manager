@@ -88,3 +88,10 @@ scope reconstruction, not evidence of a normal production lifecycle writer. Do n
 project/chat ownership predicates to retire that fixture. PR3138 must prove a fresh real flow
 instead; all five supported DELETEs now persist bounded retry/refusal/escalation state.
 These notes track exceptions, not authorization for scope-drift or attestation recovery.
+
+## Reconciliation (2026-12-19, providerless adoption fix)
+
+A matching server no longer just keeps the fence: its ID is recorded and it is deleted by ID
+(`reconcileStrictProviderlessVm()`). The empty-inventory case is now escalated by a one-time
+notification to whoever can attest (`notifyNodeTeardownBlocked()`); automatic time-bounded
+retirement is still not implemented (deliberately: absence is not finality).

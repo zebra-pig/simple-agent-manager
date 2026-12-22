@@ -241,8 +241,12 @@ VMs (`resolveStrictNodeTeardownAuthority()` in
   `teardown_deletion_unconfirmed`, or for a node with no server ID
   `teardown_credential_generation_changed` and `teardown_allocation_unresolved`
   from `reconcileStrictProviderlessVm()`) and SAM raises its operator alert
-  (`recordNodeTeardownBlocked()` in `node-teardown-blocked.ts`), instead of
-  retrying silently. A credential that could not be read at all (a transient
+  (`recordNodeTeardownBlocked()` in `node-teardown-blocked.ts`) and notifies
+  the person who can attest (`notifyNodeTeardownBlocked()`), instead of
+  retrying silently. A node with no server ID whose exact credential's
+  inventory shows a server with this node's exact ownership labels has that
+  server's ID recorded, and is then deleted by ID; an empty inventory is never
+  proof that no server exists. A credential that could not be read at all (a transient
   storage or decryption failure) is an ordinary failure and is retried on the
   normal backoff, not reported as missing. A credential that can read the VM but
   is refused permission to delete it is skipped, and the next credential has to

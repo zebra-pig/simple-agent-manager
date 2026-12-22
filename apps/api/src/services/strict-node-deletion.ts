@@ -394,6 +394,9 @@ export async function deleteNodeResourcesStrict(
   if (options.workspaceDeletion && !options.expectedRuntime) {
     throw new Error('Exact container deletion requires expected runtime identity');
   }
+  // The runtime the guard re-checks: the loaded row, or the row after a providerless adoption
+  // recorded its server ID (`reconcileStrictProviderlessVm`).
+  let guardedRuntime: NodeRow = initialNode;
   const beforeDestroy = options.explicitPermanentDeletion
     ? undefined
     : () =>
@@ -401,7 +404,7 @@ export async function deleteNodeResourcesStrict(
           env,
           nodeId,
           userId,
-          initialNode,
+          guardedRuntime,
           options.workspaceDeletion,
           options.preservedVm,
           options.boundedStrandedRetirement
@@ -457,6 +460,7 @@ export async function deleteNodeResourcesStrict(
     beforeDestroy,
     onRecovered: (recovered) => {
       initialNode = recovered;
+      guardedRuntime = recovered;
     },
   });
   node = deletion.node;

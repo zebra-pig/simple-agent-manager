@@ -1,6 +1,6 @@
 /**
  * Providerless strict teardown: a `destroying` VM row whose provider create response was lost.
- * Split out of `strict-node-deletion.ts` (rule 18); behavior unchanged.
+ * Split out of `strict-node-deletion.ts` (rule 18).
  */
 import {
   type Provider,
@@ -8,8 +8,11 @@ import {
   type VMInstance,
 } from '@simple-agent-manager/providers';
 
+import { and, sql } from 'drizzle-orm';
+
 import * as schema from '../db/schema';
 import type { Env } from '../env';
+import { log } from '../lib/logger';
 import { getCredentialEncryptionKey } from '../lib/secrets';
 import { recordNodeLifecycleDecision } from './node-lifecycle-decisions';
 import {
@@ -189,8 +192,12 @@ function assertProviderlessInventoryIdentity(
  * never trusted by itself; every returned server must repeat the node, incarnation,
  * environment, installation, role, and managed labels locally. A discovered server is
  * re-read before adoption, then persisted for normal guarded teardown (including deletion
- * receipts). GCP's unique name in the recorded zone proves absence after the provisioning
- * window; an empty Hetzner label inventory still cannot establish allocation finality.
+ * receipts). Adoption holds for every provider: presence under the exact credential is evidence
+ * whether or not the provider's listing is complete (fork #127, Infomaniak lost-create servers).
+ * GCP's unique name in the recorded zone proves absence after the provisioning window; on every
+ * other provider absence is never allocation finality (a listing can be partial, a create can
+ * land late): the node stays blocked as `teardown_allocation_unresolved` until a person attests
+ * the server is gone (`OPERATOR_REMOVABLE_BLOCK_REASONS`).
  */
 export async function reconcileStrictProviderlessVm(
   db: NodeDb,
@@ -216,19 +223,6 @@ export async function reconcileStrictProviderlessVm(
     Date.now() - Date.parse(node.createdAt) < getProvisioningTimeoutMs(env)
   ) {
     throw new Error('Node allocation is still within its provisioning recovery window');
-  }
-  // Only Hetzner currently guarantees that a successful filtered inventory read is
-  // complete. Other adapters may deliberately return partial multi-region inventory,
-  // so an empty generic list cannot prove provider-side absence.
-  // No later attempt can change that, so this is a named refusal for an operator to resolve
-  // (attest, or remove the VM by hand), recorded once and retried on the full failure backoff,
-  // not a transient error retried within minutes (idea 01M7GVRC956Q8JMGCRP1PQ4R5B).
-  if (node.cloudProvider !== 'hetzner' && node.cloudProvider !== 'gcp') {
-    throw new NodeTeardownBlockedError(
-      'teardown_allocation_unresolved',
-      `node=${node.id} provider=${node.cloudProvider ?? 'unknown'}: provider inventory ` +
-        'completeness is not guaranteed, so an empty list cannot prove the create never produced a server'
-    );
   }
   const installationId = resolveInstallationId(env);
   const environmentLabel = resolveEnvironmentLabel(env);
@@ -267,9 +261,17 @@ export async function reconcileStrictProviderlessVm(
       });
       return null;
     }
+    // No later attempt can turn an empty list into proof, so this is a named refusal for an
+    // operator to resolve (attest, or remove the VM by hand), recorded once and retried on the
+    // full failure backoff (idea 01M7GVRC956Q8JMGCRP1PQ4R5B). A retry still adopts a server
+    // that shows up later.
     throw new NodeTeardownBlockedError(
       'teardown_allocation_unresolved',
-      `node=${node.id}: allocation remains unresolved despite empty inventory`
+      node.cloudProvider === 'hetzner'
+        ? `node=${node.id}: allocation remains unresolved despite empty inventory`
+        : `node=${node.id} provider=${node.cloudProvider ?? 'unknown'}: allocation remains ` +
+            'unresolved despite empty inventory; provider inventory completeness is not ' +
+            'guaranteed, so an empty list cannot prove the create never produced a server'
     );
   }
   assertProviderlessInventoryIdentity(discovered, node, exactName);
@@ -290,12 +292,28 @@ export async function reconcileStrictProviderlessVm(
   }
   const recorded = await db
     .update(schema.nodes)
-    .set({ providerInstanceId: current.id })
-    .where(exactNodeIncarnationPredicate(node))
+    .set({
+      providerInstanceId: current.id,
+      // The providerless block this node was held under no longer applies once its server is
+      // known; ordinary ID-based teardown takes over.
+      cleanupBlockedSince: null,
+      cleanupBlockedReason: null,
+      cleanupBlockedAlertedAt: null,
+      updatedAt: new Date().toISOString(),
+    })
+    .where(
+      and(exactNodeIncarnationPredicate(node), sql`${schema.nodes.providerInstanceId} IS NULL`)
+    )
     .run();
   if (recorded.meta.changes !== 1) {
     throw new Error(`Providerless identity recovery lost its incarnation fence: node=${node.id}`);
   }
+  log.info('node_teardown.providerless_server_adopted', {
+    nodeId: node.id,
+    provider: node.cloudProvider,
+    providerInstanceId: current.id,
+    runtimeIncarnationId: node.runtimeIncarnationId,
+  });
   const recovered = await requireSameNodeIncarnation(
     db,
     { ...node, providerInstanceId: current.id },

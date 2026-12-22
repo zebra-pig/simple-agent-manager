@@ -47,6 +47,8 @@ interface NodeProvisioningFailureInput {
   providerAllocationRejected: boolean;
   providerRejectionProofAt: string | null;
   rejectedPlacementPredicate: ReturnType<typeof and>;
+  /** Server found in the exact inventory after the create lost its ID; recorded on the node. */
+  adoptedProviderInstanceId?: string | null;
 }
 
 /** Failure finalization preserves allocation and release ordering. */
@@ -183,8 +185,10 @@ async function finalizeNodeProvisioningFailure(
   const isCapacityFailure = err instanceof ProviderError && isTransientCapacityError(err);
   // Descent-loop mode deletes only a proven pre-identity rejection, then rethrows the
   // original error so its caller can choose another capacity offering.
+  // A row whose server was adopted is never deleted: teardown needs it to delete that server.
   if (
     options?.rethrowProviderError &&
+    !input.adoptedProviderInstanceId &&
     ((isCapacityFailure && !providerCreateRejected) || providerAllocationRejected)
   ) {
     await deleteRejectedProvisioningNode(input);
@@ -236,13 +240,19 @@ async function recordFailedProvisioningNode(
     providerAllocationRejected,
   } = input;
   const providerName = attemptedProvider ?? 'unknown';
-  const truncatedError = truncateNodeErrorMessage(errorMessage);
+  const adopted = input.adoptedProviderInstanceId ?? null;
+  const truncatedError = truncateNodeErrorMessage(
+    adopted
+      ? `Create lost the server ID; adopted server ${adopted} for deletion: ${errorMessage}`
+      : errorMessage
+  );
   await db
     .update(schema.nodes)
     .set({
       status: 'error',
       healthStatus: 'unhealthy',
       errorMessage: `[${providerName}] ${truncatedError}`,
+      ...(adopted ? { providerInstanceId: adopted } : {}),
       ...(providerAllocationRejected
         ? { runtimeTerminationConfirmedAt: input.providerRejectionProofAt }
         : {}),

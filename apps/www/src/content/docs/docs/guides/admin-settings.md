@@ -596,11 +596,23 @@ exact credential it was created with could prove no server exists:
 - `teardown_credential_generation_changed`: that platform credential was re-saved or rotated
   since. A re-saved credential is never accepted as proof: SAM cannot show it is the same
   provider account.
-- `teardown_allocation_unresolved`: the create failed before SAM got a server ID, and either
-  the credential's complete inventory shows no server (Hetzner), or the provider's inventory
-  cannot be read as complete at all (GCP and the other providers;
-  `reconcileStrictProviderlessVm()`). SAM keeps retrying once per failure backoff (a late
-  server would still be found and deleted) but never treats an empty list as proof.
+- `teardown_allocation_unresolved`: the create failed before SAM got a server ID, and the
+  exact credential's inventory shows no server carrying this node's ownership labels
+  (`reconcileStrictProviderlessVm()` in `apps/api/src/services/strict-node-providerless-reconcile.ts`).
+  SAM keeps looking once per failure backoff but never treats an empty list as proof.
+
+When that inventory does show the node's server (same node, incarnation, environment,
+installation and role labels, re-read by ID), SAM records its ID on the node and deletes and
+confirms it by ID like any other node, on every provider (`findExactProviderlessServer()` in
+`apps/api/src/services/node-providerless-inventory.ts`). A create that fails without an ID
+(a timed-out request or read) looks for its server the same way right away
+(`findServerAfterLostCreate()`), so its node keeps the ID from the start.
+
+When a node is blocked for one of the reasons **Remove…** accepts (below), SAM also sends one
+notification per node to the person who can attest: superadmins for nodes on SAM's capacity,
+linking here, and the owner for nodes on their own cloud account, linking to the node page's
+**I already deleted this server** (`notifyNodeTeardownBlocked()` in
+`apps/api/src/services/node-teardown-blocked-notice.ts`).
 
 A node whose provisioning stopped before the provider identity claim is not stuck: it still
 carries the absence proof written when its row was created, and the cleanup sweep removes it on
