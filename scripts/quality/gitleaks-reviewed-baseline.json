@@ -176,6 +176,14 @@
       "reviewedAt": "2026-12-12T08:00:00.000Z",
       "expiresAt": "2027-01-11T08:00:00.000Z",
       "digests": ["27749e8dfc238183299e7648078716f94d4dbe207814fd945229dbfe5c8eb528"]
+    },
+    {
+      "classification": "synthetic-test-fixture",
+      "reason": "Fork-only unit test fixture (fork PR #121): packages/operations/tests/unit/operational-diagnostic.test.ts line 33 passes a fake 'sk-canary-' token inside a URL to prove operational diagnostics never echo free text as the reason code. Not a credential. Exact rule/path/line/bytes only.",
+      "owner": "security",
+      "reviewedAt": "2026-12-22T05:30:00.000Z",
+      "expiresAt": "2027-01-21T05:30:00.000Z",
+      "digests": ["b804969410ea5fb62a0ed2697b67500d98a18c0a3a0d80fad68c0c7ec56c59bd"]
     }
   ]
 }
