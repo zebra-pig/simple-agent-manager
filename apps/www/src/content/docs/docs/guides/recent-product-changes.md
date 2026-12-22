@@ -5,7 +5,23 @@ description: User-facing SAM changes from the latest development cycles, with pr
 
 This page summarizes recent changes that affect how people use SAM. Use it as a quick orientation when returning to the product after a week away, then follow the linked guides for the full workflow.
 
-## This cycle: 8 – 15 December 2026
+## This cycle: 15 – 22 December 2026
+
+### Model changes
+
+- **Claude Opus 5.6 and Claude Sonnet 5.6.** Anthropic's newest Opus and Sonnet (1M-token context)
+  are selectable for Claude Code in an agent profile and through the SAM AI proxy. Sessions that
+  start after the update run Claude Code 2.1.354, which both models need. No profile's model
+  changes by itself. Opus 5.6 needs an Anthropic organization with 30-day data retention.
+  → [Choosing a model](/docs/guides/agents/#choosing-a-model)
+- **Claude Code under SAM-managed AI** now defaults to Claude Sonnet 5.6 (was Sonnet 5) when a
+  profile names no model. → [AI Provider Modes](/docs/guides/agents/#ai-provider-modes)
+- **Live steering on Claude Code** now uses the stock Claude ACP adapter, which delivers your
+  message between tool calls without cancelling queued work, the same behaviour SAM previously
+  patched in.
+  → [Sending a message while the agent works](/docs/guides/chat-features/#sending-a-message-while-the-agent-works)
+
+## Previous cycle: 8 – 15 December 2026
 
 ### For everyone
 
@@ -117,7 +133,7 @@ Also for self-hosters and admins:
 - **GitHub sign-in rate limits no longer snowball.** When GitHub rate limits refreshing a user's
   GitHub token, SAM waits for the time GitHub asks instead of retrying every queued lookup.
 
-## Previous cycle: 1 – 8 December 2026
+## Earlier: 1 – 8 December 2026
 
 ### For everyone
 
@@ -843,7 +859,7 @@ failing come in v2026.10.20.
 - **Plan to update forward, not roll back.** Once v2026.10.18 or later has deployed, deploying an
   older release fails with "Deployed Durable Object migration tag "v22" is not present…". If a
   release misbehaves, update to a newer one.
-  → [Update forward, not back](/docs/guides/self-hosting/#option-a-update-self-hosted-instance-workflow)
+  → [Update forward, not back](/docs/guides/self-hosting/#update-forward-not-back)
 - **Admin → Settings** (from v2026.10.17) lets superadmins change sign-in providers, Connector
   limits, trials, and background jobs without redeploying, and collaboration limits from
   v2026.10.20. A value saved
@@ -1431,7 +1447,7 @@ If a model you want isn't in the list yet, type its ID — see
 
 | Change                               | What it enables                                                                                                                                                              | Where to configure it                      |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| **One-click instance updates**       | An **Update Self-Hosted Instance** workflow fetches the latest upstream release, fast-forwards your fork, and deploys. Deploy Production's commit SHA input is now optional. | Actions → **Update Self-Hosted Instance**  |
+| **One-click instance updates**       | An **Update Self-Hosted Instance** workflow fetches the latest upstream release, fast-forwards your fork, and deploys. Deploy Production's commit SHA input is now optional. (Removed with the 19 December 2026 history restart: [Forks can no longer sync with SAM](/docs/guides/self-hosting/#forks-can-no-longer-sync-with-sam).) | Actions → **Update Self-Hosted Instance**  |
 | **Dated releases to update to**      | Upstream tags the latest successful production deploy daily as `vYYYY.MM.DD`, so "update to a known release" is a real option.                                               | GitHub releases on the upstream repository |
 | **Storage controls in the admin UI** | **Admin → Storage** lists per-project storage telemetry and archive circuit breakers, with a **Close breaker** button that works from a phone.                               | **Admin → Storage**                        |
 | **Errored deployments recover**      | An environment parked in `error` is visible to agent deploy tools again, so a new release can bring it back without manual database surgery.                                 | Deployment environments                    |
@@ -1551,6 +1567,9 @@ loudly rather than doing something surprising — merge manually and use Deploy 
 `target_commit_sha` input is now optional and defaults to your current `main` tip.
 
 See [Self-Hosting → Updating an Existing Self-Hosted Instance](/docs/guides/self-hosting/#updating-an-existing-self-hosted-instance).
+
+> This workflow was removed when SAM's git history restarted on 19 December 2026: see
+> [Forks can no longer sync with SAM](/docs/guides/self-hosting/#forks-can-no-longer-sync-with-sam).
 
 ### Admins get a Storage page
 
