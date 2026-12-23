@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -47,7 +48,7 @@ func isSAMUsageLimitText(message string) bool {
 // apiError429 is the terminal API error prefix the pinned adapters give an HTTP 429.
 func apiError429(message string) bool {
 	text := strings.ToLower(message)
-	// "request rejected (429)" is how claude-agent-acp 0.102.0 words it (sam_usage_limit_live_test.go).
+	// "request rejected (429)" is how claude-agent-acp 0.102.0 through 0.119.0 words it (sam_usage_limit_live_test.go).
 	for _, prefix := range []string{internalAPIErrorPrefix + "429", apiErrorPrefix + "429", internalAPIErrorPrefix + "request rejected (429)", apiErrorPrefix + "request rejected (429)"} {
 		if strings.HasPrefix(text, prefix) {
 			return true
@@ -64,7 +65,10 @@ func isSAMUsageLimitRequestError(err error) bool {
 	if !errors.As(err, &request) || request.Code != -32603 {
 		return false
 	}
-	data, _ := request.Data.(map[string]any)
+	var data map[string]any
+	if json.Unmarshal(request.Data, &data) != nil {
+		data = nil
+	}
 	if data["errorKind"] == "authentication_failed" || data["codexErrorInfo"] == "unauthorized" {
 		return false
 	}

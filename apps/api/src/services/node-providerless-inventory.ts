@@ -1,6 +1,6 @@
 /**
- * Exact-ownership inventory lookup for a VM node that has no recorded provider instance ID, and
- * adoption of the server it finds.
+ * Exact-ownership inventory lookup for a VM node whose create failed before its provider instance
+ * ID reached SAM. Teardown-time adoption lives in `strict-node-providerless-reconcile.ts`.
  *
  * A create can allocate a server and still lose its ID (a timed-out request or read after the
  * POST). Without the ID SAM can neither delete nor confirm the server, so the node used to stay
@@ -19,9 +19,7 @@ import {
   type ProviderRequestContext,
   type VMInstance,
 } from '@simple-agent-manager/providers';
-import { and, sql } from 'drizzle-orm';
 
-import * as schema from '../db/schema';
 import type { Env } from '../env';
 import { log } from '../lib/logger';
 import {
@@ -30,13 +28,7 @@ import {
   resolveEnvironmentLabel,
   resolveInstallationId,
 } from './node-provider-labels';
-import {
-  exactNodeIncarnationPredicate,
-  type NodeDb,
-  NodeIncarnationFenceError,
-  type NodeRow,
-  requireStrictNode,
-} from './strict-node-deletion-shared';
+import type { NodeRow } from './strict-node-deletion-shared';
 
 type InventoryNode = Pick<
   NodeRow,
@@ -126,43 +118,6 @@ export async function findExactProviderlessServer(
 }
 
 /**
- * Record `server` as the provider instance of the exact, still providerless incarnation `node`
- * and clear the providerless block it was held under. Returns the row as it now stands. Throws
- * `NodeIncarnationFenceError` when the row changed, so nothing is recorded for a replaced runtime.
- */
-export async function adoptProviderlessServer(
-  db: NodeDb,
-  node: NodeRow,
-  server: VMInstance
-): Promise<NodeRow> {
-  const result = await db
-    .update(schema.nodes)
-    .set({
-      providerInstanceId: server.id,
-      cleanupBlockedSince: null,
-      cleanupBlockedReason: null,
-      cleanupBlockedAlertedAt: null,
-      updatedAt: new Date().toISOString(),
-    })
-    .where(
-      and(exactNodeIncarnationPredicate(node), sql`${schema.nodes.providerInstanceId} IS NULL`)
-    )
-    .run();
-  if ((result.meta.changes ?? 0) !== 1) {
-    throw new NodeIncarnationFenceError(
-      `Providerless VM adoption lost its incarnation fence: node=${node.id}`
-    );
-  }
-  log.info('node_teardown.providerless_server_adopted', {
-    nodeId: node.id,
-    provider: node.cloudProvider,
-    providerInstanceId: server.id,
-    runtimeIncarnationId: node.runtimeIncarnationId,
-  });
-  return await requireStrictNode(db, node.id, node.userId);
-}
-
-/**
  * Whether a failed `createVM` may have allocated a server whose ID never reached SAM: no HTTP
  * answer (timeout, transport, unreadable body) or a 5xx. A 4xx is the provider refusing the
  * create; `server_error` is a server Nova put in ERROR, which the adapter already deletes.
@@ -177,7 +132,7 @@ function createMayHaveAllocatedUnseen(error: unknown): boolean {
  * After a create that failed without a server ID, look for the server it may have allocated in the
  * exact credential's inventory. Returns the server ID to record on the failed node (so teardown
  * deletes and confirms it by ID), or `null`. Best effort and never throws: an empty or unreadable
- * inventory leaves the node providerless, and teardown (`adoptStrictProviderlessVm`) looks again.
+ * inventory leaves the node providerless, and teardown (`reconcileStrictProviderlessVm`) looks again.
  */
 export async function findServerAfterLostCreate(
   provider: Provider,

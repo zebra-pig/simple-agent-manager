@@ -21,8 +21,8 @@ import (
 //go:embed codex_runtime_installer.sh
 var codexRuntimeInstaller string
 
-const codexRuntimeArchiveSHA = "384d0071527848b68df318c04f2e6e040f2eea67131bbd5b6f66cc58f5bd65bd"
-const codexRuntimeArchiveBytes = 136243963
+const codexRuntimeArchiveSHA = "be83db2b631211f5838d2cee1a855dca1272d2126a2e5cb7352b5f097a5a852c"
+const codexRuntimeArchiveBytes = 153529257
 
 var codexRuntimeHostPattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`)
 
@@ -78,7 +78,7 @@ func (h *SessionHost) verifyCodexRuntime(ctx context.Context, info agentCommandI
 }
 
 func (h *SessionHost) ensureCodexRuntimeInContainer(ctx context.Context, containerID string, info agentCommandInfo) error {
-	dockerPath, err := trustedCodexRuntimeDocker()
+	dockerPath, err := trustedDockerClient()
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func (h *SessionHost) ensureCodexRuntimeInContainer(ctx context.Context, contain
 // Resolve once before execution, then reject a PATH shadow whose bytes or parent
 // directories another user can replace. Execute the resolved absolute path so
 // subsequent PATH changes cannot select a different privileged Docker client.
-func trustedCodexRuntimeDocker() (string, error) {
+func trustedDockerClient() (string, error) {
 	path, err := exec.LookPath("docker")
 	if err != nil {
 		return "", fmt.Errorf("resolve runtime Docker client: %w", err)

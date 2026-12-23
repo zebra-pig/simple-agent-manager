@@ -278,8 +278,10 @@ func TestGetAgentCommandInfoClaudeCode(t *testing.T) {
 func TestGetAgentCommandInfoClaudeCodeRequiresCatalogCapableCli(t *testing.T) {
 	t.Parallel()
 
+	// Claude Opus 5.6 and Sonnet 5.6 require Claude Code 2.1.354 or later
+	// (code.claude.com/docs/en/model-config).
 	info := getAgentCommandInfo("claude-code", "api-key")
-	if !strings.Contains(info.installCmd, "@anthropic-ai/claude-code@2.1.321") {
+	if !strings.Contains(info.installCmd, "@anthropic-ai/claude-code@2.1.354") {
 		t.Fatalf("installCmd=%q, want pinned Claude Code CLI", info.installCmd)
 	}
 	minParts := strings.Split(claudeCodeMinVersion, ".")
@@ -392,8 +394,8 @@ func TestCodexInstalledCheckRequiresExactAdapterAndCLI(t *testing.T) {
 		return cmd.Run()
 	}
 
-	writeVersionCommand("codex-acp", "@agentclientprotocol/codex-acp 2.1.1")
-	writeVersionCommand("codex", "codex-cli 0.160.0")
+	writeVersionCommand("codex-acp", "@agentclientprotocol/codex-acp 2.14.0")
+	writeVersionCommand("codex", "codex-cli 0.177.3")
 	if err := runCheck(); err != nil {
 		t.Fatalf("current Codex adapter and CLI should pass validation: %v", err)
 	}
@@ -403,7 +405,7 @@ func TestCodexInstalledCheckRequiresExactAdapterAndCLI(t *testing.T) {
 		t.Fatal("stale Codex adapter unexpectedly passed validation")
 	}
 
-	writeVersionCommand("codex-acp", "@agentclientprotocol/codex-acp 2.1.1")
+	writeVersionCommand("codex-acp", "@agentclientprotocol/codex-acp 2.14.0")
 	writeVersionCommand("codex", "codex-cli 0.153.2")
 	if err := runCheck(); err == nil {
 		t.Fatal("stale Codex CLI unexpectedly passed validation")
@@ -590,10 +592,22 @@ func TestGetAgentExtraEnvVars_MistralVibe(t *testing.T) {
 	}
 }
 
+func TestGetAgentExtraEnvVars_ClaudeRunsVerifiedCompanionCLI(t *testing.T) {
+	t.Parallel()
+
+	// The installed-check verifies `claude --version`, so the adapter must run
+	// that binary (claude_companion_cli_test.go proves it through the adapter).
+	got := getAgentExtraEnvVars("claude-code")
+	want := []string{"CLAUDE_CODE_EXECUTABLE=claude", "DISABLE_AUTOUPDATER=1"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("getAgentExtraEnvVars(claude-code) = %v, want %v", got, want)
+	}
+}
+
 func TestGetAgentExtraEnvVars_OtherAgents(t *testing.T) {
 	t.Parallel()
 
-	for _, agent := range []string{"claude-code", "openai-codex", "google-gemini", "unknown"} {
+	for _, agent := range []string{"openai-codex", "google-gemini", "unknown"} {
 		if envVars := getAgentExtraEnvVars(agent); len(envVars) != 0 {
 			t.Errorf("getAgentExtraEnvVars(%q) returned %v, want nil", agent, envVars)
 		}

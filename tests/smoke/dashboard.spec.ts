@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { expect, test } from './fixtures';
 import { loginWithToken } from './helpers/auth';
 
 test.describe('Dashboard', () => {
@@ -26,6 +26,6 @@ test.describe('Dashboard', () => {
 
     // Should show either projects or an empty state — not a blank page or error
     const hasContent = await page.locator('body').textContent();
-    expect(hasContent!.length).toBeGreaterThan(50); // More than just a loading spinner
+    expect((hasContent ?? '').length).toBeGreaterThan(50); // More than just a loading spinner
   });
 });

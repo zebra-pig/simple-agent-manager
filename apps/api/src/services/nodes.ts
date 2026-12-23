@@ -31,6 +31,8 @@ export { deleteNodeResourcesStrict } from './strict-node-deletion';
 
 export interface CreateNodeInput {
   userId: string;
+  /** Historical task-created provenance, stamped at insert; never active ownership. */
+  taskProvisioned?: boolean;
   credentialAttributionUserId?: string | null;
   credentialAttributionProjectId?: string | null;
   credentialAttributionSource?: CredentialSource | null;
@@ -52,12 +54,6 @@ export interface CreateNodeInput {
   runtime?: 'vm' | 'cf-container';
   /** Capacity pool/source/candidate audit snapshot for auto-provisioned placement. */
   capacityPlacementSnapshot?: CapacityPlacementSnapshot | null;
-  /**
-   * Node-local proof that a task auto-provisioned this node (`nodes.task_provisioned`). The task
-   * link (`tasks.auto_provisioned_node_id`) alone is lost when a woken conversation clears it, and
-   * the node then left the lifetime, idle-orphan and drain sweeps for good.
-   */
-  taskProvisioned?: boolean;
 }
 
 export interface ProvisionedNode {
@@ -126,6 +122,7 @@ export async function createNodeRecord(env: Env, input: CreateNodeInput): Promis
       credentialAttributionSource: input.credentialAttributionSource ?? 'user',
       name: input.name,
       status: 'creating',
+      taskProvisioned: input.taskProvisioned ?? false,
       vmSize: input.vmSize,
       vmLocation: input.vmLocation,
       cloudProvider: input.cloudProvider ?? null,
@@ -135,7 +132,6 @@ export async function createNodeRecord(env: Env, input: CreateNodeInput): Promis
       nodeMode: input.nodeMode ?? 'shared',
       runtime: input.runtime ?? 'vm',
       runtimeIncarnationId: crypto.randomUUID(),
-      taskProvisioned: input.taskProvisioned ?? false,
       // This newly inserted VM placeholder has never reached a provider. The
       // provisioner's incarnation claim clears this proof before external create.
       // Container allocation follows a separate path without that claim.

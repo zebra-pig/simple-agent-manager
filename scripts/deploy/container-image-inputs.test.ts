@@ -58,12 +58,12 @@ describe('analyzeDockerfile on the real images', () => {
       'https://cli.github.com/packages/githubcli-archive-keyring.gpg',
     ]);
     expect(inputs.npm).toEqual([
-      '@agentclientprotocol/claude-agent-acp@0.102.0',
-      '@agentclientprotocol/codex-acp@2.1.1',
+      '@agentclientprotocol/claude-agent-acp@0.119.0',
+      '@agentclientprotocol/codex-acp@2.14.0',
       '@ampcode/cli@0.0.1790261352-g2ab14a',
-      '@anthropic-ai/claude-code@2.1.321',
+      '@anthropic-ai/claude-code@2.1.354',
       '@google/gemini-cli@0.61.0',
-      '@openai/codex@0.160.0',
+      '@openai/codex@0.177.3',
     ]);
     // No --ignore-scripts on this install: every package's install scripts run.
     expect(inputs.npmScripts).toEqual(inputs.npm);
@@ -93,7 +93,7 @@ describe('analyzeDockerfile on the real images', () => {
       'https://cli.github.com/packages stable main',
       'https://security.ubuntu.com/ubuntu jammy-security main,multiverse,restricted,universe',
     ]);
-    expect(inputs.npm).toEqual(['@anthropic-ai/claude-code@2.1.321', '@openai/codex@0.160.0']);
+    expect(inputs.npm).toEqual(['@anthropic-ai/claude-code@2.1.354', '@openai/codex@0.177.3']);
     expect(inputs.npmScripts).toEqual([]);
     expect(inputs.pypi).toEqual([]);
   });
@@ -263,7 +263,7 @@ describe('composeImageKey', () => {
     ],
     [
       'a transitive npm release',
-      (f: InputFingerprints) => (f.npm['@agentclientprotocol/codex-acp@2.1.1'] = 'new'),
+      (f: InputFingerprints) => (f.npm['@agentclientprotocol/codex-acp@2.14.0'] = 'new'),
     ],
     [
       'a transitive PyPI release',

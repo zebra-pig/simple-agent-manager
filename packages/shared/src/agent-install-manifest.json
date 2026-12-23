@@ -3,22 +3,22 @@
     "agentType": "claude-code",
     "method": "npm",
     "package": "@agentclientprotocol/claude-agent-acp",
-    "version": "0.102.0",
+    "version": "0.119.0",
     "bin": "claude-agent-acp",
     "npmCompanion": {
       "package": "@anthropic-ai/claude-code",
-      "version": "2.1.321"
+      "version": "2.1.354"
     }
   },
   {
     "agentType": "openai-codex",
     "method": "npm",
     "package": "@agentclientprotocol/codex-acp",
-    "version": "2.1.1",
+    "version": "2.14.0",
     "bin": "codex-acp",
     "npmCompanion": {
       "package": "@openai/codex",
-      "version": "0.160.0"
+      "version": "0.177.3"
     }
   },
   {

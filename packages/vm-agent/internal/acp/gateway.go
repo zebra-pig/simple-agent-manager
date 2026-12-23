@@ -23,16 +23,25 @@ const geminiInstallPackage = "@google/gemini-cli@0.61.0"
 const vibeInstallPackage = "mistral-vibe==2.25.8"
 const ampCLIInstallPackage = "@ampcode/cli@0.0.1790261352-g2ab14a"
 
-const claudeACPInstallPackage = "@agentclientprotocol/claude-agent-acp@0.102.0"
-const claudeCodeMinVersion = "2.1.321"
-const claudeCodeInstallPackage = "@anthropic-ai/claude-code@2.1.321"
+const claudeACPAdapterName = "@agentclientprotocol/claude-agent-acp"
+
+// Bumping the Claude ACP pin: steering trusts the adapter's version
+// (unsupportedReason), so rerun the real-adapter tests against the new build
+// before shipping it: SAM_STEER_CLAUDE_ACP=<bin> SAM_STEER_CLAUDE_CODE=claude
+// go test ./internal/acp -run 'TestShippedClaude' (they skip without the binaries).
+const claudeACPInstallPackage = "@agentclientprotocol/claude-agent-acp@0.119.0"
+const claudeCodeMinVersion = "2.1.354"
+const claudeCodeInstallPackage = "@anthropic-ai/claude-code@2.1.354"
+
+// claudeCodeExecutableEnv tells claude-agent-acp which Claude Code binary to run.
+const claudeCodeExecutableEnv = "CLAUDE_CODE_EXECUTABLE"
 const claudeCodeInstallCommand = "npm install -g " + claudeACPInstallPackage + " " + claudeCodeInstallPackage
 
 // Bumping either Codex pin: rerun TestCodexRunsRepositoryHooksWithSAMConfig with the new
 // packages. Repository hooks rely on the adapter trusting the session roots as projects and
 // on Codex honouring the bypass_hook_trust thread override (session_host_agent_config.go).
-const codexACPInstallPackage = "@agentclientprotocol/codex-acp@2.1.1"
-const codexCLIInstallPackage = "@openai/codex@0.160.0"
+const codexACPInstallPackage = "@agentclientprotocol/codex-acp@2.14.0"
+const codexCLIInstallPackage = "@openai/codex@0.177.3"
 const codexACPInstallCommand = "npm install -g " + codexACPInstallPackage + " " + codexCLIInstallPackage
 
 // BootLogReporter sends structured log entries to the control plane.
@@ -565,20 +574,23 @@ func truncate(s string, maxLen int) string {
 
 // applyLineLimit applies Line and Limit parameters to file content for partial reads.
 // Line is 1-based. Returns the selected portion of content.
-func applyLineLimit(content string, line *int, limit *int) string {
+func applyLineLimit(content string, line *int64, limit *int64) string {
 	if line == nil && limit == nil {
 		return content
 	}
 	lines := strings.Split(content, "\n")
 	startLine := 0
 	if line != nil && *line > 1 {
-		startLine = *line - 1
+		if *line > int64(len(lines)) {
+			return ""
+		}
+		startLine = int(*line - 1)
 		if startLine >= len(lines) {
 			return ""
 		}
 		lines = lines[startLine:]
 	}
-	if limit != nil && *limit > 0 && *limit < len(lines) {
+	if limit != nil && *limit > 0 && *limit < int64(len(lines)) {
 		lines = lines[:*limit]
 	}
 	return strings.Join(lines, "\n")
@@ -956,6 +968,7 @@ func agentInstallScript(info agentCommandInfo) string {
 
 // The ACP adapter bundles its own Claude SDK. Checking only the companion CLI
 // accepts obsolete SDKs even after `claude update`; validate both install surfaces.
+// Only the pinned adapter build passes, so an older install is reinstalled.
 func claudeCodeVersionCheckCommand() string {
 	minParts := strings.Split(claudeCodeMinVersion, ".")
 	if len(minParts) != 3 {
@@ -963,7 +976,7 @@ func claudeCodeVersionCheckCommand() string {
 	}
 	return fmt.Sprintf(
 		`[ "$(claude-agent-acp --version 2>/dev/null)" = "%s" ] && command -v claude >/dev/null 2>&1 && version="$(claude --version 2>/dev/null | sed -n 's/.*\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p' | head -n 1)" && set -- $version && [ "$#" -eq 3 ] && { [ "$1" -gt %s ] || { [ "$1" -eq %s ] && { [ "$2" -gt %s ] || { [ "$2" -eq %s ] && [ "$3" -ge %s ]; }; }; }; }`,
-		strings.TrimPrefix(claudeACPInstallPackage, "@agentclientprotocol/claude-agent-acp@"),
+		strings.TrimPrefix(claudeACPInstallPackage, claudeACPAdapterName+"@"),
 		minParts[0],
 		minParts[0],
 		minParts[1],
@@ -1182,6 +1195,15 @@ func getModelEnvVar(agentType string) string {
 // specific agent types. These are always injected regardless of user settings.
 func getAgentExtraEnvVars(agentType string) []string {
 	switch agentType {
+	case "claude-code":
+		// Run the companion Claude Code CLI that claudeCodeVersionCheckCommand
+		// verifies (claudeCodeInstallPackage), not the copy bundled in the ACP
+		// adapter's Agent SDK, which trails new Claude Code releases. New models
+		// name a minimum Claude Code version; the bundled copy once ran a model
+		// the checked CLI supported and failed every turn. The adapter resolves
+		// the name through PATH, where the installed-check found it. Updates stay
+		// off so the running CLI is the pinned one the check accepted.
+		return []string{claudeCodeExecutableEnv + "=claude", "DISABLE_AUTOUPDATER=1"}
 	case "mistral-vibe":
 		// vibe-acp v2.4.2 sends empty client_name and client_version in API
 		// request metadata when running in ACP (headless) mode. Mistral's API

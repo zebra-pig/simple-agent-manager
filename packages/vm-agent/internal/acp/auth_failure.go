@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -28,8 +29,8 @@ func ClassifyPromptError(err error) string {
 		if requestError.Code != -32603 {
 			return ""
 		}
-		data, ok := requestError.Data.(map[string]any)
-		if !ok {
+		var data map[string]any
+		if json.Unmarshal(requestError.Data, &data) != nil {
 			return ""
 		}
 		// codex-acp 1.13.1 attaches codexErrorInfo to terminal turn
@@ -38,7 +39,7 @@ func ClassifyPromptError(err error) string {
 		if codexErrorInfo, ok := data["codexErrorInfo"].(string); ok && codexErrorInfo == "unauthorized" {
 			return "model_provider_credential_rejected"
 		}
-		// claude-agent-acp 0.81.2+ (verified through 0.102.0) attaches this categorical field to
+		// claude-agent-acp 0.81.2+ (verified through 0.119.0) attaches this categorical field to
 		// RequestError.internalError. Other data is untrusted wrapper metadata.
 		switch data["errorKind"] {
 		case "authentication_failed":

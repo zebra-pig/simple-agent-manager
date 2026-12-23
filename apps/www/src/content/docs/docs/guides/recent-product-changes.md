@@ -5,7 +5,178 @@ description: User-facing SAM changes from the latest development cycles, with pr
 
 This page summarizes recent changes that affect how people use SAM. Use it as a quick orientation when returning to the product after a week away, then follow the linked guides for the full workflow.
 
-## This cycle: 17 November – 1 December 2026
+## This cycle: 15 – 22 December 2026
+
+### Model changes
+
+- **Claude Opus 5.6 and Claude Sonnet 5.6.** Anthropic's newest Opus and Sonnet (1M-token context)
+  are selectable for Claude Code in an agent profile and through the SAM AI proxy. Sessions that
+  start after the update run Claude Code 2.1.354, which both models need. No profile's model
+  changes by itself. Opus 5.6 needs an Anthropic organization with 30-day data retention.
+  → [Choosing a model](/docs/guides/agents/#choosing-a-model)
+- **Claude Code under SAM-managed AI** now defaults to Claude Sonnet 5.6 (was Sonnet 5) when a
+  profile names no model. → [AI Provider Modes](/docs/guides/agents/#ai-provider-modes)
+- **Live steering on Claude Code** now uses the stock Claude ACP adapter, which delivers your
+  message between tool calls without cancelling queued work, the same behaviour SAM previously
+  patched in.
+  → [Sending a message while the agent works](/docs/guides/chat-features/#sending-a-message-while-the-agent-works)
+
+## Previous cycle: 8 – 15 December 2026
+
+### For everyone
+
+- **Stop a chat from its workspace, then carry on.** On a workspace's own page, the chat's row
+  in **Sessions** has a working stop button again (it used to answer "Agent session not found").
+  Closing the chat's tab stops it too. A chat whose agent isn't running shows its state instead,
+  such as **stopped** or **sleeping**, with no stop button. Type your next message as usual: SAM restarts the same agent, with its conversation
+  and files, and then sends it. If the agent can't be restarted, nothing is sent and your message
+  stays in the box with the reason.
+  → [Agent chat in a workspace](/docs/guides/creating-workspaces/#agent-chat-in-a-workspace)
+- **Sleep says why it didn't.** When you select **Sleep** and it can't finish right now, the chat
+  tells you why instead of a generic error: for example, another sleep is already running, the
+  snapshot is still saving, or the files are over the snapshot size limit.
+  → [Sleep didn't finish](/docs/guides/session-troubleshooting/#sleep-didnt-finish)
+- **Chats sleep cleanly more often.** A link a browser leaves in the home directory (Chromium and
+  Playwright create one) no longer stops a chat from saving a complete snapshot, and a large home
+  directory no longer times out while it uploads. Both used to leave chats awake until SAM put them
+  to sleep without their files.
+  → [SAM could not save a complete snapshot](/docs/guides/session-troubleshooting/#sam-could-not-save-a-complete-snapshot)
+- **An Inbox reply that doesn't reach the agent comes back.** A reply still waiting to be delivered
+  after two minutes returns to **Needs you** as **Reply not yet delivered**, so you know to
+  check the chat. Text replies to a working agent join its current turn.
+  → [Reply to an item](/docs/guides/inbox/#reply-to-an-item)
+- **Deleted projects stay deleted.** A project you deleted could come back a few minutes later
+  under the same name, holding its old workspaces. It no longer does, and it leaves the sidebar and
+  the dashboard as soon as you delete it.
+- **An Instant chat whose agent fails to start no longer keeps its container running.** If the
+  agent refuses its first start, for example because its credential expired, the task shows as
+  failed, and SAM saves the workspace's files and releases the container. Fix the credential, then
+  send a message: the chat wakes with its files and a fresh agent.
+  → [Instant sessions](/docs/guides/instant-sessions/#starting-a-chat-is-durable)
+- **Pausing an app deployment finishes in more cases.** **Pause** works after a first deploy that
+  failed, and pausing on Google Cloud waits for the server to be deleted instead of ending in an
+  error. Deleting a node releases only that server's disks, so the environment's saved volumes
+  attach again when you **Start** it.
+  → [Stop and start lifecycle](/docs/guides/app-deployments/#stop-and-start-lifecycle)
+- **Agents' Library uploads are no longer refused** with "Another Library transfer is in progress"
+  when nothing else is transferring.
+
+### Model changes
+
+- **Codex** adds GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol, on an upgraded Codex runtime. No
+  profile's model changes by itself; pick one in the profile to use it. The same three models are
+  also available through SAM's own AI proxy, for profiles that use SAM-managed AI.
+  → [AI Agents](/docs/guides/agents/)
+- **OpenCode** adds GPT-6.3 Astra, Muse Ember 1.1 Free (also on OpenCode Go), DeepSeek V4.1 Flash
+  Ultra Fast, Flint 1.1 Free, Amazon Ergo 1.0 and Qwen3.8 Omni Flash. It drops Claude Sonnet 4.5,
+  Flint 40B Free, Tinsel Alpha Free and Seaglass Alpha Free: check any profile that names one of
+  these.
+
+### For self-hosters & admins
+
+**Releases are back.** A release is now the newest commit on `main` whose full test run passed,
+tagged once a day, so it no longer depends on SAM's own production deploy succeeding (which had
+held releases at v2026.11.24 for two weeks). What each one brings:
+
+- **v2026.12.12**: everything listed after v2026.11.24 in the two cycles below, plus, from this
+  cycle: Stop and carry on from a workspace, Sleep's reasons, cleaner sleeps, Inbox replies that
+  come back, deleted projects staying deleted, Instant start failures, app deployment pauses,
+  Library uploads, the Codex models, debugging-agent traces and the GitHub rate-limit fix. For the
+  installation service: it updates itself, keeps its own copy of SAM's code, and has **Agent
+  access** and **Staging mode** (all below). It is also the first release that can
+  [take over a SAM deployed some other way](/docs/guides/installer/#move-an-existing-sam-to-the-installer).
+- **v2026.12.13**: the installation service can create its own copy of SAM's code. On v2026.12.12
+  the page says **Internal repo unavailable** with an HTTP 413 error, because Cloudflare's import
+  refused a repository that large; from v2026.12.13 the service fills the copy itself, in pushes.
+- **v2026.12.14**: the update check reads GitHub reliably, a **GitHub read token**, Workers Logs on
+  the service, and takeovers that no longer stop on unused Pages build settings.
+- **v2026.12.14.1**: VM agent builds identified by their content (see below), the OpenCode model
+  refresh.
+
+What changed in the installer's installation service, the page in your Cloudflare account where
+you update SAM:
+
+- **It updates itself.** After each successful install, update or takeover, the service replaces
+  its own code with the version that ships with the SAM it just deployed. If that fails, your SAM
+  is still deployed and the page says so. A service created before about 11 December 2026 does
+  not have this yet, so updating SAM leaves it as it is.
+  → [The service updates itself](/docs/guides/installer/#the-service-updates-itself)
+- **Check for an update works when GitHub is busy.** The check no longer uses GitHub's anonymous
+  API for the latest release, retries when GitHub rate limits it, and names the read that failed.
+  If GitHub keeps refusing, add a read-only **GitHub read token** on the service page.
+  → [How the update check reads GitHub](/docs/guides/installer/#how-the-update-check-reads-github)
+- **It keeps its own copy of SAM's code** where your Cloudflare account has Artifacts, synced daily
+  from GitHub, and builds from it. Without Artifacts, builds use GitHub as before.
+  → [The installation's own copy of SAM's code](/docs/guides/installer/#the-installations-own-copy-of-sams-code)
+- **SAM agents can deploy to it, if you let them.** Under **Agent access**, trust the projects
+  whose agents may push code, deploy a commit and follow the build, using their workload identity.
+  It is off until you turn it on, and only you can. **Staging mode** lets trusted agents deploy
+  their own branches, for test installations only.
+  → [Let SAM agents use the installation service](/docs/guides/installer/#let-sam-agents-use-the-installation-service)
+
+Also for self-hosters and admins:
+
+- **Expect your machines to be replaced once when you update to v2026.12.14.1.** A machine takes
+  new work only while it runs the VM agent build your SAM expects, and that build is now named by
+  a hash of the agent's own source. The first update to v2026.12.14.1 or later therefore counts as
+  an agent change: busy machines finish their work, idle ones are shut down, and new work starts
+  on fresh machines. After that, only updates that really change the VM agent do this. The node
+  page no longer shows the agent's build date.
+  → [When a machine can be shared](/docs/guides/compute-pools/#when-a-machine-can-be-shared)
+- **The Deploy Staging workflow is gone.** SAM's own staging installations now deploy through their
+  installation services. A staging environment of your own still deploys with `pnpm deploy:staging`.
+  → [Local development](/docs/guides/local-development/)
+- **Every debugging-agent run keeps a full, redacted trace**, successful or failed, for
+  `operations.debugAgentTraceRetentionDays` (180 days by default). A superadmin reads them through
+  `GET /api/admin/observability/debug-agent-traces`; there is no page for them yet.
+  → [Full run traces](/docs/guides/reporting-issues/#full-run-traces)
+- **GitHub sign-in rate limits no longer snowball.** When GitHub rate limits refreshing a user's
+  GitHub token, SAM waits for the time GitHub asks instead of retrying every queued lookup.
+
+## Earlier: 1 – 8 December 2026
+
+### For everyone
+
+- **Steer Claude Code again.** While Claude Code works, your message joins its turn by default,
+  arriving between tool calls. It no longer cancels the commands Claude Code had queued, so the
+  agent is no longer told you asked it to stop. Inbox replies reach a working Claude Code agent the
+  same way. Use the stop button when you want it to stop.
+  → [Sending a message while the agent works](/docs/guides/chat-features/#sending-a-message-while-the-agent-works)
+- **Clear out your Inbox in a few taps.** The Inbox page has a search box and filters for
+  project, type, what the agent is doing, and age, each showing how many items it would leave.
+  You can group the list by project, type or chat. Select items (click their icons on a desktop,
+  **Select** on a phone), a whole group, **Select all** that match, or a **Quick cleanup** such as
+  **Results from finished agents**. **Archive N** then clears them with one **Undo**. Archiving
+  still tells no agent anything, and permission, secret and approval requests are left out unless
+  you tick **Also archive**.
+  → [Clear many at once](/docs/guides/inbox/#clear-many-at-once)
+- **See when an item was filed.** An open Inbox item's top line now ends with how long ago it was
+  filed, such as **3h ago**; on a desktop, point at it for the exact date and time.
+  → [Answer an item](/docs/guides/inbox/#answer-an-item)
+- **Moving an MCP server to a new address asks for its secrets again.** When you edit an MCP
+  server and change its URL's scheme, host or port, re-enter the bearer token and every header
+  value you want to keep, or remove that authentication: SAM refuses an edit that would send a
+  saved secret to a different server. Changing only the path keeps saved secrets.
+  → [MCP servers](/docs/guides/mcp-servers/)
+
+### For self-hosters & admins
+
+There was no new release this cycle. Everything here, like the items listed after v2026.11.24
+below, arrived in v2026.12.12.
+
+- **Deploys no longer fail when your zone blocks GitHub's runners.** **Deploy Production** now ends
+  with **Verify deployed commit**: it reads the API Worker's newest deployment from Cloudflare's
+  account API and checks it is the commit you deployed, then tries `/health` as a best effort. A
+  runner that gets a `403` challenge from your Cloudflare security rules no longer fails a
+  deploy that worked. Deploys to other environments, such as staging, still run the stricter
+  **Health Check** afterwards.
+  → [Final check](/docs/guides/self-hosting/#final-check)
+- **Reminder: API Worker traces drop to 10% sampling** once you update (merged 3 December and
+  listed under the previous cycle). Logs stay at 100%, and a rate you set in
+  `apps/api/wrangler.toml` still wins.
+  → [API Worker tracing](/docs/guides/self-hosting/#api-worker-tracing)
+
+## Earlier: 17 November – 1 December 2026
 
 ### For everyone
 
@@ -86,7 +257,7 @@ Which release brought what, if you update a self-hosted instance:
 - **v2026.11.23**: the agent model refresh, release of deployment servers deleted at the provider,
   DNS cleanup for released deployment nodes, xterm 6.
 - **v2026.11.24**: project chats check access before streaming.
-- **After v2026.11.24** (not in a release when this was written): installer takeover of an existing
+- **v2026.12.12** (the next release after v2026.11.24): installer takeover of an existing
   SAM, installation keys kept only in the API Worker, the AI spending ceiling on AI Gateway
   installations, **AI usage limit reached**, API Worker traces at 10% sampling.
 
@@ -165,7 +336,7 @@ Also for admins:
 - **Mistral Vibe** adds DeepSeek V4.1 Flash 1017 (Preview); **Gemini CLI** adds Gemini 4 Neon.
 - **Codex** keeps its current choices until its runtime supports GPT-6.2.
 
-## Previous cycle: 10 – 17 November 2026
+## Earlier: 10 – 17 November 2026
 
 ### For everyone
 
@@ -332,8 +503,8 @@ Nothing needs doing when you update: every new permission and setting above is o
   → [Usage limits](/docs/guides/agents/#usage-limits)
 - **Change the model or effort for one chat** under **Chat options** (the sliders button by **To**),
   without editing the profile. → [Choosing a profile for a new chat](/docs/guides/agents/#choosing-a-profile-for-a-new-chat)
-- **Steer a busy agent.** While Claude Code, Codex or OpenCode works, your message tries to join its
-  current turn by default; tap the **Steer** chip to **Queue** it for after the turn instead. A
+- **Steer a busy agent.** While Claude Code, supported Codex or SAM OpenCode builds work on an updated host, your message tries to join their
+  current turn by default; Claude Code receives it between tool calls without cancelling any. Tap the **Steer** chip to **Queue** it for after the turn instead. A
   message with files always queues, and if the agent can't take it mid-turn it is sent next; the
   label under the message says which happened.
   → [Sending a message while the agent works](/docs/guides/chat-features/#sending-a-message-while-the-agent-works)
@@ -688,7 +859,7 @@ failing come in v2026.10.20.
 - **Plan to update forward, not roll back.** Once v2026.10.18 or later has deployed, deploying an
   older release fails with "Deployed Durable Object migration tag "v22" is not present…". If a
   release misbehaves, update to a newer one.
-  → [Update forward, not back](/docs/guides/self-hosting/#option-a-update-self-hosted-instance-workflow)
+  → [Update forward, not back](/docs/guides/self-hosting/#update-forward-not-back)
 - **Admin → Settings** (from v2026.10.17) lets superadmins change sign-in providers, Connector
   limits, trials, and background jobs without redeploying, and collaboration limits from
   v2026.10.20. A value saved
@@ -1276,7 +1447,7 @@ If a model you want isn't in the list yet, type its ID — see
 
 | Change                               | What it enables                                                                                                                                                              | Where to configure it                      |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| **One-click instance updates**       | An **Update Self-Hosted Instance** workflow fetches the latest upstream release, fast-forwards your fork, and deploys. Deploy Production's commit SHA input is now optional. | Actions → **Update Self-Hosted Instance**  |
+| **One-click instance updates**       | An **Update Self-Hosted Instance** workflow fetches the latest upstream release, fast-forwards your fork, and deploys. Deploy Production's commit SHA input is now optional. (Removed with the 19 December 2026 history restart: [Forks can no longer sync with SAM](/docs/guides/self-hosting/#forks-can-no-longer-sync-with-sam).) | Actions → **Update Self-Hosted Instance**  |
 | **Dated releases to update to**      | Upstream tags the latest successful production deploy daily as `vYYYY.MM.DD`, so "update to a known release" is a real option.                                               | GitHub releases on the upstream repository |
 | **Storage controls in the admin UI** | **Admin → Storage** lists per-project storage telemetry and archive circuit breakers, with a **Close breaker** button that works from a phone.                               | **Admin → Storage**                        |
 | **Errored deployments recover**      | An environment parked in `error` is visible to agent deploy tools again, so a new release can bring it back without manual database surgery.                                 | Deployment environments                    |
@@ -1390,12 +1561,15 @@ pasting it into Deploy Production — a step that was easy to get wrong and impo
 
 Run **Actions → Update Self-Hosted Instance** instead. Leave `release` as `latest` (or name a
 `vYYYY.MM.DD` tag), and the workflow fast-forwards your fork's `main` to that release and triggers
-the production deploy. Upstream now tags the latest successful production deployment daily, so
+the production deploy. Upstream now tags the newest green `main` commit daily, so
 those release tags exist to point at. If your fork carries local commits the fast-forward fails
 loudly rather than doing something surprising — merge manually and use Deploy Production, whose
 `target_commit_sha` input is now optional and defaults to your current `main` tip.
 
 See [Self-Hosting → Updating an Existing Self-Hosted Instance](/docs/guides/self-hosting/#updating-an-existing-self-hosted-instance).
+
+> This workflow was removed when SAM's git history restarted on 19 December 2026: see
+> [Forks can no longer sync with SAM](/docs/guides/self-hosting/#forks-can-no-longer-sync-with-sam).
 
 ### Admins get a Storage page
 

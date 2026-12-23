@@ -8,9 +8,9 @@ SAM uses a **Cloudflare-first development approach**. Local development has sign
 ## Recommended Workflow
 
 1. **Make changes locally** — edit code, run lint and typecheck
-2. **Deploy to staging** — via the "Deploy Staging" GitHub Actions workflow or `pnpm deploy:staging`
+2. **Deploy to staging** — SAM's own staging installations deploy through their installation services (`scripts/deploy/staging-service.mjs`); a staging of your own deploys with `pnpm deploy:staging`
 3. **Test on Cloudflare** — real D1, KV, Workers, DNS
-4. **Merge to main** — in the canonical repository, successful `main` CI triggers production deployment; in self-host forks, run **Deploy Production** manually with the exact synced commit SHA when you want to update the instance
+4. **Merge to main** — this does not deploy anything: every installation, SAM's own production included, updates to a daily release from its installation service (see [Updating an Existing Self-Hosted Instance](/docs/guides/self-hosting/#updating-an-existing-self-hosted-instance))
 
 ## What Works Locally
 
@@ -24,6 +24,8 @@ This starts:
 
 - **API** at `http://localhost:8787` (Wrangler with Miniflare)
 - **Web UI** at `http://localhost:5173` (Vite dev server)
+
+Keep the web UI on port 5173. The local API accepts uploads, transcription, agent answers and secret requests only from that exact origin (`localhost` or `127.0.0.1`), so if Vite falls back to another port because 5173 is busy, those requests are refused with 403.
 
 ### Limitations
 
@@ -42,7 +44,7 @@ node --version   # v22.23.4+ (Node 22 LTS) or v24.x or higher
 pnpm --version   # 9.x or higher
 ```
 
-Go 1.26.11+ is needed if you're working on the VM Agent (`packages/vm-agent/`) or CLI (`packages/cli/`).
+Go 1.26.12+ is needed if you're working on the VM Agent (`packages/vm-agent/`) or CLI (`packages/cli/`).
 
 ## Setup
 
@@ -131,10 +133,11 @@ packages/
 For real testing, deploy to a staging environment:
 
 ```bash
-# Via GitHub Actions (recommended)
-# Trigger the "Deploy Staging" workflow
+# SAM's own staging installations: through each installation's service
+# (reserve, deploy, smoke, release; see the staging rule in .claude/rules/13-staging-verification.md)
+node scripts/deploy/staging-service.mjs status staging
 
-# Or via CLI
+# A staging of your own, via CLI
 pnpm deploy:staging
 ```
 

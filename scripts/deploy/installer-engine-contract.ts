@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { renameSync, writeFileSync } from 'node:fs';
 
+import { containerBuildFailureSummary } from './installer-build-failure-summary.js';
 // @ts-expect-error Existing shared JavaScript validators have no declaration file.
 import * as resourceNames from './workflow-resource-names.mjs';
 const { stackNameForEnvironment, validateBaseDomain, validateResourcePrefix, validateBucketName } =
@@ -31,6 +32,12 @@ interface EngineConfigBase {
   healthAttempts?: number;
   healthIntervalMs?: number;
   cloudflareApiUrl?: string;
+  /**
+   * Set (always true) by an installation service in staging mode (apps/installer/src/service/
+   * staging-mode.ts). A takeover then accepts a database ahead of the source (refuseRollback).
+   * Migration safety gates for destructive SQL run either way. Absent means production.
+   */
+  stagingMode?: true;
 }
 export type InstallerEngineConfig = EngineConfigBase &
   (
@@ -214,6 +221,11 @@ function validateRunnerProfile(c: InstallerEngineConfig): void {
   validateLegacyCiSettings(c);
   validateAdoption(c);
   if (
+    (c as { stagingMode?: unknown }).stagingMode !== undefined &&
+    ((c as { stagingMode?: unknown }).stagingMode !== true || c.profile === 'legacy-ci')
+  )
+    throw new Error('Invalid staging mode');
+  if (
     c.profile !== 'legacy-ci' &&
     (!c.workersDev ||
       !['create', 'preserve'].includes(c.workersDev.action) ||
@@ -330,7 +342,7 @@ export function failureTail(
   ]
     .filter((value) => value.length >= 8)
     .sort((a, b) => b.length - a.length);
-  return text
+  const tail = text
     .split('\n')
     .filter((line) => line.trim())
     .slice(-FAILURE_TAIL_LINES)
@@ -339,6 +351,9 @@ export function failureTail(
       for (const value of secrets) scrubbed = scrubbed.split(value).join('[redacted]');
       return scrubbed.slice(0, FAILURE_TAIL_LINE_CHARS);
     });
+  const diagnostic = containerBuildFailureSummary(text);
+  // Reserve one existing slot; the caller's timeout/capture-stop marker is unchanged.
+  return diagnostic ? [...tail.slice(-(FAILURE_TAIL_LINES - 1)), diagnostic] : tail;
 }
 
 export const processRunner: EngineRunner = {

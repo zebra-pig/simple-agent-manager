@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { maintenanceServiceSource } from '../src/maintenance-service.generated';
 import { provision } from '../src/provision';
 import { digest } from '../src/security';
 import wrangler from '../wrangler.json';
@@ -87,6 +88,7 @@ describe('bootstrap upload under bootstrap consent scopes', () => {
     )?.[1]?.body as FormData;
     const metadata = JSON.parse(await (upload.get('metadata') as Blob).text());
     expect(metadata.containers).toBeUndefined();
+    expect(metadata.observability).toEqual({ enabled: true, head_sampling_rate: 1 });
     expect(fetch.mock.calls.some(([url]) => url.includes('/containers/'))).toBe(false);
   });
   it('control: the former Workers Editor consent cannot create the service', async () => {
@@ -119,6 +121,8 @@ describe('owner-account service provisioning', () => {
     )?.[1]?.body as FormData;
     const metadata = JSON.parse(await (upload.get('metadata') as Blob).text());
     expect(metadata.containers).toEqual([{ class_name: 'InstallationBuilder' }]);
+    // Workers Logs from the first upload: failed source reads are visible from day one.
+    expect(metadata.observability).toEqual({ enabled: true, head_sampling_rate: 1 });
     expect(metadata.migrations.new_sqlite_classes).toEqual([
       'MaintenanceCoordinator',
       'InstallationBuilder',
@@ -129,7 +133,9 @@ describe('owner-account service provisioning', () => {
     expect(value('CF_API_TOKEN')).toMatchObject({ type: 'secret_text', text: 'deploy-private' });
     expect(value('CF_RUNTIME_API_TOKEN').text).toBe('runtime-private');
     expect(JSON.stringify(metadata)).not.toContain('bootstrap-private');
-    expect(await (upload.get('worker.js') as Blob).text()).toContain('class InstallationBuilder');
+    // The upload is exactly the bundled service module (tests/service-bundle.test.ts).
+    expect(await (upload.get('worker.js') as Blob).text()).toBe(maintenanceServiceSource);
+    expect(metadata.main_module).toBe('worker.js');
     const app = fetch.mock.calls.find(
       ([url, init]) => url.endsWith('/containers/applications') && init?.method === 'POST'
     );

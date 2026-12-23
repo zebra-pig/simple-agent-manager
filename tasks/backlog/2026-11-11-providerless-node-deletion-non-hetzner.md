@@ -28,11 +28,20 @@ tunnel and `{nodeId}.vm` CNAME stay journaled as live.
       "attest removal" action in the node UI, instead of a bare 409.
 - [ ] A test per provider for: absent, present, and inventory-incomplete (stays refused).
 
+## GCP exact-name slice (2026-12-01)
+
+GCP exact unique name/zone recovery is implemented in
+`tasks/active/2026-12-01-gcp-providerless-exact-name-recovery.md`, with pinned-credential
+ownership checks and real-SQL cleanup tests. Other adapters use IDs/UUIDs to GET a VM;
+their display name/hostname is not a unique zonal resource key that an exact GET can
+address. They retain fail-closed inventory/attestation behavior. Residual non-GCP
+attest UX and per-provider matrix remain open, so this broader task is not archived.
+
 ## Reconciliation (2026-12-19, providerless adoption fix)
 
 Partly shipped. The non-Hetzner refusal no longer runs before the inventory is read: on every
 provider, a server in the exact credential's inventory that carries the node's exact ownership labels
-has its ID recorded and is deleted by ID (`adoptStrictProviderlessVm()`,
+has its ID recorded and is deleted by ID (`reconcileStrictProviderlessVm()`,
 `apps/api/src/services/node-providerless-inventory.ts`). An empty inventory still blocks as
 `teardown_allocation_unresolved`, and the owner (or superadmins, for SAM capacity) now gets a
 notification linking to the attest action (`notifyNodeTeardownBlocked()`). Still open: a GCP

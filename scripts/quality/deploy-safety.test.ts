@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -9,17 +10,17 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
 
 import { describe, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
 
+import { validatePulumiOutputs } from '../deploy/sync-wrangler-config.js';
 import {
   normalizeSha,
   selectSuccessfulCiRun,
   validateEmergencyOverrideReason,
   validateProductionDispatch,
 } from '../deploy/validate-production-dispatch.js';
-import { validatePulumiOutputs } from '../deploy/sync-wrangler-config.js';
 import {
   namedStepRun,
   parsedWorkflow,
@@ -61,22 +62,6 @@ function stubGithub(mainSha: string, workflowRuns: unknown[]): void {
 
 function repoFile(path: string): string {
   return readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
-}
-
-function workflowJobIfExpression(contents: string, jobKey: string): string {
-  const jobMatch = contents.match(
-    new RegExp(`\\n  ${jobKey}:\\n([\\s\\S]*?)(?=\\n  [a-zA-Z0-9_-]+:|\\n\\S|$)`)
-  );
-  if (!jobMatch) throw new Error(`Workflow job not found: ${jobKey}`);
-
-  const ifMatch = jobMatch[1].match(/^    if: >-\n((?:      .+\n?)+)/m);
-  if (!ifMatch) throw new Error(`Workflow job has no folded if expression: ${jobKey}`);
-
-  return ifMatch[1]
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(' ');
 }
 
 describe('production deployment safety gate', () => {
@@ -132,6 +117,52 @@ describe('production deployment safety gate', () => {
     ).resolves.toEqual({ sha: greenSha, ciVerified: true, emergencyOverride: false });
     expect(actionsPage).toBe(2);
   });
+
+  it('fails closed when CI pagination points outside the GitHub API', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/git/ref/heads/main')) {
+          return Response.json({ object: { sha: greenSha } });
+        }
+        if (url.includes('/actions/workflows/ci.yml/runs')) {
+          return Response.json(
+            { workflow_runs: [] },
+            { headers: { Link: '<https://attacker.test/runs?page=2>; rel="next"' } }
+          );
+        }
+        return new Response('unexpected test URL', { status: 500 });
+      })
+    );
+
+    await expect(
+      validateProductionDispatch({
+        githubEventName: 'workflow_dispatch',
+        githubRepository: repository,
+        githubToken: 'ghs_fake_token_value_for_test_only',
+        targetCommitSha: greenSha,
+        canonicalRepository: repository,
+      })
+    ).rejects.toThrow(/untrusted next-page URL.*failed closed/);
+  });
+
+  it.each(['workflow_run', 'push', 'schedule', undefined])(
+    'refuses to gate a %s event: production deploys only on a manual dispatch',
+    async (githubEventName) => {
+      stubGithub(greenSha, [trustedCiRun(greenSha)]);
+
+      await expect(
+        validateProductionDispatch({
+          githubEventName,
+          githubRepository: repository,
+          githubToken: 'ghs_fake_token_value_for_test_only',
+          targetCommitSha: greenSha,
+          canonicalRepository: repository,
+        })
+      ).rejects.toThrow(/only for manual workflow_dispatch runs/);
+    }
+  );
 
   it('rejects a wrong or unverified SHA before deployment mutation', async () => {
     stubGithub(redSha, [trustedCiRun(greenSha, 456)]);
@@ -298,52 +329,41 @@ describe('deployment workflow safety wiring', () => {
     expect(deploy).toContain(
       'PRODUCTION_DEPLOY_OVERRIDE_REASON_MIN_LENGTH: ${{ vars.PRODUCTION_DEPLOY_OVERRIDE_REASON_MIN_LENGTH }}'
     );
-    expect(deploy).toContain("needs.validate-manual-dispatch.result == 'success'");
-    expect(deploy).toContain(
-      "target_commit_sha: ${{ github.event_name == 'workflow_dispatch' && needs.validate-manual-dispatch.outputs.deploy_sha || needs.validate-automatic-dispatch.outputs.deploy_sha }}"
-    );
-    const markerIf = workflowJobIfExpression(deploy, 'mark-production-deployment');
 
-    expect(deploy).toContain('Record successful production deployment');
-    expect(markerIf).toContain('always() &&');
-    expect(markerIf).toContain("needs.deploy.result == 'success'");
-    expect(markerIf).toContain('inputs.dry_run != true');
-    expect(deploy).toContain('"workflow": "deploy.yml"');
-    expect(deploy).toContain('"dry_run": false');
+    // No always() or other status function: when validation fails or is skipped (a non-main
+    // ref), the deploy is skipped too. An empty deploy_sha must also skip it, because
+    // deploy-reusable.yml would otherwise fall back to github.sha.
+    const jobs = parse(deploy).jobs as Record<
+      string,
+      { if?: string; needs?: string[]; with?: Record<string, unknown> }
+    >;
+    expect(jobs.deploy.needs).toEqual(['validate-manual-dispatch']);
+    expect(jobs.deploy.if).toBe("${{ needs.validate-manual-dispatch.outputs.deploy_sha != '' }}");
+    expect(jobs.deploy.if).not.toMatch(/always\(\)|failure\(\)|cancelled\(\)/);
+    expect(jobs.deploy.with?.target_commit_sha).toBe(
+      '${{ needs.validate-manual-dispatch.outputs.deploy_sha }}'
+    );
+    expect(jobs['validate-manual-dispatch'].if).toBe(
+      "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}"
+    );
   });
 
-  it('preserves successful automatic deployment path from workflow_run CI success', () => {
+  it('never deploys production on its own: manual dispatch is the only trigger', () => {
+    // Production updates through its installation service; a second, automatic deployer
+    // would race it on production's Pulumi state.
     const deploy = workflow('deploy.yml');
+    const parsed = parse(deploy) as { on: Record<string, unknown>; jobs: Record<string, unknown> };
 
-    expect(deploy).toContain("'deploy-production'");
-    expect(deploy).toContain("format('deploy-production-noop-{0}', github.run_id)");
-    expect(deploy).toContain("github.event_name == 'workflow_run'");
-    expect(deploy).toContain("github.event.workflow_run.conclusion == 'success'");
-    expect(deploy).toContain("github.event.workflow_run.event == 'push'");
-    expect(deploy).toContain("github.event.workflow_run.head_branch == 'main'");
-    expect(deploy).toContain(
-      'github.event.workflow_run.head_repository.full_name == github.repository'
+    expect(Object.keys(parsed.on)).toEqual(['workflow_dispatch']);
+    expect(deploy).not.toMatch(/workflow_run|TRIGGERING_COMMIT_SHA/);
+    expect(Object.keys(parsed.jobs).sort()).toEqual(['deploy', 'validate-manual-dispatch']);
+
+    const group = parsedWorkflow('deploy.yml').concurrency?.group ?? '';
+    expect(group).toContain(
+      "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') &&"
     );
-    expect(deploy).toContain('TRIGGERING_COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}');
-    expect(deploy).not.toContain('TARGET_COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}');
-    expect(deploy).toContain('Validate automatic production target');
-    expect(deploy).toContain('ref: refs/heads/main');
-    expect(deploy).toContain('Select current main tip after deployment queue');
-
-    // The gate may select nothing (tip CI not green yet, or already deployed). The deploy
-    // job must then be skipped, because deploy-reusable.yml falls back to github.sha.
-    const deployIf = workflowJobIfExpression(deploy, 'deploy');
-    expect(deployIf).toContain("needs.validate-automatic-dispatch.result == 'success' &&");
-    expect(deployIf).toContain("needs.validate-automatic-dispatch.outputs.deploy_sha != ''");
-
-    const autoJob = parsedWorkflow('deploy.yml').jobs?.['validate-automatic-dispatch'] as
-      | { permissions?: unknown }
-      | undefined;
-    expect(autoJob?.permissions).toEqual({
-      contents: 'read',
-      actions: 'read',
-      deployments: 'read',
-    });
+    expect(group).toContain("'deploy-production'");
+    expect(group).toContain("format('deploy-production-noop-{0}', github.run_id)");
   });
 
   it('checks out the verified deploy SHA in the reusable workflow', () => {
@@ -358,7 +378,8 @@ describe('deployment workflow safety wiring', () => {
     // Worker-only deploy does not make every running node ineligible for reuse.
     expect(reusable).toContain('echo "agent_version=$AGENT_RELEASE" >> "$GITHUB_OUTPUT"');
     expect(reusable).toContain('bash scripts/deploy/resolve-vm-agent-release.sh');
-    expect(reusable).toContain('fetch-depth: 0');
+    // The release is a content hash of one tree, so the deploy needs no history.
+    expect(reusable).not.toContain('fetch-depth: 0');
     expect(reusable).toContain(
       'VM_AGENT_REQUIRED_VERSION: ${{ steps.deploy-sha.outputs.agent_version }}'
     );
@@ -520,21 +541,20 @@ describe('deployment workflow safety wiring', () => {
     expect(combined).not.toContain('abcdefghijklmnopqrstuvwxyz');
   });
 
-  it('release.yml creates CalVer tags from the latest successful production deploy (canonical only)', () => {
+  it('release.yml creates CalVer tags from the newest green main commit (canonical only)', () => {
     const release = workflow('release.yml');
 
     expect(release).toContain("cron: '0 6 * * *'");
     expect(release).toContain('workflow_dispatch');
     expect(release).toContain("github.repository == 'raphaeltm/simple-agent-manager'");
-    expect(release).toContain('deployments: read');
+    // The release commit comes from main's own successful CI runs, never from a production
+    // deploy (release-commit-selection.test.ts runs the selection step).
+    expect(release).toContain('actions: read');
+    expect(release).not.toContain('deployments');
     expect(release).toContain(
-      'gh api --paginate "repos/${GH_REPOSITORY}/deployments?environment=production&per_page=100"'
+      'actions/workflows/ci.yml/runs?branch=main&event=push&status=success'
     );
-    expect(release).toContain(
-      '(.payload | type) == "object" and .payload.workflow == "deploy.yml" and .payload.dry_run == false'
-    );
-    expect(release).toContain('statuses?per_page=1');
-    expect(release).toContain('No successful non-dry-run production deployment marker found');
+    expect(release).toContain('No main commit with a successful CI run found');
     expect(release).toContain('gh release view "$TAG_NAME"');
     expect(release).toContain('git tag -a');
     expect(release).toContain('gh release create');
@@ -611,8 +631,9 @@ describe('deployment workflow safety wiring', () => {
     git(['config', 'user.useConfigOnly', 'true'], repo);
 
     writeFileSync(notesFromApi, options.generatedNotes);
-    // Answers per subcommand so the script's real control flow runs: an empty
-    // `release list` is the no-previous-release case that broke the first
+    // Answers per subcommand so the script's real control flow runs. The
+    // previous release arrives as PREVIOUS_TAG from the selection step; an
+    // empty value is the no-previous-release case that broke the first
     // release. Any unrecognised call is an error, so the stub cannot silently
     // satisfy a command the workflow was not supposed to make.
     writeFileSync(
@@ -621,10 +642,6 @@ describe('deployment workflow safety wiring', () => {
         '#!/usr/bin/env bash',
         'set -eu',
         `printf '%s\\n' "$*" >> "$STUB_GH_LOG"`,
-        'if [ "${1:-}" = "release" ] && [ "${2:-}" = "list" ]; then',
-        `  printf '%s' "$STUB_PREVIOUS_TAG"`,
-        '  exit 0',
-        'fi',
         'if [ "${1:-}" = "api" ]; then',
         '  cat "$STUB_NOTES_FROM_API"',
         '  exit 0',
@@ -653,13 +670,13 @@ describe('deployment workflow safety wiring', () => {
       GITHUB_OUTPUT: join(root, 'github-output'),
       TAG_NAME: 'v2026.09.21',
       TAG_EXISTS: 'false',
-      DEPLOY_SHA: deploySha,
+      RELEASE_SHA: deploySha,
       GH_TOKEN: 'fixture-token',
       GH_REPOSITORY: 'raphaeltm/simple-agent-manager',
       GH_SERVER_URL: 'https://github.com',
       RELEASE_NOTES_MAX_BYTES: options.maxBytes ?? '120000',
       STUB_GH_LOG: ghLog,
-      STUB_PREVIOUS_TAG: options.previousTag,
+      PREVIOUS_TAG: options.previousTag,
       STUB_NOTES_FROM_API: notesFromApi,
       STUB_CAPTURED_NOTES: capturedNotes,
     };
@@ -694,6 +711,8 @@ describe('deployment workflow safety wiring', () => {
     };
   }
 
+  // Main CI 49488184552 measured 5.697s / 7.063s for these real-shell cases.
+  // Match the release-identity integration budget (>2x its 13.375s maximum).
   it('release.yml creates and pushes the tag when the runner has no git identity', () => {
     // The first release is the no-previous-release case, and GitHub's
     // generated notes for it span the whole history — 200k characters here,
@@ -730,35 +749,39 @@ describe('deployment workflow safety wiring', () => {
     } finally {
       rmSync(run.root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it.each([
     { label: 'non-numeric', maxBytes: 'not-a-number' },
     { label: 'empty', maxBytes: '' },
     { label: 'zero', maxBytes: '0' },
-  ])('release.yml fails closed on a $label RELEASE_NOTES_MAX_BYTES', ({ maxBytes }) => {
-    // `[ x -gt y ]` exits 2 on a usage error, and errexit exempts an `if`
-    // condition — so an unvalidated bad value skips truncation silently and
-    // ships the oversized body that produced HTTP 422 in production. The step
-    // must refuse to publish instead.
-    const run = runReleaseSteps({
-      previousTag: '',
-      generatedNotes: 'x'.repeat(200_000),
-      maxBytes,
-    });
-    try {
-      expect(run.result.status, run.result.stdout ?? '').not.toBe(0);
-      expect(`${run.result.stdout ?? ''}${run.result.stderr ?? ''}`).toContain(
-        'RELEASE_NOTES_MAX_BYTES'
-      );
-      // Nothing may happen at all: no release, and no tag left behind that a
-      // later run would treat as already-published.
-      expect(run.ghInvocations()).not.toContain('release create');
-      expect(() => run.git(['rev-parse', 'v2026.09.21'], run.repo)).toThrow();
-    } finally {
-      rmSync(run.root, { recursive: true, force: true });
-    }
-  });
+  ])(
+    'release.yml fails closed on a $label RELEASE_NOTES_MAX_BYTES',
+    ({ maxBytes }) => {
+      // `[ x -gt y ]` exits 2 on a usage error, and errexit exempts an `if`
+      // condition — so an unvalidated bad value skips truncation silently and
+      // ships the oversized body that produced HTTP 422 in production. The step
+      // must refuse to publish instead.
+      const run = runReleaseSteps({
+        previousTag: '',
+        generatedNotes: 'x'.repeat(200_000),
+        maxBytes,
+      });
+      try {
+        expect(run.result.status, run.result.stdout ?? '').not.toBe(0);
+        expect(`${run.result.stdout ?? ''}${run.result.stderr ?? ''}`).toContain(
+          'RELEASE_NOTES_MAX_BYTES'
+        );
+        // Nothing may happen at all: no release, and no tag left behind that a
+        // later run would treat as already-published.
+        expect(run.ghInvocations()).not.toContain('release create');
+        expect(() => run.git(['rev-parse', 'v2026.09.21'], run.repo)).toThrow();
+      } finally {
+        rmSync(run.root, { recursive: true, force: true });
+      }
+    },
+    30_000
+  );
 
   it('release.yml publishes generated notes bounded by the previous release', () => {
     const run = runReleaseSteps({
@@ -779,24 +802,7 @@ describe('deployment workflow safety wiring', () => {
     } finally {
       rmSync(run.root, { recursive: true, force: true });
     }
-  });
-
-  it('update-self-hosted.yml fast-forwards fork main to upstream release and triggers deploy', () => {
-    const update = workflow('update-self-hosted.yml');
-
-    expect(update).toContain(
-      "github.repository != 'raphaeltm/simple-agent-manager' && github.ref == 'refs/heads/main'"
-    );
-    expect(update).toContain('git remote add upstream');
-    expect(update).toContain('gh release view');
-    expect(update).toContain('git merge --ff-only');
-    expect(update).toContain(
-      'gh workflow run deploy.yml --ref main -f target_commit_sha="$TAG_SHA"'
-    );
-    expect(update).toContain("default: 'latest'");
-    expect(update).toContain('contents: write');
-    expect(update).toContain('actions: write');
-  });
+  }, 30_000);
 
   it('rejects sensitive fields inside Pulumi stackSummary', () => {
     const outputs = {

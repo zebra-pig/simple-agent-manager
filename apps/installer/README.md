@@ -49,7 +49,7 @@ Variables: `APP_ORIGIN` (exact origin), `SESSION_TTL_SECONDS` (60–3600, defaul
 
 ## Repository deployment
 
-`deploy-installer.yml` only runs in `raphaeltm/simple-agent-manager`. Pushes changing `apps/installer/**`, `packages/ui/src/brand/**` or `packages/ui/src/glass/**`, or the copied www font/favicon/mascot sources on `sam/**` deploy staging; main deploys production. It can also be manually dispatched; production is restricted to main. Workflow-only/docs-only changes do not automatically deploy. It uses existing GitHub `staging`/`production` secrets `CF_API_TOKEN`, `CF_ACCOUNT_ID`, and variable `BASE_DOMAIN`. It does not invoke the main SAM deployment. Both environments create private OAuth clients; public promotion is a separate operator action. Manual dispatch offers `mode: preserve | bootstrap | full`, defaulting to `preserve`. Automatic pushes use the environment variable `INSTALLER_MODE` when it is set and otherwise preserve the deployed mode/scopes; staging sets it to `full` for live full-install proofs, and production leaves it unset. `full` is an explicit staging-proof opt-in and must not be treated as validated hosted availability. Optional environment secret `OAUTH_REGISTRATION_TOKEN` can supply existing managed OAuth registration authority; no new secret is mandatory.
+`deploy-installer.yml` only runs in `raphaeltm/simple-agent-manager`. Pushes changing `apps/installer/**`, `packages/ui/src/brand/**` or `packages/ui/src/glass/**`, or the copied www font/favicon/mascot sources on `main` deploy production; branch pushes deploy nothing (the staging installer's pinned commit is what a new takeover approves). Staging is deployed by manual dispatch from any branch; production dispatch is restricted to main. Workflow-only/docs-only changes do not automatically deploy. It uses existing GitHub `staging`/`production` secrets `CF_API_TOKEN`, `CF_ACCOUNT_ID`, and variable `BASE_DOMAIN`. It does not invoke the main SAM deployment. Both environments create private OAuth clients; public promotion is a separate operator action. Manual dispatch offers `mode: preserve | bootstrap | full`, defaulting to `preserve`. Automatic pushes (main, so production) use the environment variable `INSTALLER_MODE` when it is set and otherwise preserve the deployed mode/scopes; production leaves it unset. A dispatch uses its `mode` input, so a staging full-install proof dispatches with `mode: full`. `full` is an explicit staging-proof opt-in and must not be treated as validated hosted availability. Optional environment secret `OAUTH_REGISTRATION_TOKEN` can supply existing managed OAuth registration authority; no new secret is mandatory.
 
 ## Security and lifecycle
 
@@ -82,7 +82,7 @@ SAM's daily release attaches these artifacts (`.github/workflows/installer-artif
 
 The builder runs on a `standard-4` container (4 vCPU, 12 GiB). `BUILDER_INSTANCE` on the maintenance Worker overrides it with `standard-1` to `standard-4`.
 
-Created resources are retained. No automatic uninstall or database rollback is promised. Application observability is disabled to avoid persisting callback URLs. A hosted operator can change code; separate deployment is not trustlessness.
+Created resources are retained. No automatic uninstall or database rollback is promised. The hosted installer Worker keeps application observability disabled to avoid persisting callback URLs. The installation service in the owner's account has Workers Logs on; it logs structured lines only (failed source reads by check, status and GitHub rate-limit headers), never tokens or response bodies. A hosted operator can change code; separate deployment is not trustlessness.
 
 Maintenance-only variables are `OWNER_SESSION_TTL_SECONDS` (default 86400; accepted 60–2592000), `OWNER_RECOVERY_WINDOW_SECONDS` (default 900; maximum 86400), `OWNER_RECOVERY_MAX_ATTEMPTS` (default 10; maximum 100), and `OWNER_ROTATION_TTL_SECONDS` (default 900; maximum 3600). Real provisioned services require browser-generated recovery through `CLIENT_RECOVERY_REQUIRED=true`. These belong to the user-owned Worker, not the hosted installer. `BOOTSTRAP_OWNER_EMAIL` is an API Worker secret for experimental full installs: only that provider-verified identity can establish the first administrator. Election completion is recorded atomically and survives later owner account changes; ordinary authorization and suspension checks then apply. Preserve it across updates; `SETUP_TOKEN` separately authorizes initial provider configuration.
 
@@ -102,6 +102,167 @@ maintenance Worker do not fetch brand components from the marketing site or SAM;
 the installer remains independently deployable from this monorepo. There are no
 manual asset-copy refresh steps.
 
+## Installation service source
+
+The user-owned installation ("maintenance") service is ordinary TypeScript in
+`src/service/`: the owner coordinator (`coordinator.ts`), its job actions
+(`jobs.ts`, `update-flow.ts`), its alarm (`job-watch.ts`), the owner page (below), the builder Durable Object (`builder.ts`)
+and the upstream source policy they share. It is typechecked, linted and
+unit-tested with the rest of the installer. `scripts/build-service.mjs` (run by
+`build-scene.mjs`) bundles `src/service/index.ts` with esbuild into one
+self-contained ES module, written to the generated
+`src/maintenance-service.generated.ts`; `provision.ts` uploads that module as
+`worker.js`. The bundle is deterministic and exports `default`,
+`MaintenanceCoordinator` and `InstallationBuilder`
+(`tests/service-bundle.test.ts`). The builder container's Node supervisor
+(`builder-supervisor.ts`) stays source text, because the container runs it with
+`node -e`.
+
+### Owner page
+
+The owner page is a shell with four tabs (`owner-page.ts`): Overview (`panel.ts`),
+Source (`repo-page.ts`), Agents (`agent-page.ts`) and Settings. The page's script
+(`client-script.ts`, hash-pinned in the CSP like every script here) loads each
+section from `GET /sections/<name>` with `X-SAM-Section: 1` and refreshes only the
+visible one; without that header the same URL renders the whole page, which is the
+no-JavaScript path. The CSP's `connect-src 'self'` allows exactly those requests.
+
+Views read stored state only: the builder's stored job (`GET /job`, served outside
+the builder's queue), the manifest, the internal repo record, the audit log, the
+queue, the trust setting and staging mode. So `MaintenanceCoordinator.fetch` serves
+`GET /`, `GET /sections/*` and `GET /health` outside its request queue. The queue
+serialises handlers that read storage, call out (the builder, Cloudflare, GitHub)
+and then write; a view's only writes have no call between their read and their write
+(arming the alarm, pruning expired audit entries), which Durable Object input gates
+already make atomic. A view therefore cannot break a queued handler's ordering, and
+a slow mutation cannot hold a view up (`tests/owner-page.test.ts`).
+
+The live work views used to trigger runs in the coordinator alarm (`job-watch.ts`):
+every `JOB_WATCH_SECONDS` (default 30) while the requested job is unsettled, it
+accepts it, records its success and runs the self-update; the internal repo routine
+runs when it is due (`repoAlarmAt`, `alarm-schedule.ts`), and other firings do the
+light repo refresh (`refreshInternalRepo`). An owner's visit brings the alarm forward
+when a job looks unsettled or the repo record is stale.
+
+### Self-update and version
+
+`build-service.mjs` stamps each bundle with its own content hash
+(`src/service/version.ts`): the SHA-256 of the bundle text with the version
+placeholder in place replaces that placeholder. `GET /health` reports it as
+`version`, and anyone holding the bytes can check it (`verifyServiceBundle`).
+
+`provision.ts` uploads the service once. After that the service updates itself:
+
+1. When the deploy engine succeeds, the builder container's supervisor runs the
+   deployed commit's `scripts/service-artifact.mjs` with no credentials in its
+   environment, within `SERVICE_BUNDLE_BUILD_SECONDS` (default 300). A source
+   without that script reports `unavailable`.
+2. Before stopping the completed container, the builder fetches the bundle over
+   the private container port, checks its size (`SERVICE_BUNDLE_MAX_BYTES`, default
+   and ceiling 10 MiB), SHA-256 and self-hash, and stores it in the service's
+   private `BUILDER_ARTIFACTS` bucket (`builder-bundle.ts`).
+3. When the coordinator next reconciles that job (its alarm, which checks an
+   unsettled job every `JOB_WATCH_SECONDS`, default 30, `job-watch.ts`; or a job
+   action) and it is the owner-approved job and completed, it reads the stored bundle,
+   checks it against the builder's record, and uploads it over its own Worker
+   with the service's deployment token (`self-update.ts`). The upload keeps every
+   var and secret (`keep_bindings`), re-declares the same Durable Object and R2
+   bindings, and sends no migrations. A change to the Durable Object classes must
+   add a migration to both uploads (`script-upload.ts`).
+4. It updates at most once per job. Uploading restarts the service, so it records
+   the attempt first and confirms it from its own running version, retrying an
+   unconfirmed upload up to `SERVICE_UPDATE_MAX_ATTEMPTS` times (default 3). A
+   failure never fails the deploy; the service page shows it, and the next
+   successful deploy tries again.
+
+No request names the code, commit or storage key a self-update uses.
+A staging-mode agent deploy (`src/service/staging-mode.ts`) never updates the service: it
+may build an older or agent-written commit, and that code must not become the service that
+holds the owner's credentials and agent trust. Its update record says `skipped`.
+
+To roll back a self-update, use the versions Cloudflare keeps for every Worker:
+in the dashboard open Workers & Pages, select the `sam-maintenance-…` service,
+open Deployments and roll back to the previous version, or run
+`wrangler rollback --name sam-maintenance-…` with that account's credentials.
+Rolling back changes code only; vars, secrets, bindings and the service's stored
+state stay as they are.
+
+### Internal repo
+
+A configured service keeps its own Cloudflare Artifacts repo,
+`<INSTALLATION_ID>-source` in the `default` namespace (`internal-repo.ts`), using
+its deployment token (`CF_API_TOKEN`; the token plan requests Artifacts Read and
+Write only where the account offers them, `src/credentials.ts`).
+
+- **Creation and fill** (`repo-sync.ts`, `refreshInternalRepo`): the coordinator
+  alarm probes the repo (an owner's visit brings the alarm forward when the stored
+  record is stale; the page itself only reads); only a repo Cloudflare reports missing (404,
+  code 10200) is created, empty (`createInternalRepo`, `POST /repos`), and recorded
+  `filling`. Cloudflare's REST import is not used: it answers HTTP 413, error 10402
+  ("exceeded the 40MB import limit") for SAM `main` at any depth, even `depth: 1`
+  (measured 2026-12-13). The fill is an ordinary sync job (below) whose internal
+  branch is empty, so it pushes GitHub `main`'s whole first-parent history from the
+  root commit: complete and non-shallow, as the builder's source restore requires
+  (`installer-source-cache.mjs`). SAM `main`
+  (3,752 first-parent commits, 117k objects, about 497 MiB packed on 2026-12-13)
+  filled locally in 150 s. A fill that stops (deadline, deployment, refused push)
+  resumes from the internal branch after `INTERNAL_REPO_FILL_RETRY_MINUTES`
+  (default 10) when it moved, or an hour when it did not; **Check again** resumes it
+  at once. The page shows "Filling internal repo: N of M commits" (first-parent
+  commits, reported by the job). The repo becomes `ready` when a sync completes.
+  Records from the import era (`importing`, `failed`, or `unavailable` after an
+  HTTP 413) are re-checked on the next alarm or **Check again** and filled.
+- **Fallback:** a missing token, a 401/403 (no permission) or an unknown route (no
+  Artifacts) records `unavailable` with the reason. The page shows "Internal repo
+  unavailable: <reason>" and builds use GitHub. Nothing fails because Artifacts is
+  missing.
+- **Sync** (`builder-sync.ts`, `sync-supervisor.ts`): daily
+  (`SOURCE_SYNC_INTERVAL_HOURS`, default 24, from the coordinator's alarm) and on
+  **Sync now**, a container job on the builder's separate `source-sync` instance
+  fetches GitHub `main` (the internal branch only when GitHub's history lacks its
+  head) and fast-forwards the internal one. An internal `main` rewritten off GitHub's
+  line is moved back from the last shared commit; one that shares no history with
+  GitHub's is **refilled** in pushes: from the furthest other internal branch still on
+  GitHub's line (git push leaves out what it holds), else from the root. The page says
+  "GitHub main's history was rewritten; refilling" when the internal main was still the
+  last synced commit, and otherwise that the internal main was replaced (recorded as a
+  repair). A fill or refill keeps its own retry schedule: build checks, integrity checks
+  and agents do not restart it early; the alarm and **Check again** do. An attempt that
+  pushed nothing waits an hour, so a fill that cannot advance does not loop. Agent-written
+  objects fetched for this comparison are fsck-checked. Artifacts caps
+  a push at 64 MiB and 50,000 objects, so a larger gap is **split** into first-parent
+  pushes within `SOURCE_SYNC_MAX_PUSH_BYTES` (default 48 MiB) and
+  `SOURCE_SYNC_MAX_PUSH_OBJECTS` (default 40,000). One first-parent step can exceed
+  that by itself (SAM's commit 76ebfeb9 adds 81 MB of screenshots): its blobs are
+  pushed first in batches on a temporary `sam-internal-fill` branch, and the step
+  goes in the same push as a closing commit whose parents are the last batch and
+  the step, so git leaves the batched blobs out; the branch is then deleted. Only a
+  single file over the budget fails `commit-too-large`. Each push is kept, so a sync
+  stopped by its deadline (`SOURCE_SYNC_MAX_SECONDS`, default 900) resumes next time.
+  Throughput: one push carries up to 48 MiB, far above SAM's daily change; a full
+  fill of about 500 MB is 11 to 15 pushes (150 s locally; GitHub download and
+  Artifacts upload dominate in a container, and a fill longer than one job's
+  deadline continues ten minutes later). A write token (job deadline + 2 min) is minted per job and revoked when
+  it ends. The coordinator never runs a sync during a deployment and cancels one
+  before starting a deployment, so at most one container runs.
+- **Builds** (`selectBuildSource`): when the internal repo holds the approved
+  commit, the builder verifies `installer-protocol.json` and the entrypoints there,
+  mints a read token (`SOURCE_READ_TOKEN_SECONDS`, default 1800) and passes
+  `SAM_SOURCE_REMOTE` and `SAM_SOURCE_TOKEN` to the container. The clone
+  (`scripts/deploy/installer-source-cache.mjs`) sends the token only as a git
+  `http.<remote>.extraHeader` set through `GIT_CONFIG_*` environment variables;
+  the supervisor deletes it before the engine runs, and the builder revokes it once
+  the container reports prepared source; a revocation Cloudflare does not confirm
+  keeps the token ID and is retried. If the internal clone itself fails, the same pinned commit is cloned from GitHub without the header. A repo that lacks the commit (it lags GitHub,
+  or the commit is not on `main`, such as a staging installer's branch commit), or
+  no usable repo, means GitHub, as before, and the coordinator starts a sync for a
+  lagging repo. While the internal repo only mirrors GitHub, a first build from it
+  also asks GitHub whether it knows the commit (a HEAD of the protocol file), so an
+  internal-only commit is refused. In staging mode (`src/service/staging-mode.ts`) an
+  agent deploy skips that question and the forward-only comparison, so any commit in
+  the internal repo builds; the protocol file is still read at the commit. The
+  latest-release update for the owner is unchanged.
+
 ## In-account build policy
 
 The account-owned builder only produces installation artifacts. Tests, lint and
@@ -111,3 +272,7 @@ in the user's Cloudflare build. Local installer `lint`, `typecheck`, `test` and
 failed in Codex adapter tests before reaching later build stages; a successful
 cold build is still unproven. Another paid cold build requires explicit cost
 approval; a static installer staging deploy does not establish full-install proof.
+
+### Agent API live check
+
+`scripts/agent-api-smoke.ts` checks the installation service's agent API with a real SAM workload identity token against a throwaway bootstrap service on the staging account, and always deletes it. GitHub runners cannot get a SAM token, so an agent runs it from a SAM chat with `exec_with_secrets` (staging `CF_TOKEN` and `CF_ACCOUNT_ID`, `oidc.audience` set to the throwaway service's `workers.dev` URL, and `AGENT_SMOKE_NAME`); the script's header has the exact call. The agent API itself is described in the [installer guide](https://www.simple-agent-manager.org/docs/guides/installer/).

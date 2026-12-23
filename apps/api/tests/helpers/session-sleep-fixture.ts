@@ -23,10 +23,13 @@ const sleepBoundaryMocks = vi.hoisted(() => ({
   stopAgent: vi.fn(),
   getAcpSession: vi.fn(),
   getSession: vi.fn(),
+  getSessionAccess: vi.fn(),
   getSessionState: vi.fn(),
   recordSessionTurnEnd: vi.fn(),
   hibernateAgentSessionOnNode: vi.fn(),
   sleepVmAgentContainer: vi.fn(),
+  fetchVmAgentContainer: vi.fn(),
+  markVmAgentContainerRequestInterrupted: vi.fn(),
   markIdle: vi.fn(),
   r2Head: vi.fn(),
   scheduleWorkspaceDeletion: vi.fn(),
@@ -52,6 +55,7 @@ vi.mock('../../src/services/node-agent', async (importOriginal) => ({
 }));
 
 vi.mock('../../src/services/project-data', () => ({
+  getSessionAccess: (...args: unknown[]) => sleepBoundaryMocks.getSessionAccess(...args),
   syncProviderLimitAttention: (...args: unknown[]) =>
     sleepBoundaryMocks.syncProviderLimitAttention(...args),
   listActiveAttentionMarkers: (...args: unknown[]) =>
@@ -88,6 +92,10 @@ vi.mock('../../src/services/task-runner', () => ({
 }));
 
 vi.mock('../../src/services/vm-agent-container', () => ({
+  getVmAgentContainerConfig: () => ({ enabled: true, vmAgentPort: 8443 }),
+  fetchVmAgentContainer: (...args: unknown[]) => sleepBoundaryMocks.fetchVmAgentContainer(...args),
+  markVmAgentContainerRequestInterrupted: (...args: unknown[]) =>
+    sleepBoundaryMocks.markVmAgentContainerRequestInterrupted(...args),
   markVmAgentContainerActiveWorkStarted: vi.fn(),
   sleepVmAgentContainer: (...args: unknown[]) => sleepBoundaryMocks.sleepVmAgentContainer(...args),
 }));
@@ -197,14 +205,19 @@ export function createSessionSleepFixture(taskStatus: string, getActivity: () =>
   const order: string[] = [];
   mocks.getSessionState.mockImplementation(() => Promise.resolve(getActivity()));
   let sessionStatus = 'active';
-  mocks.getSession.mockImplementation(() =>
-    Promise.resolve({
-      id: 'chat-1',
-      status: sessionStatus,
-      taskId: 'task-1',
-      workspaceId: 'workspace-1',
-    })
-  );
+  mocks.getSession.mockImplementation((_env, _projectId, chatSessionId) => {
+    const session = sqlite
+      .prepare(
+        'SELECT id, status, task_id AS taskId, workspace_id AS workspaceId FROM session_summaries WHERE id = ?'
+      )
+      .get(chatSessionId) as
+      { id: string; status: string; taskId: string | null; workspaceId: string | null } | undefined;
+    return Promise.resolve(
+      session
+        ? { ...session, status: chatSessionId === 'chat-1' ? sessionStatus : session.status }
+        : null
+    );
+  });
   mocks.sleepSession.mockImplementation(() => {
     sessionStatus = 'sleeping';
     return Promise.resolve(true);
@@ -300,6 +313,7 @@ export function createSessionSleepFixture(taskStatus: string, getActivity: () =>
     }
   );
 
+  const retainedSleep: Promise<unknown>[] = [];
   const env = {
     DATABASE: createSqliteD1(sqlite),
     R2: { head: mocks.r2Head },
@@ -312,6 +326,19 @@ export function createSessionSleepFixture(taskStatus: string, getActivity: () =>
     NODE_LIFECYCLE: {
       idFromName: vi.fn(() => 'node-do-id'),
       get: vi.fn(() => ({
+        sleepWorkspaceSession: async (
+          input: import('../../src/services/session-sleep-request').SessionSleepRequest
+        ) => {
+          const { NodeLifecycle } = await import('../../src/durable-objects/node-lifecycle');
+          const owner = new NodeLifecycle(
+            {
+              id: { equals: (id: unknown) => id === 'node-do-id' },
+              waitUntil: (promise: Promise<unknown>) => retainedSleep.push(promise),
+            } as unknown as DurableObjectState,
+            env
+          );
+          return owner.sleepWorkspaceSession(input);
+        },
         markIdle: mocks.markIdle,
         scheduleWorkspaceDeletion: mocks.scheduleWorkspaceDeletion,
       })),
@@ -321,6 +348,7 @@ export function createSessionSleepFixture(taskStatus: string, getActivity: () =>
     sqlite,
     env,
     order,
+    retainedSleep,
     get sessionStatus() {
       return sessionStatus;
     },

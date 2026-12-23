@@ -15,19 +15,25 @@ import (
 )
 
 func TestAgentSessionsSourceContract(t *testing.T) {
-	path := filepath.Join("workspaces.go")
+	path := filepath.Join("agent_session_create.go")
 	contentBytes, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	content := string(contentBytes)
+	for _, source := range []string{"agent_session_start.go", "agent_session_controls.go"} {
+		additional, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content += string(additional)
+	}
 
 	for _, needle := range []string{
 		"handleListAgentSessions",
 		"handleCreateAgentSession",
 		"handleStartAgentSession",
 		"handleCancelAgentSession",
-		"handleStopAgentSession",
 		"Idempotency-Key",
 		// Session visibility enrichment
 		"enrichedSession",
@@ -49,7 +55,7 @@ func TestAgentSessionsSourceContract(t *testing.T) {
 }
 
 func TestStartAgentSessionSourceContract(t *testing.T) {
-	path := filepath.Join("workspaces.go")
+	path := filepath.Join("agent_session_start.go")
 	contentBytes, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
@@ -82,7 +88,7 @@ func TestStartAgentSessionSourceContract(t *testing.T) {
 }
 
 func TestStartAgentSessionRouteRegistration(t *testing.T) {
-	path := filepath.Join("server.go")
+	path := filepath.Join("server_routes.go")
 	contentBytes, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
@@ -145,6 +151,7 @@ func TestCreateAgentSessionMcpServersPersistAndBackfillBeforeSessionHost(t *test
 	}
 
 	delete(s.sessionMcpServers, hostKey)
+	registerHostSessionFixture(t, s, "ws-1", "sess-1")
 	host := s.getOrCreateSessionHost(hostKey, "ws-1", "sess-1", agentsessions.Session{
 		ID:          "sess-1",
 		WorkspaceID: "ws-1",

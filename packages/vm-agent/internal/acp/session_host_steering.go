@@ -14,8 +14,8 @@ import (
 )
 
 // Live steering adds input to the agent's running prompt turn through the ACP
-// extension `_session/steering` (Claude ACP, Codex ACP and SAM's OpenCode
-// build). A steer never creates a prompt epoch: it attaches to the in-flight
+// extension `_session/steering` (SAM's Claude ACP build, Codex ACP and SAM's
+// OpenCode build). A steer never creates a prompt epoch: it attaches to the in-flight
 // attempt and leaves its timeouts, idleness and terminal arbiter untouched.
 
 const (
@@ -84,15 +84,38 @@ type steeringSupport struct {
 // 2.1.1-sam-c2.3 (scripts/diagnostics/patches/codex-acp-v2.1.1-sam-c2.3.patch).
 // Adapters that advertise `idleBehaviors` (SAM's OpenCode build) need no entry.
 var promptRequiredAdapters = map[string]func(version string) bool{
-	"@agentclientprotocol/claude-agent-acp": func(v string) bool { return semverAtLeast(v, 0, 81, 2) },
+	claudeACPAdapterName: func(v string) bool { return semverAtLeast(v, 0, 81, 2) },
 	"@agentclientprotocol/codex-acp": func(v string) bool {
-		return v == "2.1.1-sam-c2.3" || semverAtLeast(v, 2, 4, 0)
+		return v == "2.1.1-sam-c2.3" || v == "2.14.0-sam-c3.1" || semverAtLeast(v, 2, 4, 0)
 	},
 }
 
 // Supported reports whether SAM will send steers to this adapter.
 func (s steeringSupport) Supported() bool {
-	return s.Advertised && s.PromptRequired
+	return s.unsupportedReason() == ""
+}
+
+// Claude ACP before 0.117.0 steers at SDK priority "now". When the model has
+// queued tool calls, that aborts them and Claude Code writes a canned tool
+// result telling the model "The user doesn't want to take this action right
+// now. STOP ...": a stop the person never asked for. From 0.117.0 a client
+// steer is delivered at priority "next" (between tool calls, cancelling none),
+// or "later" while a permission or question is open (steering-priority.js;
+// "now" only for the adapter's own interrupting commands). Older Claude ACP
+// builds stay on SAM's durable next-turn queue. A person who wants the agent to stop uses the stop
+// button, a real cancel. This gate covers VM and Instant hosts and direct
+// steer admission.
+func (s steeringSupport) unsupportedReason() string {
+	if !s.Advertised {
+		return "adapter_does_not_advertise_steering"
+	}
+	if s.Adapter == claudeACPAdapterName && !semverAtLeast(s.Version, 0, 117, 0) {
+		return "adapter_steering_interrupts_queued_tools"
+	}
+	if !s.PromptRequired {
+		return "adapter_idle_behavior_unverified"
+	}
+	return ""
 }
 
 func steeringSupportFromInitialize(resp acpsdk.InitializeResponse) steeringSupport {
@@ -101,7 +124,10 @@ func steeringSupportFromInitialize(resp acpsdk.InitializeResponse) steeringSuppo
 		support.Adapter = resp.AgentInfo.Name
 		support.Version = resp.AgentInfo.Version
 	}
-	steering, _ := resp.Meta["steering"].(map[string]any)
+	var steering map[string]any
+	if resp.Meta.Get("steering", &steering) != nil {
+		return support
+	}
 	if supported, _ := steering["supported"].(bool); !supported {
 		return support
 	}
@@ -171,11 +197,8 @@ func (h *SessionHost) admitSteer() (steerTarget, SteerResult, bool) {
 	defer h.mu.RUnlock()
 	conn, sessionID, status := h.acpConn, h.sessionID, h.status
 	support, rollover := h.steering, h.checkpointRollover
-	if !support.Advertised {
-		return steerTarget{}, SteerResult{Outcome: SteerUnsupported, Reason: "adapter_does_not_advertise_steering"}, false
-	}
-	if !support.PromptRequired {
-		return steerTarget{}, SteerResult{Outcome: SteerUnsupported, Reason: "adapter_idle_behavior_unverified"}, false
+	if reason := support.unsupportedReason(); reason != "" {
+		return steerTarget{}, SteerResult{Outcome: SteerUnsupported, Reason: reason}, false
 	}
 	h.promptMu.Lock()
 	attempt := h.promptAttempt

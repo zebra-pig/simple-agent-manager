@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -57,7 +58,8 @@ func safePromptErrorText(err error) string {
 		return err.Error()
 	}
 	text := fmt.Sprintf("ACP error %d: %s", request.Code, request.Message)
-	if data, ok := request.Data.(map[string]any); ok {
+	var data map[string]any
+	if len(request.Data) > 0 && json.Unmarshal(request.Data, &data) == nil {
 		// Only the categorical fields the classifier reads; everything else in
 		// data is untrusted (see ClassifyPromptError).
 		for _, key := range []string{"errorKind", "codexErrorInfo"} {

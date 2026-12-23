@@ -157,6 +157,8 @@ describe('AI Model Registry', () => {
       // Post-mortem: DEFAULT_SAM_MODEL pointed at claude-sonnet-4-20250514 for ~6
       // weeks after its 2026-06-15 retirement.
       const retiredAnthropicModels = [
+        'claude-sonnet-4-5-20250929',
+        'claude-sonnet-4-5',
         'claude-sonnet-4-20250514',
         'claude-opus-4-20250514',
         'claude-opus-4-1-20250805',
@@ -406,6 +408,58 @@ describe('AI Model Registry', () => {
         fallbackGroup: 'anthropic-premium',
         unifiedApiModelId: `anthropic/${id}`,
       });
+    });
+
+    // Anthropic list prices (platform.claude.com/docs/en/about-claude/pricing, checked 2026-12-21).
+    it.each([
+      { id: 'claude-opus-5-6', tier: 'premium', input: 0.004, output: 0.02 },
+      { id: 'claude-opus-5-5', tier: 'premium', input: 0.004, output: 0.02 },
+      { id: 'claude-opus-5', tier: 'premium', input: 0.005, output: 0.025 },
+      { id: 'claude-sonnet-5-6', tier: 'standard', input: 0.002, output: 0.01 },
+      { id: 'claude-sonnet-5-5', tier: 'standard', input: 0.002, output: 0.01 },
+      { id: 'claude-sonnet-5', tier: 'standard', input: 0.002, output: 0.01 },
+    ])('prices $id at Anthropic list price', ({ id, tier, input, output }) => {
+      expect(PLATFORM_AI_MODELS.find((m) => m.id === id)).toMatchObject({
+        provider: 'anthropic',
+        tier,
+        costPer1kInputTokens: input,
+        costPer1kOutputTokens: output,
+        contextWindow: 1000000,
+        unifiedApiModelId: `anthropic/${id}`,
+      });
+    });
+
+    it('defaults the Claude Code proxy fallback to the current Sonnet', () => {
+      expect(DEFAULT_AI_PROXY_ANTHROPIC_MODEL).toBe('claude-sonnet-5-6');
+    });
+
+    it.each([
+      ['gpt-6.3-astra', 0.008, 0.04],
+      ['gpt-6.2-astra', 0.008, 0.04],
+      ['gpt-6.2-sol', 0.002, 0.01],
+    ])('registers %s with Responses tool routing and long-context pricing', (id, input, output) => {
+      expect(PLATFORM_AI_MODELS.find((model) => model.id === id)).toMatchObject({
+        provider: 'openai',
+        costPer1kInputTokens: input,
+        costPer1kOutputTokens: output,
+        costPer1kCachedInputTokens: input / 20,
+        contextWindow: 1050000,
+        toolCallSupport: 'excellent',
+        supportsChatCompletionsToolCalls: false,
+        longContextPricing: {
+          inputTokenThreshold: 272000,
+          costPer1kInputTokens: input * 2,
+          costPer1kOutputTokens: output * 1.5,
+          costPer1kCachedInputTokens: input / 10,
+        },
+      });
+    });
+
+    it('does not expose OpenAI models retired on December 11 2026', () => {
+      const activeIds = new Set(PLATFORM_AI_MODELS.map((model) => model.id));
+      for (const id of ['gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5-pro', 'o3', 'o3-pro']) {
+        expect(activeIds.has(id), id).toBe(false);
+      }
     });
 
     it('registers GPT-6.1 Sol with current OpenAI metadata', () => {
