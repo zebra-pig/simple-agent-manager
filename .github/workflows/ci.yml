@@ -7,15 +7,15 @@ on:
     branches: [main]
     # Draft pull requests run only the quick checks (see `github.event.pull_request.draft`
     # in the job conditions). Marking a PR ready for review starts the full suite on the
-    # same commit, so `ready_for_review` must trigger a run. `edited` and `labeled` are
-    # deliberately absent: see scripts/quality/pr-evidence-source.ts.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # same commit, so `ready_for_review` must trigger a run. Title/body edits must
+    # recheck squash inputs too; labels do not change them and need no run.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
 
 env:
   DEVCONTAINERS_CLI_VERSION: 0.80.2
   GITLEAKS_VERSION: 8.30.1
-  GO_VERSION: '1.26.11'
+  GO_VERSION: '1.26.12'
 
 permissions:
   contents: read
@@ -23,14 +23,13 @@ permissions:
 concurrency:
   # Pull requests share one group per PR and cancel superseded commits. Every other
   # event (main pushes, manual runs) gets one group per commit, so a second main merge
-  # does not wait for the previous main run to finish. An older main run that finishes
-  # late cannot deploy over a newer one: deploy.yml serializes production runs and
-  # scripts/deploy/validate-production-dispatch.ts only deploys the current main tip.
-  # GitHub keeps one pending deploy run, so an older run's deploy can replace the tip's
-  # pending one; the gate then deploys the tip itself when the tip's CI is green, and
-  # otherwise waits for the tip's own CI completion to trigger its deploy.
+  # does not wait for the previous main run to finish.
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  # Keep main CI runs alive so every successful main merge can trigger production deploy.
+  # Metadata edits supersede the old run too: squash inputs changed, so its
+  # result is stale. Run the full selected suite to preserve the single required
+  # aggregate gate; a narrower edit run could falsely satisfy that gate.
+  # Keep main CI runs alive: release.yml tags only a main commit whose own CI run succeeded,
+  # and a manual Deploy Production run requires the same.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -39,8 +38,8 @@ jobs:
     # Fork bypass: on a push to main in a fork (self-host), skip the canonical
     # repo's full CI suite. Pull requests always run CI (any repo), and the
     # canonical repo always runs CI. Fork operators update their running SAM
-    # instance by manually running Deploy Production on main; the workflow_run
-    # production deploy path is for the canonical repository's successful CI.
+    # instance through an installation service, or by manually running Deploy
+    # Production on main.
     # Because every other job depends on `changes` (directly via `needs`, or
     # explicitly via this same guard), skipping `changes` cascades a skip across
     # the whole workflow.
@@ -134,6 +133,10 @@ jobs:
               - 'apps/web/src/pages/project-chat/lineageUtils.ts'
               - 'apps/web/src/pages/project-chat/useTaskGroups.ts'
               - 'scripts/deploy/deploy-signing-keys.ts'
+              # Real repo-browse memory harness uses the fixed-path Git resolver.
+              - 'scripts/deploy/check-staging-do-migrations.mjs'
+              - 'scripts/deploy/staging-migration-guard.mjs'
+              - 'scripts/deploy/staging-service-lib.mjs'
               # Imported by scripts/selfhost/celld-config.ts (below).
               - 'scripts/deploy/durable-object-migrations.ts'
               - 'scripts/deploy/types.ts'
@@ -161,6 +164,7 @@ jobs:
               - 'tests/fixtures/acp-activity-report-v1.json'
               - 'tests/fixtures/deploy-release/**'
               - 'tests/fixtures/durable-execution-protocol-v1.json'
+              - 'tests/fixtures/session-snapshot-agent-contract-v1.json'
               - 'tests/fixtures/session-snapshot-restore-transcript-only-v1.json'
             web:
               - *workspace-root
@@ -207,15 +211,21 @@ jobs:
               - 'packages/worker-core/**'
               # apps/installer reads the installer protocol and source cache.
               - 'scripts/deploy/installer-*'
+              # Its Artifacts fill smoke runs the VM agent release resolver on the clone.
+              - 'scripts/deploy/resolve-vm-agent-release.sh'
+              # The history restart rehearsal runs the cut-over script.
+              - 'scripts/deploy/fresh-root-cutover.sh'
               # The www integrations catalog test checks the app's agent sign-in matrix.
               - 'apps/web/src/components/AgentSettingsCard.tsx'
             vm-agent:
               - 'packages/vm-agent/**'
               # Shared with the Worker tests; a fixture-only edit must run the Go half too.
+              - 'tests/fixtures/session-snapshot-agent-contract-v1.json'
               - 'tests/fixtures/session-snapshot-restore-transcript-only-v1.json'
               - 'apps/api/Dockerfile.vm-agent-container'
               - 'scripts/ci/verify-codex-runtime-image.sh'
               - 'scripts/deploy/prepare-codex-runtime-artifact.sh'
+              - 'scripts/ci/verify-vm-agent-reproducible-build.sh'
             cli:
               - 'packages/cli/**'
               - 'packages/vm-agent/internal/config/**'
@@ -287,8 +297,12 @@ jobs:
               - '.github/workflows/codspeed.yml'
               - '.github/workflows/deploy-installer.yml'
               - 'scripts/quality/ci*.test.ts'
+              - 'scripts/ci/check-ui-compliance.mjs'
+              - 'scripts/quality/check-ci-skip-markers.ts'
+              - 'scripts/quality/check-type-boundaries*.ts'
               - 'scripts/ci/run-with-apt-mirror-fallback.sh'
             repo-quality:
+              - 'tests/smoke/**'
               - 'scripts/quality/check-runtime-tunables*'
               - 'scripts/quality/runtime-tunables-baseline.json'
               - 'apps/api/**'
@@ -391,9 +405,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # Fetch only the exact event base tree; no full history or moving base tip.
+      - name: Fetch PR base for UI diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA:refs/remotes/origin/$BASE_REF"
+
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -446,7 +467,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -478,6 +499,9 @@ jobs:
 
   secret-scan:
     name: Secret Scan
+    permissions:
+      contents: read
+      pull-requests: read
     if: github.event_name == 'pull_request' || github.repository == 'raphaeltm/simple-agent-manager'
     timeout-minutes: 15
     runs-on: ubuntu-latest
@@ -488,13 +512,20 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
+
+      # Required by the merge gate, unlike waivable PR-body evidence.
+      - name: Reject CI skip markers
+        if: github.event_name == 'pull_request'
+        run: pnpm exec tsx scripts/quality/check-ci-skip-markers.ts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
       # Policy 795e72a6 / rule 83: no Pulumi secret readback, credential decryption, shell
       # tracing or environment dumps in workflow, deploy, infra or CI-script code. Here, not in a
@@ -503,6 +534,14 @@ jobs:
       # (scripts/quality/README.md).
       - name: No secret readback in CI code (policy 795e72a6)
         run: pnpm quality:no-secret-readback
+
+      # Rejects binaries a PR adds or grows above the threshold, and any binary under an
+      # evidence path (screenshots belong in the SAM project Library). Here, not in a
+      # path-filtered job, so every PR runs it. Blocking from the start: across 400 main
+      # commits every finding was evidence or an oversized website PNG (scripts/quality/README.md).
+      - name: No large or evidence binaries
+        if: github.event_name == 'pull_request'
+        run: pnpm quality:large-binaries
 
       - name: Install verified Gitleaks release
         env:
@@ -541,7 +580,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -577,7 +616,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -608,7 +647,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-blob-api-${{ matrix.shard }}
-          path: apps/api/.vitest-reports/
+          path: apps/api/.vitest/blob/
           # The blob directory is a dot-directory, which upload-artifact skips by default.
           include-hidden-files: true
           if-no-files-found: error
@@ -629,7 +668,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -655,7 +694,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-blob-web-${{ matrix.shard }}
-          path: apps/web/.vitest-reports/
+          path: apps/web/.vitest/blob/
           # The blob directory is a dot-directory, which upload-artifact skips by default.
           include-hidden-files: true
           if-no-files-found: error
@@ -674,7 +713,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -720,7 +759,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -733,7 +772,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: test-blob-api-*
-          path: apps/api/.vitest-reports/
+          path: apps/api/.vitest/blob/
           merge-multiple: true
 
       - name: Download web blob reports
@@ -741,7 +780,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: test-blob-web-*
-          path: apps/web/.vitest-reports/
+          path: apps/web/.vitest/blob/
           merge-multiple: true
 
       # A missing blob would only lower coverage, so require the exact count first.
@@ -749,14 +788,14 @@ jobs:
         if: needs.changes.outputs.api-unit == 'true'
         working-directory: apps/api
         run: |
-          test "$(find .vitest-reports -name 'blob-*.json' | wc -l)" -eq 3
+          test "$(find .vitest/blob -name 'blob-*.json' | wc -l)" -eq 3
           pnpm exec vitest run --merge-reports --coverage
 
       - name: Merge web shards and enforce web coverage thresholds
         if: ${{ !cancelled() && needs.changes.outputs.web == 'true' }}
         working-directory: apps/web
         run: |
-          test "$(find .vitest-reports -name 'blob-*.json' | wc -l)" -eq 2
+          test "$(find .vitest/blob -name 'blob-*.json' | wc -l)" -eq 2
           pnpm exec vitest run --merge-reports --coverage
 
   # The only job that runs the public-site browser tests and the Storybook audit. It
@@ -777,7 +816,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -841,7 +880,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -890,15 +929,16 @@ jobs:
   deploy-scripts:
     name: Validate Deploy Scripts
     needs: [changes]
-    if: (github.event_name == 'pull_request' || github.repository == 'raphaeltm/simple-agent-manager') && !github.event.pull_request.draft && needs.changes.outputs.deploy-scripts == 'true'
+    if: (github.event_name == 'pull_request' || github.repository == 'raphaeltm/simple-agent-manager') && !github.event.pull_request.draft && (needs.changes.outputs.deploy-scripts == 'true' || needs.changes.outputs.browser-install == 'true')
     timeout-minutes: 15
-    runs-on: ubuntu-latest
+    # Playwright cleanup regressions need a supported browser runner.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -928,6 +968,10 @@ jobs:
 
       # Deploy/quality script behavior — includes the Durable Object migration
       # compatibility regression suite (clean install vs applied history).
+      - name: Install Chromium for smoke lifecycle regressions
+        working-directory: apps/web
+        run: bash ../../scripts/ci/run-with-apt-mirror-fallback.sh pnpm exec playwright install --with-deps chromium
+
       - name: Run deploy and quality script tests
         run: pnpm quality:scripts:test
 
@@ -962,7 +1006,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1040,7 +1084,7 @@ jobs:
         run: pnpm quality:node-pool-boundary
 
       - name: CI workflow wiring tests
-        run: pnpm exec vitest run --config scripts/quality/vitest.config.ts ci-quality-program.test.ts ci-worker-suite.test.ts check-runtime-tunables.test.ts ci-workspace-surfaces.test.ts ci-browser-install.test.ts ci-evidence-token-wiring.test.ts ci-test-shards.test.ts ci-draft-and-gate.test.ts ci-suite-selection.test.ts
+        run: pnpm exec vitest run --config scripts/quality/vitest.config.ts ci-quality-program.test.ts ci-worker-suite.test.ts check-runtime-tunables.test.ts ci-workspace-surfaces.test.ts ci-browser-install.test.ts ci-evidence-token-wiring.test.ts ci-test-shards.test.ts ci-draft-and-gate.test.ts ci-suite-selection.test.ts ci-pr-guards.test.ts ci-skip-markers.test.ts ci-smoke-quality.test.ts check-type-boundaries.test.ts
 
   go-vulnerability-diff:
     name: Go Vulnerability Diff
@@ -1059,11 +1103,11 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Assert Go version
-        run: go version | grep -E '^go version go1\.26\.11 '
+        run: go version | grep -E '^go version go1\.26\.12 '
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1104,7 +1148,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1218,7 +1262,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1238,7 +1282,7 @@ jobs:
     name: VM Agent Test
     needs: [changes]
     if: needs.changes.outputs.vm-agent == 'true' && !github.event.pull_request.draft
-    timeout-minutes: 15
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1250,7 +1294,7 @@ jobs:
           cache-dependency-path: packages/vm-agent/go.sum
 
       - name: Assert Go version
-        run: go version | grep -E '^go version go1\.26\.11 '
+        run: go version | grep -E '^go version go1\.26\.12 '
 
       # The real Instant collect route resolves its canonical /workspaces mount.
       - name: Prepare Instant workspace mountpoint
@@ -1259,6 +1303,34 @@ jobs:
       - name: Run VM Agent tests
         working-directory: packages/vm-agent
         run: go test -race ./...
+
+      # The Claude ACP adapter and Claude Code CLI pinned in the install manifest, for the
+      # real-adapter Claude tests: steering, the genuine-stop control and the companion CLI
+      # the adapter runs. They talk to a local fake model server and need no credentials.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install pinned Claude adapter and CLI
+        run: |
+          prefix="$RUNNER_TEMP/claude-acp"
+          pins=$(node -e 'const m=require("./packages/shared/src/agent-install-manifest.json").find((a)=>a.agentType==="claude-code");console.log(`${m.package}@${m.version} ${m.npmCompanion.package}@${m.npmCompanion.version}`)')
+          npm install -g --prefix "$prefix" --ignore-scripts $pins
+          node "$prefix/lib/node_modules/@anthropic-ai/claude-code/install.cjs"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Run real Claude adapter tests
+        working-directory: packages/vm-agent
+        env:
+          SAM_REQUIRE_REAL_CLAUDE_ADAPTER_TESTS: '1'
+        run: |
+          SAM_STEER_CLAUDE_ACP="$(command -v claude-agent-acp)" SAM_STEER_CLAUDE_CODE="$(command -v claude)" \
+            go test -race -count=1 -v ./internal/acp -run 'TestShippedClaude'
+
+      # Static, host-independent release bytes: the deploy refuses to overwrite an immutable
+      # release key with different bytes, so Actions and the installer must agree.
+      - name: Verify reproducible static VM Agent build
+        run: bash scripts/ci/verify-vm-agent-reproducible-build.sh
 
   selfhost-email:
     name: Self-host Email
@@ -1293,7 +1365,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1336,7 +1408,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1395,7 +1467,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Assert Go version
-        run: go version | grep -E '^go version go1\.26\.11 '
+        run: go version | grep -E '^go version go1\.26\.12 '
 
       - name: Run CLI tests
         working-directory: packages/cli
@@ -1403,7 +1475,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -1462,10 +1534,15 @@ jobs:
           cache-dependency-path: packages/vm-agent/go.sum
 
       - name: Assert Go version
-        run: go version | grep -E '^go version go1\.26\.11 '
+        run: go version | grep -E '^go version go1\.26\.12 '
 
       - name: Install devcontainers CLI
         run: npm install -g --ignore-scripts "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}"
+
+      - name: Configure Docker Hub cache
+        run: |
+          sudo node scripts/deploy/configure-docker-mirror.mjs /etc/docker/daemon.json https://mirror.gcr.io
+          sudo systemctl restart docker
 
       - name: Prepare devcontainer fixture images
         run: bash scripts/ci/prepare-devcontainer-fixture-images.sh
@@ -1490,7 +1567,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
@@ -1701,12 +1778,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
       - name: Install devcontainer CLI
         run: npm install -g --ignore-scripts "@devcontainers/cli@${DEVCONTAINERS_CLI_VERSION}"
+
+      - name: Configure Docker Hub cache
+        run: |
+          sudo node scripts/deploy/configure-docker-mirror.mjs /etc/docker/daemon.json https://mirror.gcr.io
+          sudo systemctl restart docker
 
       - name: Prepare devcontainer fixture images
         run: bash scripts/ci/prepare-devcontainer-fixture-images.sh
