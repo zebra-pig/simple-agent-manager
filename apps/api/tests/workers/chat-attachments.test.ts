@@ -17,6 +17,7 @@ import type { Env } from '../../src/env';
 import { handleAppError } from '../../src/middleware/app-error-handler';
 import { requireApproved, requireAuth } from '../../src/middleware/auth';
 import { chatRoutes } from '../../src/routes/chat';
+import { buildVisibleInitialPrompt } from '../../src/services/agent-bootstrap-prompt';
 import {
   buildChatAttachmentKey,
   deleteProjectChatAttachments,
@@ -435,12 +436,18 @@ describe('the first message of a task', () => {
     let operation = '';
     // How many rows of this message the chat held each time a copy was written.
     const rowsWhenCopied: number[] = [];
+    // Fork: the stored text keeps the generated file list (the native app reads it, and the
+    // agent's echo matches it exactly); the web cuts it and shows cards from the metadata.
+    const visible = buildVisibleInitialPrompt({
+      message: 'Build this screen',
+      attachments: [picture],
+    });
     const messageRows = () =>
       runInDurableObject(f.stub, async (_instance, state) => {
         const [row] = state.storage.sql
           .exec(
             `SELECT COUNT(*) AS n FROM chat_messages WHERE role = 'user' AND content = ?`,
-            'Build this screen'
+            visible
           )
           .toArray();
         return Number(row?.n);
@@ -493,7 +500,7 @@ describe('the first message of a task', () => {
       messages: Array<{ role: string; content: string; toolMetadata: unknown }>;
     };
     const first = messages.find((message) => message.role === 'user');
-    expect(first?.content).toBe('Build this screen');
+    expect(first?.content).toBe(visible);
     const metadata =
       typeof first?.toolMetadata === 'string'
         ? JSON.parse(first.toolMetadata)
