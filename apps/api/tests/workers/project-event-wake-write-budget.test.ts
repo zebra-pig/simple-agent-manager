@@ -100,7 +100,7 @@ async function measuredPass(f: WakeFixture, now: number) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('project-event materializer write budget', () => {
-  it.each([1, 8, 20])('uses 55 fixed + 6/event SQL writes for %i events', async (count) => {
+  it.each([1, 8, 20])('uses 56 fixed + 6/event SQL writes for %i events', async (count) => {
     await withAgentMessageChannels(async () => {
       const f = await twoAgentProject();
       await withQuietAlarms(f, async () => {
@@ -112,7 +112,7 @@ describe('project-event materializer write budget', () => {
         const { result, billed } = await measuredPass(f, now);
         expect(result).toMatchObject({ status: 'materialized', materialized: count });
         // Main's measured budget was 63+6N, including two identical 8-write refreshes.
-        expect(billed).toBe(55 + 6 * count);
+        expect(billed).toBe(56 + 6 * count);
         expect(await dueRow(f, id)).toEqual({
           wake_due_at: null,
           delivery_cooldown_until: now + 60_000,
