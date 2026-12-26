@@ -581,6 +581,32 @@ describe('Session State Mirror — vertical slice', () => {
       expect(history.activityReason).toBe('completed');
     });
 
+    it('clears leftover runtime work on an idle ACP row without touching its provenance', () => {
+      // The row archiving refused forever: the turn ended (idle), the work marker did not.
+      seedLinkedSession('chat-leftover', 'acp-leftover');
+      seedLinkedSession('chat-other', 'acp-other');
+      for (const id of ['acp-leftover', 'acp-other']) {
+        sessionState.upsertActivityState(sql, id, {
+          activity: 'idle',
+          runtimeWorkState: 'settling',
+          runtimeWorkCount: 1,
+          runtimeWorkSource: 'claude',
+        });
+      }
+
+      sessionState.terminalizeChatSessionActivity(sql, 'chat-leftover', {
+        activity: 'stopped',
+        reason: 'user_requested',
+      });
+
+      const cleared = sessionState.getSessionState(sql, 'acp-leftover')!;
+      expect(cleared.runtimeWorkState).toBe('inactive');
+      expect(cleared.runtimeWorkCount).toBe(0);
+      expect(cleared.activity).toBe('idle');
+      expect(cleared.activityReason).toBe('completed');
+      expect(sessionState.getSessionState(sql, 'acp-other')!.runtimeWorkState).toBe('settling');
+    });
+
     it("never reaches another chat session's rows", () => {
       seedLinkedSession('chat-a', 'acp-a');
       seedLinkedSession('chat-b', 'acp-b');

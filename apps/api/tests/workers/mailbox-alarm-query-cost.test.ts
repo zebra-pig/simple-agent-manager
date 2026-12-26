@@ -72,7 +72,8 @@ describe('mailbox alarm scheduling query cost', () => {
       } finally {
         holder.sql = originalSql;
       }
-      expect(heartbeats.rowsRead()).toBeLessThanOrEqual(100 * (baseline.rowsRead() + 50));
+      // The first heartbeat arms the alarm; the other 99 must not recompute any schedule.
+      expect(heartbeats.rowsRead()).toBeLessThanOrEqual(baseline.rowsRead() + 50 + 100 * 10);
       expect(await state.storage.getAlarm()).not.toBeNull();
       const repeated = probe(sql);
       for (let n = 0; n < 100; n++) {

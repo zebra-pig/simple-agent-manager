@@ -575,7 +575,7 @@ describe('DO Migrations', () => {
       // Project event cost (077): one FK lookup index; four retired event
       // indexes remain CREATE statements in the append-only migration history.
       // Inbox-archived ACP interaction markers for the summary delta (082): one.
-      expect(indexes).toHaveLength(149);
+      expect(indexes).toHaveLength(150);
       expect(indexes.some((query) => query.includes('idx_attention_inbox_archived_at'))).toBe(true);
       expect(indexes.some((query) => query.includes('idx_session_access_grants_expiry_due'))).toBe(
         true

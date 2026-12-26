@@ -39,6 +39,8 @@ describe('provider-limit capacity sweep', () => {
   let env: Env;
 
   beforeEach(() => {
+    // Evidence expiry is compared with the real clock; unpinned, this suite broke on 2026-12-25.
+    vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
     for (const edge of Object.values(edges)) edge.mockReset();
     edges.nudge.mockResolvedValue(true);
     edges.ensureSessionRecovery.mockResolvedValue({ status: 'waking', taskId: 'task' });
@@ -58,7 +60,10 @@ describe('provider-limit capacity sweep', () => {
       "INSERT INTO projects(id,user_id,name,repository) VALUES ('project','owner','P','o/p')"
     );
   });
-  afterEach(() => sqlite.close());
+  afterEach(() => {
+    vi.useRealTimers();
+    sqlite.close();
+  });
 
   function park(
     id: string,
@@ -114,8 +119,7 @@ describe('provider-limit capacity sweep', () => {
         'project',
         'owner',
         `chat-${id}`,
-        // resumeProviderLimitTask checks expiry against the real clock, not NOW.
-        new Date(Math.max(NOW, Date.now()) + 6 * DAY).toISOString(),
+        new Date(NOW + 6 * DAY).toISOString(),
         new Date(NOW - 50 * 60_000).toISOString()
       );
     return wait;
