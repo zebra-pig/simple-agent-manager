@@ -1,0 +1,1296 @@
+From 2a86ffc50cb64a1c6c72cafc6fdc3ba1bac4ff79 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9once=20Aklin?=
+ <18514574+leonceaklin@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:11:16 +0000
+Subject: [PATCH] ci: sync workflows with upstream simple-agent-manager
+ (82038269b6)
+
+Applies upstream's workflow changes from 2c1f03c915 to 82038269b6 on top of
+the fork's workflows. The fork's own lines (APNs/FCM secrets,
+INFOMANIAK_NETWORK_NAME) are kept. edge.yml and cut-version.yml only run in
+raphaeltm/simple-agent-manager, so they stay idle in the fork.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .github/workflows/ci.yml                    |  21 +-
+ .github/workflows/coderabbit-bot-review.yml |  27 +-
+ .github/workflows/codspeed.yml              |   4 +-
+ .github/workflows/cut-version.yml           | 217 ++++++++
+ .github/workflows/deploy-installer.yml      |  88 ++-
+ .github/workflows/deploy-reusable.yml       | 572 +-------------------
+ .github/workflows/edge.yml                  | 124 +++++
+ .github/workflows/installer-artifacts.yml   |   2 +-
+ 8 files changed, 447 insertions(+), 608 deletions(-)
+ create mode 100644 .github/workflows/cut-version.yml
+ create mode 100644 .github/workflows/edge.yml
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 4c1792b8b..ff640220a 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -171,7 +171,6 @@ jobs:
+               - 'apps/web/**'
+               - 'packages/acp-client/**'
+               - 'packages/shared/**'
+-              - 'packages/terminal/**'
+               - 'packages/ui/**'
+               - 'tests/fixtures/diagnostic-secret-canaries.json'
+               # The self-host access-log redaction guard scans App.tsx against this filter.
+@@ -206,7 +205,6 @@ jobs:
+               - 'packages/repo-hosting/**'
+               - 'packages/scheduler-core/**'
+               - 'packages/shared/**'
+-              - 'packages/terminal/**'
+               - 'packages/ui/**'
+               - 'packages/worker-core/**'
+               # apps/installer reads the installer protocol and source cache.
+@@ -292,6 +290,11 @@ jobs:
+               - '.github/workflows/claude.yml'
+               - '.github/workflows/provision*.yml'
+               - '.github/workflows/teardown*.yml'
++              # Release channels: Daily (release.yml), Edge and Versioned, and their step tests.
++              - '.github/workflows/release.yml'
++              - '.github/workflows/edge.yml'
++              - '.github/workflows/cut-version.yml'
++              - 'scripts/quality/release*.test.ts'
+             ci-workflow:
+               - '.github/workflows/ci.yml'
+               - '.github/workflows/codspeed.yml'
+@@ -299,6 +302,7 @@ jobs:
+               - 'scripts/quality/ci*.test.ts'
+               - 'scripts/ci/check-ui-compliance.mjs'
+               - 'scripts/quality/check-ci-skip-markers.ts'
++              - 'scripts/quality/*staging-video*.ts'
+               - 'scripts/quality/check-type-boundaries*.ts'
+               - 'scripts/ci/run-with-apt-mirror-fallback.sh'
+             repo-quality:
+@@ -334,7 +338,6 @@ jobs:
+             web-ui:
+               - 'apps/web/**'
+               - 'packages/ui/**'
+-              - 'packages/terminal/**'
+               - 'packages/acp-client/**'
+             # The helper every browser job installs Chromium through. A change to it
+             # must run those jobs, or it is never exercised against a real runner.
+@@ -567,6 +570,14 @@ jobs:
+           SAM_GITLEAKS_BIN: ${{ runner.temp }}/gitleaks/gitleaks
+         run: pnpm quality:gitleaks:pr
+ 
++      # Keep the media private. This job gates the required aggregate even for backend-only PRs.
++      - name: Require annotated staging MP4
++        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
++        run: pnpm exec tsx scripts/quality/check-staging-video.ts
++        env:
++          GITHUB_TOKEN: ${{ github.token }}
++          SAM_VIDEO_LIBRARY: ${{ vars.SAM_VIDEO_LIBRARY || 'https://app.simple-agent-manager.org/projects/01KHRJGANBBWGDY1NZ0KVF0D4J/library' }}
++
+   # Quick check (also runs on draft PRs). `pnpm build` is this job's first step, so a
+   # separate Build job would only repeat it on another runner.
+   typecheck:
+@@ -1084,7 +1095,7 @@ jobs:
+         run: pnpm quality:node-pool-boundary
+ 
+       - name: CI workflow wiring tests
+-        run: pnpm exec vitest run --config scripts/quality/vitest.config.ts ci-quality-program.test.ts ci-worker-suite.test.ts check-runtime-tunables.test.ts ci-workspace-surfaces.test.ts ci-browser-install.test.ts ci-evidence-token-wiring.test.ts ci-test-shards.test.ts ci-draft-and-gate.test.ts ci-suite-selection.test.ts ci-pr-guards.test.ts ci-skip-markers.test.ts ci-smoke-quality.test.ts check-type-boundaries.test.ts
++        run: pnpm exec vitest run --config scripts/quality/vitest.config.ts ci-quality-program.test.ts ci-worker-suite.test.ts check-runtime-tunables.test.ts ci-workspace-surfaces.test.ts ci-browser-install.test.ts ci-evidence-token-wiring.test.ts ci-test-shards.test.ts ci-draft-and-gate.test.ts ci-suite-selection.test.ts ci-pr-guards.test.ts ci-skip-markers.test.ts ci-staging-video.test.ts ci-smoke-quality.test.ts check-type-boundaries.test.ts
+ 
+   go-vulnerability-diff:
+     name: Go Vulnerability Diff
+@@ -1692,7 +1703,7 @@ jobs:
+ 
+             # Verify pnpm build ran (check for built package outputs)
+             BUILD_FAIL=0
+-            for pkg in packages/shared packages/ui packages/terminal packages/acp-client; do
++            for pkg in packages/shared packages/ui packages/acp-client; do
+               if [ -d "$pkg/dist" ]; then
+                 echo "OK: $pkg/dist exists"
+               else
+diff --git a/.github/workflows/coderabbit-bot-review.yml b/.github/workflows/coderabbit-bot-review.yml
+index a1e80103b..504173ec1 100644
+--- a/.github/workflows/coderabbit-bot-review.yml
++++ b/.github/workflows/coderabbit-bot-review.yml
+@@ -1,11 +1,12 @@
+ name: CodeRabbit Bot PR Review
++run-name: "CodeRabbit review request for PR #${{ inputs.pr_number }}"
+ 
++# Dispatch-only. Agents run it by hand for each PR:
++#   gh workflow run coderabbit-bot-review.yml --ref main -f pr_number=<n>
++# A pull_request_target trigger used to run it on the `coderabbit-review` label, but
++# those runs always failed at startup, so it was removed on 2026-12-22.
++# See .claude/rules/25-review-merge-gate.md.
+ on:
+-  pull_request_target:
+-    types:
+-      - labeled
+-      - ready_for_review
+-      - reopened
+   workflow_dispatch:
+     inputs:
+       pr_number:
+@@ -16,33 +17,21 @@ on:
+ permissions: {}
+ 
+ concurrency:
+-  group: coderabbit-review-${{ github.event.pull_request.number || inputs.pr_number }}
++  group: coderabbit-review-${{ inputs.pr_number }}
+   cancel-in-progress: true
+ 
+ jobs:
+   request-review:
+     name: Request CodeRabbit review
+-    if: >-
+-      github.event_name == 'workflow_dispatch' ||
+-      (github.event.pull_request.user.login == 'simple-agent-manager[bot]' &&
+-       github.event.pull_request.draft == false &&
+-       contains(github.event.pull_request.labels.*.name, 'coderabbit-review') &&
+-       (github.event.action != 'labeled' || github.event.label.name == 'coderabbit-review'))
+     runs-on: ubuntu-24.04
+     steps:
+       - name: Resolve pull request
+         id: pr
+         env:
+           GH_TOKEN: ${{ github.token }}
+-          EVENT_NAME: ${{ github.event_name }}
+-          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+         run: |
+-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+-            pr_number="$INPUT_PR_NUMBER"
+-          else
+-            pr_number="$EVENT_PR_NUMBER"
+-          fi
++          pr_number="$INPUT_PR_NUMBER"
+ 
+           gh pr view "$pr_number" --repo "$GITHUB_REPOSITORY" --json number,state --jq '
+             if .state != "OPEN" then error("PR is not open") else .number end
+diff --git a/.github/workflows/codspeed.yml b/.github/workflows/codspeed.yml
+index 260151941..df85b3efb 100644
+--- a/.github/workflows/codspeed.yml
++++ b/.github/workflows/codspeed.yml
+@@ -63,7 +63,7 @@ jobs:
+         run: bash scripts/ci/run-with-apt-mirror-fallback.sh sudo apt-get update -o APT::Update::Error-Mode=any
+ 
+       - name: Run benchmarks
+-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
++        uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5.8.3
+         with:
+           mode: simulation
+           run: pnpm exec vitest bench --config scripts/benchmarks/vitest.config.ts --run
+@@ -86,7 +86,7 @@ jobs:
+       - name: Prepare apt indexes for benchmark dependencies
+         run: bash scripts/ci/run-with-apt-mirror-fallback.sh sudo apt-get update -o APT::Update::Error-Mode=any
+       - name: Run VM agent benchmarks
+-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
++        uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5.8.3
+         with:
+           mode: walltime
+           working-directory: packages/vm-agent
+diff --git a/.github/workflows/cut-version.yml b/.github/workflows/cut-version.yml
+new file mode 100644
+index 000000000..c5aed0ab1
+--- /dev/null
++++ b/.github/workflows/cut-version.yml
+@@ -0,0 +1,217 @@
++name: Cut Version
++
++# The Versioned release channel (apps/installer/src/service/release-channels.ts): a numbered
++# version `vMAJOR.MINOR.PATCH` with a GitHub Release, cut by hand from a commit that already
++# passed main CI (by default the newest Daily release). Versions only move forward: a new
++# version must be higher than every existing one and contain the previous version's commit.
++# Safe to re-run: an existing tag at the same commit is reused, and an existing release skips.
++#
++# A version's major is at most three digits, so a version tag can never match the Daily
++# `vYYYY.MM.DD[.N]` shape that installation services deployed before channels still read.
++
++on:
++  workflow_dispatch:
++    inputs:
++      version:
++        description: 'Version to cut, MAJOR.MINOR.PATCH (for example 1.2.0; a leading v is allowed)'
++        required: true
++        type: string
++      commit:
++        description: 'Full 40-character main commit to release (default: the newest Daily release)'
++        required: false
++        type: string
++        default: ''
++      dry_run:
++        description: 'Report the version and commit that would be released, without creating anything'
++        required: false
++        type: boolean
++        default: false
++
++permissions: {}
++
++concurrency:
++  group: cut-version
++  cancel-in-progress: false
++
++jobs:
++  version:
++    name: Tag and release a numbered version
++    if: github.repository == 'raphaeltm/simple-agent-manager'
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write
++      actions: read
++    steps:
++      - name: Checkout
++        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          fetch-depth: 0
++
++      - name: Configure git
++        run: |
++          git config user.name "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++
++      - name: Resolve the version
++        id: resolve
++        env:
++          GH_TOKEN: ${{ github.token }}
++          GH_REPOSITORY: ${{ github.repository }}
++          VERSION_INPUT: ${{ inputs.version }}
++          COMMIT_INPUT: ${{ inputs.commit }}
++          DRY_RUN: ${{ inputs.dry_run }}
++        run: |
++          # A major of at most three digits keeps every version tag out of the Daily shape.
++          VERSION="${VERSION_INPUT#v}"
++          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
++            echo "::error::The version must be MAJOR.MINOR.PATCH, each 0-999 without leading zeros (got: '$VERSION_INPUT')."
++            exit 1
++          fi
++          TAG="v${VERSION}"
++
++          # A dispatch from another ref runs that ref's copy of this workflow.
++          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
++            echo "::error::Versions are cut from main only. Dispatch from another ref with dry_run enabled."
++            exit 1
++          fi
++
++          git fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main'
++          git fetch --quiet --force origin '+refs/tags/*:refs/tags/*'
++
++          if [ -z "$COMMIT_INPUT" ]; then
++            DAILY=$(git tag --list 'v*' | grep -E '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]{1,4})?$' | sort -V | tail -n 1 || true)
++            if [ -z "$DAILY" ]; then
++              echo "::error::There is no Daily release to cut a version from. Name a commit."
++              exit 1
++            fi
++            SHA=$(git rev-list -n 1 "refs/tags/${DAILY}")
++            echo "Using the newest Daily release, $DAILY ($SHA)."
++          else
++            SHA="$COMMIT_INPUT"
++            if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
++              echo "::error::The commit must be a full 40-character lowercase SHA (got: '$COMMIT_INPUT')."
++              exit 1
++            fi
++            if ! git cat-file -e "${SHA}^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
++              echo "::error::Commit $SHA is not on main."
++              exit 1
++            fi
++            green=$(
++              gh api "repos/${GH_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&status=success&per_page=1" \
++                --jq '.total_count'
++            )
++            if ! [[ "$green" =~ ^[0-9]+$ ]] || [ "$green" -lt 1 ]; then
++              echo "::error::Commit $SHA has no successful main CI run."
++              exit 1
++            fi
++          fi
++
++          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
++            TAG_SHA=$(git rev-list -n 1 "refs/tags/${TAG}")
++            if [ "$TAG_SHA" != "$SHA" ]; then
++              echo "::error::$TAG already exists at $TAG_SHA, not $SHA. Choose another version."
++              exit 1
++            fi
++            if gh release view "$TAG" --repo "$GH_REPOSITORY" >/dev/null 2>&1; then
++              echo "$TAG is already released at $SHA. Nothing to do."
++              echo "skip=true" >> "$GITHUB_OUTPUT"
++              exit 0
++            fi
++            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
++          else
++            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
++          fi
++
++          # Forward only: higher than every other version, and containing the previous one.
++          PREVIOUS=$(git tag --list 'v*' | grep -E '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$' | grep -vxF "$TAG" | sort -V | tail -n 1 || true)
++          if [ -n "$PREVIOUS" ]; then
++            if [ "$(printf '%s\n%s\n' "$PREVIOUS" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
++              echo "::error::$TAG is not higher than the newest version, $PREVIOUS."
++              exit 1
++            fi
++            PREVIOUS_SHA=$(git rev-list -n 1 "refs/tags/${PREVIOUS}")
++            if ! git merge-base --is-ancestor "$PREVIOUS_SHA" "$SHA"; then
++              echo "::error::$SHA does not contain $PREVIOUS ($PREVIOUS_SHA): versions only move forward."
++              exit 1
++            fi
++          fi
++
++          {
++            echo "tag=$TAG"
++            echo "sha=$SHA"
++            echo "previous_tag=$PREVIOUS"
++            echo "skip=false"
++          } >> "$GITHUB_OUTPUT"
++          echo "Version $TAG at $SHA${PREVIOUS:+ (previous version $PREVIOUS)}."
++
++      - name: Report dry run
++        if: steps.resolve.outputs.skip != 'true' && inputs.dry_run == true
++        env:
++          TAG: ${{ steps.resolve.outputs.tag }}
++          SHA: ${{ steps.resolve.outputs.sha }}
++        run: |
++          echo "Dry run: would release $SHA as $TAG. Nothing was created."
++          echo "Dry run: would release \`$SHA\` as \`$TAG\`. Nothing was created." >> "$GITHUB_STEP_SUMMARY"
++
++      - name: Create tag and release
++        if: steps.resolve.outputs.skip != 'true' && inputs.dry_run != true
++        env:
++          GH_TOKEN: ${{ github.token }}
++          GH_REPOSITORY: ${{ github.repository }}
++          GH_SERVER_URL: ${{ github.server_url }}
++          TAG: ${{ steps.resolve.outputs.tag }}
++          SHA: ${{ steps.resolve.outputs.sha }}
++          TAG_EXISTS: ${{ steps.resolve.outputs.tag_exists }}
++          PREVIOUS_TAG: ${{ steps.resolve.outputs.previous_tag }}
++          # GitHub rejects a release body over 125,000 characters with HTTP 422.
++          RELEASE_NOTES_MAX_BYTES: ${{ vars.RELEASE_NOTES_MAX_BYTES || '120000' }}
++        run: |
++          case "$RELEASE_NOTES_MAX_BYTES" in
++            '' | *[!0-9]*)
++              echo "::error::RELEASE_NOTES_MAX_BYTES must be a positive integer (got: '$RELEASE_NOTES_MAX_BYTES')"
++              exit 1
++              ;;
++            *) ;;
++          esac
++          if [ "$RELEASE_NOTES_MAX_BYTES" -le 0 ]; then
++            echo "::error::RELEASE_NOTES_MAX_BYTES must be greater than zero (got: '$RELEASE_NOTES_MAX_BYTES')"
++            exit 1
++          fi
++
++          if [ "$TAG_EXISTS" != "true" ]; then
++            git tag -a "$TAG" "$SHA" -m "SAM $TAG"
++            git push origin "refs/tags/${TAG}"
++          fi
++
++          NOTES_FILE="${RUNNER_TEMP:-/tmp}/version-notes.md"
++          notes_args=(--method POST "repos/${GH_REPOSITORY}/releases/generate-notes" -f "tag_name=${TAG}" -f "target_commitish=${SHA}")
++          # Bounded by the previous version when there is one; the first version links instead
++          # when its notes do not fit.
++          if [ -n "$PREVIOUS_TAG" ]; then
++            notes_args+=(-f "previous_tag_name=${PREVIOUS_TAG}")
++            CHANGELOG_URL="${GH_SERVER_URL}/${GH_REPOSITORY}/compare/${PREVIOUS_TAG}...${TAG}"
++          else
++            CHANGELOG_URL="${GH_SERVER_URL}/${GH_REPOSITORY}/commits/${TAG}"
++          fi
++          gh api "${notes_args[@]}" --jq '.body' > "$NOTES_FILE"
++          if [ "$(wc -c < "$NOTES_FILE")" -gt "$RELEASE_NOTES_MAX_BYTES" ]; then
++            {
++              echo "Version commit \`${SHA}\`."
++              echo
++              echo "Generated release notes exceeded GitHub's release body limit and were omitted."
++              echo
++              echo "Full changelog: ${CHANGELOG_URL}"
++            } > "$NOTES_FILE"
++          fi
++
++          # Never marked latest: installations read prebuilt artifacts from the latest release,
++          # which stays the newest Daily one (release.yml).
++          gh release create "$TAG" \
++            --repo "$GH_REPOSITORY" \
++            --target "$SHA" \
++            --verify-tag \
++            --notes-file "$NOTES_FILE" \
++            --latest=false \
++            --title "SAM $TAG"
++          echo "Released $TAG at $SHA."
++          echo "Released \`$TAG\` at \`$SHA\`." >> "$GITHUB_STEP_SUMMARY"
+diff --git a/.github/workflows/deploy-installer.yml b/.github/workflows/deploy-installer.yml
+index cac58d766..85dab9d50 100644
+--- a/.github/workflows/deploy-installer.yml
++++ b/.github/workflows/deploy-installer.yml
+@@ -19,6 +19,10 @@ on:
+         type: choice
+         options: [staging, production]
+         default: staging
++      keep_recipe_installer:
++        description: 'Staging only: leave the installer the documented recipe deploys in place for a manual check (the next staging dispatch removes it)'
++        type: boolean
++        default: false
+       mode:
+         description: 'Installer capability mode (preserve keeps the currently deployed mode and consent scopes)'
+         type: choice
+@@ -83,8 +87,51 @@ jobs:
+           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+           BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+           INSTALLER_ENVIRONMENT: staging
++      # The recipe in the public installer guide, run as written: no domain, mode or commit
++      # is supplied, so the defaults a self-hoster gets are what is tested. It uses its own
++      # installer name so the staging installer below is untouched. Removing first clears
++      # anything a failed run left behind and makes every deploy a first deploy.
++      - name: Documented own-account recipe (remove, deploy, check)
++        if: github.event_name == 'workflow_dispatch' && inputs.environment == 'staging'
++        run: |
++          unset GITHUB_SHA
++          pnpm --filter @simple-agent-manager/installer run remove
++          pnpm --filter @simple-agent-manager/installer run deploy
++          pnpm --filter @simple-agent-manager/installer run check-live
++        env:
++          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
++          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
++          INSTALLER_ENVIRONMENT: recipe-check
++          REMOVE_OAUTH_CLIENT: 'true'
++          # The recipe's check must see the public pages and the sign-in redirect. If
++          # Cloudflare ever answers this runner with a challenge on workers.dev, the
++          # Cloudflare API check is not accepted in their place and the step fails.
++          INSTALLER_REQUIRE_PUBLIC_CHECK: 'true'
++          # The staging deployment token cannot manage OAuth clients; a self-hoster's
++          # single token can, and then this variable is not needed.
++          OAUTH_REGISTRATION_TOKEN: ${{ secrets.OAUTH_REGISTRATION_TOKEN }}
++      - name: Remove the recipe installer
++        if: >-
++          always() && !inputs.keep_recipe_installer &&
++          github.event_name == 'workflow_dispatch' && inputs.environment == 'staging'
++        run: pnpm --filter @simple-agent-manager/installer run remove
++        env:
++          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
++          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
++          INSTALLER_ENVIRONMENT: recipe-check
++          REMOVE_OAUTH_CLIENT: 'true'
++          OAUTH_REGISTRATION_TOKEN: ${{ secrets.OAUTH_REGISTRATION_TOKEN }}
++      # This workflow's installer is served at install.<BASE_DOMAIN>. The deploy command
++      # itself no longer needs a domain (without one it uses the account's workers.dev
++      # address), so the requirement is enforced here, and the check below is told the
++      # address it must find.
+       - name: Deploy isolated installer and configure OAuth
+-        run: pnpm --filter @simple-agent-manager/installer run deploy
++        run: |
++          if [ -z "$BASE_DOMAIN" ]; then
++            echo "::error::BASE_DOMAIN is not set for this environment; this workflow only deploys the installer at install.<BASE_DOMAIN>."
++            exit 1
++          fi
++          pnpm --filter @simple-agent-manager/installer run deploy
+         env:
+           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+@@ -94,31 +141,24 @@ jobs:
+           # (pushes are main only, so production), otherwise preserve.
+           INSTALLER_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || vars.INSTALLER_MODE || 'preserve' }}
+           OAUTH_REGISTRATION_TOKEN: ${{ secrets.OAUTH_REGISTRATION_TOKEN }}
+-          # Release download URL for prebuilt artifacts (installer-artifacts.yml).
+-          ARTIFACT_BASE_URL: ${{ vars.INSTALLER_ARTIFACT_BASE_URL }}
++          # Prebuilt artifacts (installer-artifacts.yml) are used only where the GitHub
++          # Environment names their location; otherwise the installer builds from source.
++          ARTIFACT_BASE_URL: ${{ vars.INSTALLER_ARTIFACT_BASE_URL || 'none' }}
++      # The same check the recipe step uses, which expects full mode there: a fresh installer
++      # must be able to install SAM. SAM's own domains answer CI runners with a Cloudflare
++      # challenge, in which case it verifies the deployed commit, mode and OAuth secrets
++      # through the Cloudflare API and says that sign-in was not exercised.
+       - name: Verify deployed version
++        run: pnpm --filter @simple-agent-manager/installer run check-live
+         env:
+-          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+-        run: |
+-          node --input-type=module - <<'JS'
+-          // A freshly written Worker secret or version can take a few seconds to
+-          // reach every edge, so poll briefly instead of failing on the first read.
+-          const deadline = Date.now() + Number(process.env.INSTALLER_READY_TIMEOUT_MS || 60000);
+-          let last = 'no response';
+-          for (;;) {
+-            try {
+-              const response = await fetch(`https://install.${process.env.BASE_DOMAIN}/health`, { cache: 'no-store' });
+-              const data = await response.json();
+-              last = `status=${response.status} sha=${data.sha} oauthConfigured=${data.oauthConfigured}`;
+-              if (response.ok && data.sha === process.env.GITHUB_SHA && data.oauthConfigured) break;
+-            } catch (error) {
+-              last = `request failed: ${error instanceof Error ? error.name : 'unknown'}`;
+-            }
+-            if (Date.now() >= deadline) throw new Error(`Installer readiness check failed; ${last}`);
+-            await new Promise((resolve) => setTimeout(resolve, 3000));
+-          }
+-          console.log('Installer health and deployed commit verified');
+-          JS
++          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
++          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
++          INSTALLER_ENVIRONMENT: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}
++          # The same value the deploy step above was given as INSTALLER_MODE. For `preserve`
++          # (the default) the check takes the mode from the Worker's settings, so an installer
++          # deliberately left in bootstrap mode is not failed.
++          INSTALLER_EXPECTED_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || vars.INSTALLER_MODE || 'preserve' }}
++          INSTALLER_EXPECTED_ORIGIN: https://install.${{ vars.BASE_DOMAIN }}
+ 
+   # The internal repo fill at full size (apps/installer/scripts/artifacts-fill-smoke.ts): a
+   # throwaway Artifacts repo in the staging account, filled with SAM main by the service's own
+diff --git a/.github/workflows/deploy-reusable.yml b/.github/workflows/deploy-reusable.yml
+index 0db58559b..ed3664205 100644
+--- a/.github/workflows/deploy-reusable.yml
++++ b/.github/workflows/deploy-reusable.yml
+@@ -246,6 +246,8 @@ jobs:
+           DEPLOY_ENV: ${{ steps.deploy_resources.outputs.environment }}
+           CONTAINER_ROLLOUT_TIMEOUT_MS: ${{ vars.CONTAINER_ROLLOUT_TIMEOUT_MS }}
+           CONTAINER_ROLLOUT_POLL_INTERVAL_MS: ${{ vars.CONTAINER_ROLLOUT_POLL_INTERVAL_MS }}
++          CONTAINER_SNAPSHOT_RETRY_INITIAL_MS: ${{ vars.CONTAINER_SNAPSHOT_RETRY_INITIAL_MS }}
++          CONTAINER_SNAPSHOT_RETRY_MAX_MS: ${{ vars.CONTAINER_SNAPSHOT_RETRY_MAX_MS }}
+ 
+       # Opt-in only: legacy mutations below are disabled for the whole job when
+       # this path is selected. Production callers retain the false default.
+@@ -566,7 +568,7 @@ jobs:
+       - name: Sync Wrangler Config (API + Tail Worker)
+         if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true) }}
+         run: pnpm tsx scripts/deploy/sync-wrangler-config.ts
+-        env:
++        env: &wrangler_sync_env
+           PULUMI_STACK: ${{ steps.pulumi-select.outputs.stack_name }}
+           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+@@ -1227,7 +1229,6 @@ jobs:
+         env:
+           VITE_API_URL: https://api.${{ steps.deploy_resources.outputs.base_domain }}
+           VITE_PUBLIC_WEBSITE_URL: ${{ vars.PUBLIC_WEBSITE_URL || '' }}
+-          VITE_FEATURE_MULTI_TERMINAL: 'true'
+           VITE_DEBUG_DIAGNOSIS_EVENT_MAX_PAGES: ${{ vars.VITE_DEBUG_DIAGNOSIS_EVENT_MAX_PAGES || '100' }}
+           VITE_PROJECT_LIST_LIMIT: ${{ vars.VITE_PROJECT_LIST_LIMIT || '50' }}
+           VITE_PROJECT_POLL_INTERVAL_MS: ${{ vars.VITE_PROJECT_POLL_INTERVAL_MS || '30000' }}
+@@ -1370,27 +1371,18 @@ jobs:
+           docker info --format '{{json .RegistryConfig.Mirrors}}'
+ 
+       # Instant container images are keyed by every input that can change them
+-      # (scripts/deploy/container-image-inputs.ts). An image already in the account
+-      # registry for the same key is deployed by digest: no build, no push, and no
+-      # container rollout when it is the running image. A new key builds and pushes,
++      # (scripts/deploy/container-image-inputs.ts). An image that an earlier deploy
++      # pushed and recorded for the same key is deployed by digest: no build, no push,
++      # and no container rollout when it is the running image. A new key builds and pushes,
+       # and the rollout gate below waits as before. Any doubt (unrecognised
+       # Dockerfile shape, failed fingerprint, registry error) leaves the Dockerfile
+       # in place so Wrangler builds it as it always did. Set the
+       # CONTAINER_IMAGE_REUSE_ENABLED variable to 'false' to always build that way.
+       - name: Install uv for container image fingerprints
+         if: ${{ !inputs.use_shared_engine && inputs.dry_run != true && vars.CONTAINER_IMAGE_REUSE_ENABLED != 'false' }}
+-        # Same pinned release as apps/api/Dockerfile.vm-agent-container. Resolves
+-        # the image's PyPI tools to detect upstream releases; a failure here only
+-        # disables reuse for that image.
+-        # The installer itself checks the sha256 of the uv archive it downloads.
+-        run: |
+-          set -euo pipefail
+-          if curl -LsSf --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/uv-install.sh" https://astral.sh/uv/0.13.8/install.sh &&
+-             echo "4d8fa56e00f16b66feecacbd943773c61d61ab768b13856de350d86fd8740e2f  $RUNNER_TEMP/uv-install.sh" | sha256sum --check --status; then
+-            env UV_INSTALL_DIR="$RUNNER_TEMP/uv" UV_NO_MODIFY_PATH=1 sh "$RUNNER_TEMP/uv-install.sh" || echo "::warning::uv install failed; the VM-agent image will be built, not reused"
+-          else
+-            echo "::warning::uv installer missing or changed; the VM-agent image will be built, not reused"
+-          fi
++        # Resolves the image's PyPI tools to detect upstream releases; a failure
++        # here only disables reuse for that image.
++        run: bash scripts/deploy/install-uv.sh "$RUNNER_TEMP/uv"
+ 
+       - name: Resolve container images
+         if: ${{ !inputs.use_shared_engine && inputs.dry_run != true && vars.CONTAINER_IMAGE_REUSE_ENABLED != 'false' }}
+@@ -1401,6 +1393,11 @@ jobs:
+           API_WORKER_NAME: ${{ steps.deploy_resources.outputs.api_worker }}
+           DEPLOY_ENV: ${{ steps.deploy_resources.outputs.environment }}
+           UV_BIN: ${{ runner.temp }}/uv/uv
++          # Signed records of the images earlier deploys pushed (container-image-records.ts).
++          PULUMI_STATE_BUCKET: ${{ steps.deploy_resources.outputs.pulumi_state_bucket }}
++          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
++          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
++          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+           CONTAINER_IMAGE_FINGERPRINT_TIMEOUT_MS: ${{ vars.CONTAINER_IMAGE_FINGERPRINT_TIMEOUT_MS }}
+           CONTAINER_REGISTRY_CREDENTIAL_MINUTES: ${{ vars.CONTAINER_REGISTRY_CREDENTIAL_MINUTES }}
+ 
+@@ -1447,546 +1444,7 @@ jobs:
+         run: |
+           rm -f .wrangler/tail-worker-first-deploy
+           pnpm tsx scripts/deploy/sync-wrangler-config.ts
+-        env:
+-          PULUMI_STACK: ${{ steps.pulumi-select.outputs.stack_name }}
+-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+-          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+-          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+-          BASE_DOMAIN: ${{ steps.deploy_resources.outputs.base_domain }}
+-          RESOURCE_PREFIX: ${{ steps.deploy_resources.outputs.prefix }}
+-          VM_AGENT_REQUIRED_VERSION: ${{ steps.deploy-sha.outputs.agent_version }}
+-          D1_SESSION_MODE: ${{ vars.D1_SESSION_MODE }}
+-          REQUIRE_APPROVAL: ${{ vars.REQUIRE_APPROVAL }}
+-          CRON_SWEEPS_ENABLED_KV_KEY: ${{ vars.CRON_SWEEPS_ENABLED_KV_KEY }}
+-          DO_ALARMS_ENABLED_KV_KEY: ${{ vars.DO_ALARMS_ENABLED_KV_KEY }}
+-          CONTROL_LOOP_KILL_SWITCH_CACHE_MS: ${{ vars.CONTROL_LOOP_KILL_SWITCH_CACHE_MS }}
+-          CONTROL_LOOP_DISABLED_ALARM_RETRY_MS: ${{ vars.CONTROL_LOOP_DISABLED_ALARM_RETRY_MS }}
+-          CRON_FAILURE_NOTIFICATION_THROTTLE_MS: ${{ vars.CRON_FAILURE_NOTIFICATION_THROTTLE_MS }}
+-          CRON_FAILURE_NOTIFICATION_KV_PREFIX: ${{ vars.CRON_FAILURE_NOTIFICATION_KV_PREFIX }}
+-          NODE_LIFECYCLE_MAX_DESTROYING_AGE_MS: ${{ vars.NODE_LIFECYCLE_MAX_DESTROYING_AGE_MS }}
+-          NODE_WORKSPACE_IDLE_TIMEOUT_MS: ${{ vars.NODE_WORKSPACE_IDLE_TIMEOUT_MS }}
+-          NODE_EMPTY_WARM_HANDOFF_GRACE_MS: ${{ vars.NODE_EMPTY_WARM_HANDOFF_GRACE_MS }}
+-          NODE_CLEANUP_FAILURE_BACKOFF_MS: ${{ vars.NODE_CLEANUP_FAILURE_BACKOFF_MS }}
+-          NODE_UNHEALTHY_DRAIN_AFTER_MS: ${{ vars.NODE_UNHEALTHY_DRAIN_AFTER_MS }}
+-          NODE_UNHEALTHY_RELEASE_AFTER_MS: ${{ vars.NODE_UNHEALTHY_RELEASE_AFTER_MS }}
+-          NODE_UNHEALTHY_FLEET_MAX_FRACTION: ${{ vars.NODE_UNHEALTHY_FLEET_MAX_FRACTION }}
+-          NODE_UNHEALTHY_FLEET_MIN_NODES: ${{ vars.NODE_UNHEALTHY_FLEET_MIN_NODES }}
+-          NODE_UNHEALTHY_RETRY_MS: ${{ vars.NODE_UNHEALTHY_RETRY_MS }}
+-          NODE_UNHEALTHY_PRESERVATION_TIMEOUT_MS: ${{ vars.NODE_UNHEALTHY_PRESERVATION_TIMEOUT_MS }}
+-          NODE_AGENT_REQUEST_TIMEOUT_MS: ${{ vars.NODE_AGENT_REQUEST_TIMEOUT_MS }}
+-          NODE_AGENT_BACKGROUND_REQUEST_TIMEOUT_MS: ${{ vars.NODE_AGENT_BACKGROUND_REQUEST_TIMEOUT_MS }}
+-          WORKSPACE_DELETION_RETRY_BASE_MS: ${{ vars.WORKSPACE_DELETION_RETRY_BASE_MS }}
+-          WORKSPACE_DELETION_RETRY_MAX_MS: ${{ vars.WORKSPACE_DELETION_RETRY_MAX_MS }}
+-          WORKSPACE_DELETION_MAX_RESIDENCE_MS: ${{ vars.WORKSPACE_DELETION_MAX_RESIDENCE_MS }}
+-          WORKSPACE_DELETION_ALARM_BATCH_SIZE: ${{ vars.WORKSPACE_DELETION_ALARM_BATCH_SIZE }}
+-          WORKSPACE_DELETION_CALLBACK_SIGNAL_TTL_SECONDS: ${{ vars.WORKSPACE_DELETION_CALLBACK_SIGNAL_TTL_SECONDS }}
+-          WORKSPACE_DELETION_CALLBACK_SIGNAL_CLEANUP_LIMIT: ${{ vars.WORKSPACE_DELETION_CALLBACK_SIGNAL_CLEANUP_LIMIT }}
+-          WORKSPACE_DELETION_DIAGNOSTIC_MAX_LENGTH: ${{ vars.WORKSPACE_DELETION_DIAGNOSTIC_MAX_LENGTH }}
+-          DIAGNOSIS_COMPLETED_STEP_MIN_DELAY_MS: ${{ vars.DIAGNOSIS_COMPLETED_STEP_MIN_DELAY_MS }}
+-          ORCHESTRATOR_ZERO_TASK_GRACE_MS: ${{ vars.ORCHESTRATOR_ZERO_TASK_GRACE_MS }}
+-          ORCHESTRATOR_MAX_MISSION_LIFETIME_MS: ${{ vars.ORCHESTRATOR_MAX_MISSION_LIFETIME_MS }}
+-          ORCHESTRATOR_WAIT_RECONCILE_INTERVAL_MS: ${{ vars.ORCHESTRATOR_WAIT_RECONCILE_INTERVAL_MS }}
+-          ORCHESTRATOR_WAIT_MAX_CHILDREN: ${{ vars.ORCHESTRATOR_WAIT_MAX_CHILDREN }}
+-          ORCHESTRATOR_WAIT_MAX_ACTIVE_PER_PROJECT: ${{ vars.ORCHESTRATOR_WAIT_MAX_ACTIVE_PER_PROJECT }}
+-          ORCHESTRATOR_WAIT_MAX_DURATION_MS: ${{ vars.ORCHESTRATOR_WAIT_MAX_DURATION_MS }}
+-          ORCHESTRATOR_WAIT_MAX_CANDIDATES_PER_ALARM: ${{ vars.ORCHESTRATOR_WAIT_MAX_CANDIDATES_PER_ALARM }}
+-          SETUP_FORCE: ${{ vars.SETUP_FORCE }}
+-          HETZNER_BASE_IMAGE: ${{ vars.HETZNER_BASE_IMAGE }}
+-          DEPLOYMENT_DEFAULT_CPU_LIMIT_MILLIS: ${{ vars.DEPLOYMENT_DEFAULT_CPU_LIMIT_MILLIS }}
+-          DEPLOYMENT_DEFAULT_MEMORY_LIMIT_MB: ${{ vars.DEPLOYMENT_DEFAULT_MEMORY_LIMIT_MB }}
+-          DEPLOYMENT_DEFAULT_ROOT_DISK_MB: ${{ vars.DEPLOYMENT_DEFAULT_ROOT_DISK_MB }}
+-          DEPLOYMENT_RELEASE_RETENTION_ENABLED: ${{ vars.DEPLOYMENT_RELEASE_RETENTION_ENABLED }}
+-          DEPLOYMENT_RELEASE_RETENTION_COUNT: ${{ vars.DEPLOYMENT_RELEASE_RETENTION_COUNT }}
+-          DEPLOYMENT_RELEASE_RETENTION_BATCH_SIZE: ${{ vars.DEPLOYMENT_RELEASE_RETENTION_BATCH_SIZE }}
+-          DEPLOYMENT_RELEASE_RETENTION_INTERVAL_HOURS: ${{ vars.DEPLOYMENT_RELEASE_RETENTION_INTERVAL_HOURS }}
+-          DEPLOYMENT_RELEASE_RETENTION_LAST_RUN_KV_KEY: ${{ vars.DEPLOYMENT_RELEASE_RETENTION_LAST_RUN_KV_KEY }}
+-          DEPLOYMENT_RELEASE_RECONCILIATION_ENABLED: ${{ vars.DEPLOYMENT_RELEASE_RECONCILIATION_ENABLED }}
+-          DEPLOYMENT_RELEASE_RECONCILIATION_BATCH_SIZE: ${{ vars.DEPLOYMENT_RELEASE_RECONCILIATION_BATCH_SIZE }}
+-          DEPLOYMENT_RELEASE_RECONCILIATION_STALE_HOURS: ${{ vars.DEPLOYMENT_RELEASE_RECONCILIATION_STALE_HOURS }}
+-          DEPLOYMENT_RELEASE_RECONCILIATION_ACTIVITY_GRACE_HOURS: ${{ vars.DEPLOYMENT_RELEASE_RECONCILIATION_ACTIVITY_GRACE_HOURS }}
+-          DEPLOYMENT_IMAGE_RESOLVE_REQUEST_TIMEOUT_MS: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_REQUEST_TIMEOUT_MS }}
+-          DEPLOYMENT_IMAGE_RESOLVE_TOTAL_TIMEOUT_MS: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_TOTAL_TIMEOUT_MS }}
+-          DEPLOYMENT_IMAGE_RESOLVE_MAX_FETCH_ATTEMPTS: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_MAX_FETCH_ATTEMPTS }}
+-          DEPLOYMENT_IMAGE_RESOLVE_MAX_REDIRECTS: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_MAX_REDIRECTS }}
+-          DEPLOYMENT_IMAGE_RESOLVE_TOKEN_RESPONSE_MAX_BYTES: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_TOKEN_RESPONSE_MAX_BYTES }}
+-          DEPLOYMENT_IMAGE_RESOLVE_MAX_CONCURRENT_FETCHES: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_MAX_CONCURRENT_FETCHES }}
+-          DEPLOYMENT_IMAGE_RESOLVE_MAX_SERVICES: ${{ vars.DEPLOYMENT_IMAGE_RESOLVE_MAX_SERVICES }}
+-          SESSION_SNAPSHOT_PURGE_ENABLED: ${{ vars.SESSION_SNAPSHOT_PURGE_ENABLED }}
+-          SESSION_SNAPSHOT_PURGE_BATCH_SIZE: ${{ vars.SESSION_SNAPSHOT_PURGE_BATCH_SIZE }}
+-          SESSION_SNAPSHOT_RECOVERY_MAX_ATTEMPTS: ${{ vars.SESSION_SNAPSHOT_RECOVERY_MAX_ATTEMPTS }}
+-          SESSION_SNAPSHOT_R2_PREFIX: ${{ vars.SESSION_SNAPSHOT_R2_PREFIX }}
+-          SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES: ${{ vars.SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES }}
+-          SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES: ${{ vars.SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES }}
+-          SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS: ${{ vars.SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS }}
+-          SESSION_SNAPSHOT_REQUEST_TIMEOUT_MS: ${{ vars.SESSION_SNAPSHOT_REQUEST_TIMEOUT_MS }}
+-          SESSION_SNAPSHOT_POLL_INTERVAL_MS: ${{ vars.SESSION_SNAPSHOT_POLL_INTERVAL_MS }}
+-          SESSION_SNAPSHOT_OPERATION_TIMEOUT: ${{ vars.SESSION_SNAPSHOT_OPERATION_TIMEOUT }}
+-          CLI_RECEIPT_REQUEST_MAX_BYTES: ${{ vars.CLI_RECEIPT_REQUEST_MAX_BYTES }}
+-          CLI_RECEIPT_RESPONSE_MAX_BYTES: ${{ vars.CLI_RECEIPT_RESPONSE_MAX_BYTES }}
+-          SESSION_SNAPSHOT_JSON_BODY_MAX_BYTES: ${{ vars.SESSION_SNAPSHOT_JSON_BODY_MAX_BYTES }}
+-          SESSION_SLEEP_AFTER_MS: ${{ vars.SESSION_SLEEP_AFTER_MS }}
+-          SESSION_SLEEP_SWEEP_BATCH_SIZE: ${{ vars.SESSION_SLEEP_SWEEP_BATCH_SIZE }}
+-          SESSION_SLEEP_SWEEP_WALL_BUDGET_MS: ${{ vars.SESSION_SLEEP_SWEEP_WALL_BUDGET_MS }}
+-          SESSION_SLEEP_RETRY_DELAY_MS: ${{ vars.SESSION_SLEEP_RETRY_DELAY_MS }}
+-          SESSION_SLEEP_MAX_ATTEMPTS: ${{ vars.SESSION_SLEEP_MAX_ATTEMPTS }}
+-          SESSION_SLEEP_FAILURE_MAX_ATTEMPTS: ${{ vars.SESSION_SLEEP_FAILURE_MAX_ATTEMPTS }}
+-          SESSION_SLEEP_FAILURE_MAX_ELAPSED_MS: ${{ vars.SESSION_SLEEP_FAILURE_MAX_ELAPSED_MS }}
+-          SESSION_SLEEP_CLAIM_LEASE_MS: ${{ vars.SESSION_SLEEP_CLAIM_LEASE_MS }}
+-          FAILED_TASK_PRESERVATION_MAX_WAIT_MS: ${{ vars.FAILED_TASK_PRESERVATION_MAX_WAIT_MS }}
+-          HARNESS_BACKGROUND_WORK_LEASE_MS: ${{ vars.HARNESS_BACKGROUND_WORK_LEASE_MS }}
+-          HARNESS_BACKGROUND_WORK_MAX_DURATION_MS: ${{ vars.HARNESS_BACKGROUND_WORK_MAX_DURATION_MS }}
+-          ACP_ACTIVITY_ADMISSION_ENABLED: ${{ vars.ACP_ACTIVITY_ADMISSION_ENABLED }}
+-          ACP_ACTIVITY_COALESCE_WINDOW_MS: ${{ vars.ACP_ACTIVITY_COALESCE_WINDOW_MS }}
+-          ACP_ACTIVITY_COALESCE_TTL_MS: ${{ vars.ACP_ACTIVITY_COALESCE_TTL_MS }}
+-          ACP_ACTIVITY_COALESCE_MAX_PENDING: ${{ vars.ACP_ACTIVITY_COALESCE_MAX_PENDING }}
+-          ACP_ACTIVITY_BINDING_CACHE_TTL_MS: ${{ vars.ACP_ACTIVITY_BINDING_CACHE_TTL_MS }}
+-          ACP_ACTIVITY_BINDING_CACHE_MAX_ENTRIES: ${{ vars.ACP_ACTIVITY_BINDING_CACHE_MAX_ENTRIES }}
+-          ACP_INTERACTIONS_ENABLED: ${{ vars.ACP_INTERACTIONS_ENABLED }}
+-          ACP_INTERACTION_FORMS_ENABLED: ${{ vars.ACP_INTERACTION_FORMS_ENABLED }}
+-          ACP_INTERACTION_URLS_ENABLED: ${{ vars.ACP_INTERACTION_URLS_ENABLED }}
+-          ACP_INTERACTION_URL_DEADLINE_MS: ${{ vars.ACP_INTERACTION_URL_DEADLINE_MS }}
+-          ACP_INTERACTION_URL_MAX_CHARS: ${{ vars.ACP_INTERACTION_URL_MAX_CHARS }}
+-          ACP_INTERACTION_URL_ELICITATION_ID_MAX_CHARS: ${{ vars.ACP_INTERACTION_URL_ELICITATION_ID_MAX_CHARS }}
+-          ACP_INTERACTION_URL_REDIRECT_DEPTH: ${{ vars.ACP_INTERACTION_URL_REDIRECT_DEPTH }}
+-          ACP_INTERACTION_PERMISSION_TASK_DEADLINE_MS: ${{ vars.ACP_INTERACTION_PERMISSION_TASK_DEADLINE_MS }}
+-          ACP_INTERACTION_PERMISSION_CONVERSATION_DEADLINE_MS: ${{ vars.ACP_INTERACTION_PERMISSION_CONVERSATION_DEADLINE_MS }}
+-          ACP_INTERACTION_MAX_DEADLINE_MS: ${{ vars.ACP_INTERACTION_MAX_DEADLINE_MS }}
+-          ACP_INTERACTION_DEADLINE_MARGIN_MS: ${{ vars.ACP_INTERACTION_DEADLINE_MARGIN_MS }}
+-          ACP_INTERACTION_MAX_PENDING_PER_SESSION: ${{ vars.ACP_INTERACTION_MAX_PENDING_PER_SESSION }}
+-          ACP_INTERACTION_REQUEST_MAX_BYTES: ${{ vars.ACP_INTERACTION_REQUEST_MAX_BYTES }}
+-          ACP_INTERACTION_OPTIONS_MAX_COUNT: ${{ vars.ACP_INTERACTION_OPTIONS_MAX_COUNT }}
+-          ACP_INTERACTION_OPTION_ID_MAX_CHARS: ${{ vars.ACP_INTERACTION_OPTION_ID_MAX_CHARS }}
+-          ACP_INTERACTION_OPTION_NAME_MAX_CHARS: ${{ vars.ACP_INTERACTION_OPTION_NAME_MAX_CHARS }}
+-          ACP_INTERACTION_RUNTIME_RECEIPT_LIMIT: ${{ vars.ACP_INTERACTION_RUNTIME_RECEIPT_LIMIT }}
+-          ACP_INTERACTION_RUNTIME_RESPONSE_MAX_BYTES: ${{ vars.ACP_INTERACTION_RUNTIME_RESPONSE_MAX_BYTES }}
+-          ACP_INTERACTION_FORM_SCHEMA_MAX_BYTES: ${{ vars.ACP_INTERACTION_FORM_SCHEMA_MAX_BYTES }}
+-          ACP_INTERACTION_FORM_SCHEMA_MAX_PROPERTIES: ${{ vars.ACP_INTERACTION_FORM_SCHEMA_MAX_PROPERTIES }}
+-          ACP_INTERACTION_FORM_SCHEMA_MAX_ENUM: ${{ vars.ACP_INTERACTION_FORM_SCHEMA_MAX_ENUM }}
+-          ACP_INTERACTION_ANSWER_MAX_BYTES: ${{ vars.ACP_INTERACTION_ANSWER_MAX_BYTES }}
+-          ACP_INTERACTION_ANSWER_STRING_MAX_BYTES: ${{ vars.ACP_INTERACTION_ANSWER_STRING_MAX_BYTES }}
+-          ACP_INTERACTION_RETRY_DELAYS_MS: ${{ vars.ACP_INTERACTION_RETRY_DELAYS_MS }}
+-          ACP_INTERACTION_RETRY_STEADY_MS: ${{ vars.ACP_INTERACTION_RETRY_STEADY_MS }}
+-          ACP_INTERACTION_DELIVERY_WINDOW_MS: ${{ vars.ACP_INTERACTION_DELIVERY_WINDOW_MS }}
+-          ACP_INTERACTION_SENSITIVE_PURGE_MS: ${{ vars.ACP_INTERACTION_SENSITIVE_PURGE_MS }}
+-          ACP_INTERACTION_SUMMARY_RETENTION_MS: ${{ vars.ACP_INTERACTION_SUMMARY_RETENTION_MS }}
+-          ACP_INTERACTION_SUMMARY_LAST_SETTLED: ${{ vars.ACP_INTERACTION_SUMMARY_LAST_SETTLED }}
+-          ACP_INTERACTION_SNAPSHOT_LAST_SETTLED: ${{ vars.ACP_INTERACTION_SNAPSHOT_LAST_SETTLED }}
+-          ACP_INTERACTION_EXPIRY_BATCH_SIZE: ${{ vars.ACP_INTERACTION_EXPIRY_BATCH_SIZE }}
+-          ACP_INTERACTION_OUTBOX_BATCH_SIZE: ${{ vars.ACP_INTERACTION_OUTBOX_BATCH_SIZE }}
+-          ACP_INTERACTION_DELIVERY_BATCH_SIZE: ${{ vars.ACP_INTERACTION_DELIVERY_BATCH_SIZE }}
+-          ACP_INTERACTION_ALARM_WALL_TIME_MS: ${{ vars.ACP_INTERACTION_ALARM_WALL_TIME_MS }}
+-          ACP_INTERACTION_ALARM_REARM_DELAY_MS: ${{ vars.ACP_INTERACTION_ALARM_REARM_DELAY_MS }}
+-          SESSION_SNAPSHOT_RECOVERY_CLAIM_LEASE_MS: ${{ vars.SESSION_SNAPSHOT_RECOVERY_CLAIM_LEASE_MS }}
+-          SESSION_LIFECYCLE_ERROR_MAX_LENGTH: ${{ vars.SESSION_LIFECYCLE_ERROR_MAX_LENGTH }}
+-          LIBRARY_PROJECT_DELETE_CLEANUP_BATCH_SIZE: ${{ vars.LIBRARY_PROJECT_DELETE_CLEANUP_BATCH_SIZE }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_ENABLED: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_ENABLED }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_PLAN_ID: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_PLAN_ID }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MANIFEST_KEY: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MANIFEST_KEY }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MANIFEST_SHA256: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MANIFEST_SHA256 }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_BATCH_MANIFEST_MAX_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_BATCH_MANIFEST_MAX_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_ROOT_MANIFEST_MAX_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_ROOT_MANIFEST_MAX_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_ROWS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_ROWS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_R2_OPERATIONS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_R2_OPERATIONS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_WALL_TIME_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_TOTAL_WALL_TIME_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_PROJECT_IDS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_PROJECT_IDS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_CUTOFF_CREATED_AT: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_CUTOFF_CREATED_AT }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_TRIGGER_RATIO: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_TRIGGER_RATIO }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_TARGET_RATIO: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_TARGET_RATIO }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_BATCH_ROWS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_BATCH_ROWS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_BATCH_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_BATCH_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_ROW_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_ROW_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MIN_SESSION_AGE_DAYS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MIN_SESSION_AGE_DAYS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_RECHECK_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_RECHECK_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_SESSIONS_PER_ALARM: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_MAX_SESSIONS_PER_ALARM }}
+-          PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_WALL_TIME_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_CLEANUP_WALL_TIME_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_MAX_BATCH_ROWS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_MAX_BATCH_ROWS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_MAX_BATCH_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_MAX_BATCH_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_MAX_WALL_TIME_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_MAX_WALL_TIME_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_RECHECK_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_MANUAL_CLEANUP_RECHECK_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_RETENTION_DAYS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_RETENTION_DAYS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_INTERVAL_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_INTERVAL_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_R2_PREFIX: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_R2_PREFIX }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_WRITE_TIMEOUT_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_WRITE_TIMEOUT_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_MAX_OPERATIONS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_MAX_OPERATIONS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_RETRY_DELAY_MS: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_RETRY_DELAY_MS }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_CHUNK_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_CHUNK_BYTES }}
+-          PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_MAX_METADATA_BYTES: ${{ vars.PROJECT_DATA_TOOL_PAYLOAD_ARCHIVE_MAX_METADATA_BYTES }}
+-          PROJECT_DATA_STORAGE_RELIEF_MEASURE_BATCH_ROWS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_MEASURE_BATCH_ROWS }}
+-          PROJECT_DATA_STORAGE_RELIEF_MEASURE_MAX_BATCH_ROWS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_MEASURE_MAX_BATCH_ROWS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_ENABLED: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_ENABLED }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_PLAN_ID: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_PLAN_ID }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_PROJECT_ID: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_PROJECT_ID }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_CUTOFF_CREATED_AT: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_CUTOFF_CREATED_AT }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_BATCH_ROWS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_BATCH_ROWS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_INTERVAL_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_INTERVAL_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_BATCHES: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_BATCHES }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_ROWS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_ROWS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_BYTES: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_BYTES }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_LEASE_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_LEASE_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_WALL_TIME_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_WALL_TIME_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_SLICES_PER_RUN: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_SLICES_PER_RUN }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_RUN_WALL_TIME_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_RUN_WALL_TIME_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_LEASE_MARGIN_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_LEASE_MARGIN_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_RETURN_MARGIN_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_RETURN_MARGIN_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MEASUREMENT_WALL_TIME_MS: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MEASUREMENT_WALL_TIME_MS }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_STATE_BYTES: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_MAX_STATE_BYTES }}
+-          PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_ERROR_MAX_LENGTH: ${{ vars.PROJECT_DATA_STORAGE_RELIEF_PREFLIGHT_ERROR_MAX_LENGTH }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_ENABLED: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_ENABLED }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_TRIGGER_RATIO: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_TRIGGER_RATIO }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_TARGET_RATIO: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_TARGET_RATIO }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_BATCH_SESSIONS: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_BATCH_SESSIONS }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_BATCH_ROWS: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_BATCH_ROWS }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_BATCH_BYTES: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_BATCH_BYTES }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_MIN_SESSION_AGE_DAYS: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_MIN_SESSION_AGE_DAYS }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_RECHECK_MS: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_RECHECK_MS }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_WALL_TIME_MS: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_WALL_TIME_MS }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_WALL_UNSAFE_RATIO: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_WALL_UNSAFE_RATIO }}
+-          PROJECT_DATA_GROUPED_FTS_CLEANUP_WEAK_RECLAIM_BYTES: ${{ vars.PROJECT_DATA_GROUPED_FTS_CLEANUP_WEAK_RECLAIM_BYTES }}
+-          PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_MAX_ROWS: ${{ vars.PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_MAX_ROWS }}
+-          PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_MAX_BYTES: ${{ vars.PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_MAX_BYTES }}
+-          PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_MAX_SESSIONS: ${{ vars.PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_MAX_SESSIONS }}
+-          PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_TRANSACTION_ROWS: ${{ vars.PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_TRANSACTION_ROWS }}
+-          PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_TRANSACTION_BYTES: ${{ vars.PROJECT_DATA_GROUPED_FTS_WALL_RECOVERY_TRANSACTION_BYTES }}
+-          PROJECT_DATA_ARCHIVE_SHARDING_ENABLED: ${{ vars.PROJECT_DATA_ARCHIVE_SHARDING_ENABLED }}
+-          PROJECT_DATA_ARCHIVE_COMPACT_ENABLED: ${{ vars.PROJECT_DATA_ARCHIVE_COMPACT_ENABLED }}
+-          PROJECT_DATA_ARCHIVE_DAILY_WRITE_BUDGET: ${{ vars.PROJECT_DATA_ARCHIVE_DAILY_WRITE_BUDGET }}
+-          PROJECT_DATA_ARCHIVE_WRITE_ESTIMATE_FACTOR: ${{ vars.PROJECT_DATA_ARCHIVE_WRITE_ESTIMATE_FACTOR }}
+-          PROJECT_DATA_ARCHIVE_R2_TIMEOUT_MS: ${{ vars.PROJECT_DATA_ARCHIVE_R2_TIMEOUT_MS }}
+-          PROJECT_DATA_ARCHIVE_BUDGET_RECEIPT_RETENTION_MS: ${{ vars.PROJECT_DATA_ARCHIVE_BUDGET_RECEIPT_RETENTION_MS }}
+-          PROJECT_DATA_ARCHIVE_BUDGET_RECEIPT_CLEANUP_LIMIT: ${{ vars.PROJECT_DATA_ARCHIVE_BUDGET_RECEIPT_CLEANUP_LIMIT }}
+-          PROJECT_DATA_ARCHIVE_GLOBAL_SWEEP_ENABLED: ${{ vars.PROJECT_DATA_ARCHIVE_GLOBAL_SWEEP_ENABLED }}
+-          PROJECT_DATA_ARCHIVE_GLOBAL_SWEEP_INTERVAL_MS: ${{ vars.PROJECT_DATA_ARCHIVE_GLOBAL_SWEEP_INTERVAL_MS }}
+-          PROJECT_DATA_ARCHIVE_SHARD_COUNT: ${{ vars.PROJECT_DATA_ARCHIVE_SHARD_COUNT }}
+-          PROJECT_DATA_ARCHIVE_SWEEP_PROJECTS: ${{ vars.PROJECT_DATA_ARCHIVE_SWEEP_PROJECTS }}
+-          PROJECT_DATA_ARCHIVE_SWEEP_SESSIONS: ${{ vars.PROJECT_DATA_ARCHIVE_SWEEP_SESSIONS }}
+-          PROJECT_DATA_ARCHIVE_SWEEP_MESSAGE_BUDGET: ${{ vars.PROJECT_DATA_ARCHIVE_SWEEP_MESSAGE_BUDGET }}
+-          PROJECT_DATA_ARCHIVE_SWEEP_UNIT_OVERHEAD_PERCENT: ${{ vars.PROJECT_DATA_ARCHIVE_SWEEP_UNIT_OVERHEAD_PERCENT }}
+-          PROJECT_DATA_ARCHIVE_SWEEP_FALLTHROUGH_DEPTH: ${{ vars.PROJECT_DATA_ARCHIVE_SWEEP_FALLTHROUGH_DEPTH }}
+-          PROJECT_DATA_ARCHIVE_BUDGET_STALL_ALERT_SWEEPS: ${{ vars.PROJECT_DATA_ARCHIVE_BUDGET_STALL_ALERT_SWEEPS }}
+-          PROJECT_DATA_ARCHIVE_SESSION_GRACE_MS: ${{ vars.PROJECT_DATA_ARCHIVE_SESSION_GRACE_MS }}
+-          PROJECT_DATA_ARCHIVE_PRECOPY_REFUSAL_RETRY_MS: ${{ vars.PROJECT_DATA_ARCHIVE_PRECOPY_REFUSAL_RETRY_MS }}
+-          PROJECT_DATA_ARCHIVE_FAILED_RETRY_DELAY_MS: ${{ vars.PROJECT_DATA_ARCHIVE_FAILED_RETRY_DELAY_MS }}
+-          PROJECT_DATA_ARCHIVE_CHUNK_ROWS: ${{ vars.PROJECT_DATA_ARCHIVE_CHUNK_ROWS }}
+-          PROJECT_DATA_ARCHIVE_CHUNK_BYTES: ${{ vars.PROJECT_DATA_ARCHIVE_CHUNK_BYTES }}
+-          PROJECT_DATA_ARCHIVE_HASH_PAGE_ROWS: ${{ vars.PROJECT_DATA_ARCHIVE_HASH_PAGE_ROWS }}
+-          PROJECT_DATA_ARCHIVE_LEASE_MS: ${{ vars.PROJECT_DATA_ARCHIVE_LEASE_MS }}
+-          PROJECT_DATA_ARCHIVE_WALL_TIME_MS: ${{ vars.PROJECT_DATA_ARCHIVE_WALL_TIME_MS }}
+-          PROJECT_DATA_ARCHIVE_ROLLOUT_LIST_LIMIT_DEFAULT: ${{ vars.PROJECT_DATA_ARCHIVE_ROLLOUT_LIST_LIMIT_DEFAULT }}
+-          PROJECT_DATA_ARCHIVE_ROLLOUT_LIST_LIMIT_MAX: ${{ vars.PROJECT_DATA_ARCHIVE_ROLLOUT_LIST_LIMIT_MAX }}
+-          PROJECT_DATA_ARCHIVE_FROZEN_INTENT_INSPECTION_LIMIT_DEFAULT: ${{ vars.PROJECT_DATA_ARCHIVE_FROZEN_INTENT_INSPECTION_LIMIT_DEFAULT }}
+-          PROJECT_DATA_ARCHIVE_FROZEN_INTENT_INSPECTION_LIMIT_MAX: ${{ vars.PROJECT_DATA_ARCHIVE_FROZEN_INTENT_INSPECTION_LIMIT_MAX }}
+-          PROJECT_DATA_ARCHIVE_MANUAL_CANARY_MAX_SESSIONS: ${{ vars.PROJECT_DATA_ARCHIVE_MANUAL_CANARY_MAX_SESSIONS }}
+-          PROJECT_DATA_ARCHIVE_MANUAL_CANARY_MAX_WALL_TIME_MS: ${{ vars.PROJECT_DATA_ARCHIVE_MANUAL_CANARY_MAX_WALL_TIME_MS }}
+-          PROJECT_DATA_ARCHIVE_ROLLOUT_WARNING_EXAMPLES_MAX: ${{ vars.PROJECT_DATA_ARCHIVE_ROLLOUT_WARNING_EXAMPLES_MAX }}
+-          PROJECT_DATA_ARCHIVE_ROLLOUT_WARNING_REASON_MAX_LENGTH: ${{ vars.PROJECT_DATA_ARCHIVE_ROLLOUT_WARNING_REASON_MAX_LENGTH }}
+-          PROJECT_DATA_ARCHIVE_POISON_AFTER_ATTEMPTS: ${{ vars.PROJECT_DATA_ARCHIVE_POISON_AFTER_ATTEMPTS }}
+-          PROJECT_DATA_ARCHIVE_R2_PREFIX: ${{ vars.PROJECT_DATA_ARCHIVE_R2_PREFIX }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_MAX_OWNERS: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_MAX_OWNERS }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_CONCURRENCY: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_CONCURRENCY }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_REPAIR_SESSIONS: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_REPAIR_SESSIONS }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_REPAIR_CHUNKS: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_REPAIR_CHUNKS }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_CONTINUATION_TTL_MS: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_CONTINUATION_TTL_MS }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_CURSOR_MAX_BYTES: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_CURSOR_MAX_BYTES }}
+-          PROJECT_DATA_ARCHIVE_SEARCH_ERROR_LIMIT: ${{ vars.PROJECT_DATA_ARCHIVE_SEARCH_ERROR_LIMIT }}
+-          PROJECT_DATA_SEARCH_FTS_CANDIDATE_LIMIT: ${{ vars.PROJECT_DATA_SEARCH_FTS_CANDIDATE_LIMIT }}
+-          PROJECT_DATA_SEARCH_FTS_SCAN_LIMIT: ${{ vars.PROJECT_DATA_SEARCH_FTS_SCAN_LIMIT }}
+-          PROJECT_DATA_SEARCH_KEYWORD_SCAN_ROW_LIMIT: ${{ vars.PROJECT_DATA_SEARCH_KEYWORD_SCAN_ROW_LIMIT }}
+-          SEARCH_QUERY_MAX_LENGTH: ${{ vars.SEARCH_QUERY_MAX_LENGTH }}
+-          SEARCH_QUERY_MAX_TERM_LENGTH: ${{ vars.SEARCH_QUERY_MAX_TERM_LENGTH }}
+-          SEARCH_QUERY_MAX_TERMS: ${{ vars.SEARCH_QUERY_MAX_TERMS }}
+-          PROJECT_DATA_ALARM_SECTION_GATING_ENABLED: ${{ vars.PROJECT_DATA_ALARM_SECTION_GATING_ENABLED }}
+-          PROJECT_DATA_ALARM_FULL_RUN_INTERVAL_MS: ${{ vars.PROJECT_DATA_ALARM_FULL_RUN_INTERVAL_MS }}
+-          PROJECT_DATA_ALARM_DUE_TOLERANCE_MS: ${{ vars.PROJECT_DATA_ALARM_DUE_TOLERANCE_MS }}
+-          PROJECT_DATA_ALARM_SLOW_SECTION_MS: ${{ vars.PROJECT_DATA_ALARM_SLOW_SECTION_MS }}
+-          PROJECT_DATA_EVENT_LOG_CLEANUP_ENABLED: ${{ vars.PROJECT_DATA_EVENT_LOG_CLEANUP_ENABLED }}
+-          PROJECT_DATA_EVENT_LOG_CLEANUP_BATCH_ROWS: ${{ vars.PROJECT_DATA_EVENT_LOG_CLEANUP_BATCH_ROWS }}
+-          PROJECT_DATA_EVENT_LOG_CLEANUP_MIN_SESSION_AGE_DAYS: ${{ vars.PROJECT_DATA_EVENT_LOG_CLEANUP_MIN_SESSION_AGE_DAYS }}
+-          PROJECT_DATA_EVENT_LOG_CLEANUP_RECHECK_MS: ${{ vars.PROJECT_DATA_EVENT_LOG_CLEANUP_RECHECK_MS }}
+-          PROJECT_EVENT_MAX_ACTIVE_SUBSCRIPTIONS_PER_PROJECT: ${{ vars.PROJECT_EVENT_MAX_ACTIVE_SUBSCRIPTIONS_PER_PROJECT }}
+-          PROJECT_EVENT_FILTER_MAX_VALUES_PER_FIELD: ${{ vars.PROJECT_EVENT_FILTER_MAX_VALUES_PER_FIELD }}
+-          PROJECT_EVENT_FILTER_MAX_MATCH_KEYS: ${{ vars.PROJECT_EVENT_FILTER_MAX_MATCH_KEYS }}
+-          PROJECT_EVENT_FILTER_MAX_STRING_BYTES: ${{ vars.PROJECT_EVENT_FILTER_MAX_STRING_BYTES }}
+-          PROJECT_EVENT_METADATA_MAX_BYTES: ${{ vars.PROJECT_EVENT_METADATA_MAX_BYTES }}
+-          PROJECT_EVENT_METADATA_MAX_DEPTH: ${{ vars.PROJECT_EVENT_METADATA_MAX_DEPTH }}
+-          PROJECT_EVENT_METADATA_MAX_KEYS: ${{ vars.PROJECT_EVENT_METADATA_MAX_KEYS }}
+-          PROJECT_EVENT_METADATA_MAX_ARRAY_ITEMS: ${{ vars.PROJECT_EVENT_METADATA_MAX_ARRAY_ITEMS }}
+-          PROJECT_EVENT_DISPLAY_MAX_BYTES: ${{ vars.PROJECT_EVENT_DISPLAY_MAX_BYTES }}
+-          PROJECT_EVENT_DISPLAY_MAX_LABELS: ${{ vars.PROJECT_EVENT_DISPLAY_MAX_LABELS }}
+-          PROJECT_EVENT_RAW_PAYLOAD_REF_MAX_BYTES: ${{ vars.PROJECT_EVENT_RAW_PAYLOAD_REF_MAX_BYTES }}
+-          PROJECT_EVENT_REASON_MAX_BYTES: ${{ vars.PROJECT_EVENT_REASON_MAX_BYTES }}
+-          PROJECT_EVENT_MAX_MATCHES_PER_EVENT: ${{ vars.PROJECT_EVENT_MAX_MATCHES_PER_EVENT }}
+-          PROJECT_EVENT_DELIVERY_BATCH_MAX_EVENTS: ${{ vars.PROJECT_EVENT_DELIVERY_BATCH_MAX_EVENTS }}
+-          PROJECT_EVENT_DELIVERY_ATTEMPT_MAX_PER_BATCH: ${{ vars.PROJECT_EVENT_DELIVERY_ATTEMPT_MAX_PER_BATCH }}
+-          PROJECT_EVENT_SCHEDULE_MAX_SCHEDULES: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_SCHEDULES }}
+-          PROJECT_EVENT_SCHEDULE_MAX_WATCHES: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_WATCHES }}
+-          PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES }}
+-          PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES }}
+-          PROJECT_EVENT_SCHEDULE_PROMPT_MAX_BYTES: ${{ vars.PROJECT_EVENT_SCHEDULE_PROMPT_MAX_BYTES }}
+-          PROJECT_EVENT_SCHEDULE_MAX_HORIZON_MS: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_HORIZON_MS }}
+-          PROJECT_EVENT_SCHEDULE_LATE_GRACE_MS: ${{ vars.PROJECT_EVENT_SCHEDULE_LATE_GRACE_MS }}
+-          PROJECT_EVENT_SCHEDULE_DELIVERY_TTL_MS: ${{ vars.PROJECT_EVENT_SCHEDULE_DELIVERY_TTL_MS }}
+-          PROJECT_EVENT_SCHEDULE_SWEEP_BATCH_SIZE: ${{ vars.PROJECT_EVENT_SCHEDULE_SWEEP_BATCH_SIZE }}
+-          PROJECT_EVENT_SCHEDULE_CLAIM_LEASE_MS: ${{ vars.PROJECT_EVENT_SCHEDULE_CLAIM_LEASE_MS }}
+-          PROJECT_EVENT_SCHEDULE_RETRY_BASE_MS: ${{ vars.PROJECT_EVENT_SCHEDULE_RETRY_BASE_MS }}
+-          PROJECT_EVENT_SCHEDULE_MAX_ATTEMPTS: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_ATTEMPTS }}
+-          PROJECT_EVENT_SCHEDULE_MAX_DEFERRAL_MS: ${{ vars.PROJECT_EVENT_SCHEDULE_MAX_DEFERRAL_MS }}
+-          PROJECT_EVENT_WATCH_COOLDOWN_MIN_MS: ${{ vars.PROJECT_EVENT_WATCH_COOLDOWN_MIN_MS }}
+-          PROJECT_EVENT_WATCH_MAX_EXECUTIONS: ${{ vars.PROJECT_EVENT_WATCH_MAX_EXECUTIONS }}
+-          PROJECT_EVENT_WATCH_MAX_CONCURRENT: ${{ vars.PROJECT_EVENT_WATCH_MAX_CONCURRENT }}
+-          PROJECT_EVENT_CHANNEL_MAX_CHANNELS: ${{ vars.PROJECT_EVENT_CHANNEL_MAX_CHANNELS }}
+-          PROJECT_EVENT_CHANNEL_MESSAGE_MAX_BYTES: ${{ vars.PROJECT_EVENT_CHANNEL_MESSAGE_MAX_BYTES }}
+-          PROJECT_EVENT_CHANNEL_NAME_MAX_BYTES: ${{ vars.PROJECT_EVENT_CHANNEL_NAME_MAX_BYTES }}
+-          PROJECT_EVENT_CHANNEL_PUBLISH_WINDOW_MS: ${{ vars.PROJECT_EVENT_CHANNEL_PUBLISH_WINDOW_MS }}
+-          PROJECT_EVENT_CHANNEL_PUBLISH_MAX_PER_WINDOW: ${{ vars.PROJECT_EVENT_CHANNEL_PUBLISH_MAX_PER_WINDOW }}
+-          PROJECT_EVENT_CHANNEL_CURSOR_TTL_MS: ${{ vars.PROJECT_EVENT_CHANNEL_CURSOR_TTL_MS }}
+-          PROJECT_EVENT_CHANNEL_CATALOG_IDLE_TTL_MS: ${{ vars.PROJECT_EVENT_CHANNEL_CATALOG_IDLE_TTL_MS }}
+-          PROJECT_EVENT_LIST_LIMIT: ${{ vars.PROJECT_EVENT_LIST_LIMIT }}
+-          PROJECT_EVENT_LIST_MAX: ${{ vars.PROJECT_EVENT_LIST_MAX }}
+-          PROJECT_EVENT_RECENT_STATUS_LIMIT: ${{ vars.PROJECT_EVENT_RECENT_STATUS_LIMIT }}
+-          PROJECT_EVENT_RETENTION_DAYS: ${{ vars.PROJECT_EVENT_RETENTION_DAYS }}
+-          PROJECT_EVENT_RETENTION_BATCH_ROWS: ${{ vars.PROJECT_EVENT_RETENTION_BATCH_ROWS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_BATCH_ROWS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_BATCH_ROWS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_MAX_ATTEMPTS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_MAX_ATTEMPTS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_TTL_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_TTL_MS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_RETRY_BASE_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_RETRY_BASE_MS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_RETRY_MAX_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_RETRY_MAX_MS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_PROCESSING_LEASE_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_PROCESSING_LEASE_MS }}
+-          PROJECT_EVENT_RETENTION_INTERVAL_MS: ${{ vars.PROJECT_EVENT_RETENTION_INTERVAL_MS }}
+-          PROJECT_EVENT_RETENTION_MIN_ALARM_DELAY_MS: ${{ vars.PROJECT_EVENT_RETENTION_MIN_ALARM_DELAY_MS }}
+-          AGENT_MESSAGE_CHANNELS_ENABLED: ${{ vars.AGENT_MESSAGE_CHANNELS_ENABLED }}
+-          AGENT_MESSAGE_CHANNEL_MAX_CHANNELS: ${{ vars.AGENT_MESSAGE_CHANNEL_MAX_CHANNELS }}
+-          AGENT_MESSAGE_SUBSCRIPTION_ROTATION_GRACE_MS: ${{ vars.AGENT_MESSAGE_SUBSCRIPTION_ROTATION_GRACE_MS }}
+-          AGENT_MESSAGE_MAX_ACTIVE_SUBSCRIPTIONS: ${{ vars.AGENT_MESSAGE_MAX_ACTIVE_SUBSCRIPTIONS }}
+-          PROJECT_EVENT_WAKE_ENABLED: ${{ vars.PROJECT_EVENT_WAKE_ENABLED }}
+-          PROJECT_EVENT_WAKE_MATERIALIZATION_MIN_ALARM_DELAY_MS: ${{ vars.PROJECT_EVENT_WAKE_MATERIALIZATION_MIN_ALARM_DELAY_MS }}
+-          PROJECT_EVENT_WAKE_MATERIALIZATION_BACKOFF_BASE_MS: ${{ vars.PROJECT_EVENT_WAKE_MATERIALIZATION_BACKOFF_BASE_MS }}
+-          PROJECT_EVENT_WAKE_MATERIALIZATION_BACKOFF_MAX_MS: ${{ vars.PROJECT_EVENT_WAKE_MATERIALIZATION_BACKOFF_MAX_MS }}
+-          PROJECT_EVENT_WAKE_PROMPT_TTL_MS: ${{ vars.PROJECT_EVENT_WAKE_PROMPT_TTL_MS }}
+-          PROJECT_EVENT_WAKE_READ_GRACE_MS: ${{ vars.PROJECT_EVENT_WAKE_READ_GRACE_MS }}
+-          PROJECT_EVENT_WAKE_TARGET_COOLDOWN_MS: ${{ vars.PROJECT_EVENT_WAKE_TARGET_COOLDOWN_MS }}
+-          PROJECT_EVENT_WAKE_SUBSCRIPTION_COOLDOWN_MS: ${{ vars.PROJECT_EVENT_WAKE_SUBSCRIPTION_COOLDOWN_MS }}
+-          PROJECT_EVENT_WAKE_SUBSCRIPTION_LIFETIME_MS: ${{ vars.PROJECT_EVENT_WAKE_SUBSCRIPTION_LIFETIME_MS }}
+-          PROJECT_EVENT_WAKE_MAX_PER_SUBSCRIPTION: ${{ vars.PROJECT_EVENT_WAKE_MAX_PER_SUBSCRIPTION }}
+-          CREDENTIAL_LIMIT_WARNING_PERCENT: ${{ vars.CREDENTIAL_LIMIT_WARNING_PERCENT }}
+-          CREDENTIAL_LIMIT_CRITICAL_PERCENT: ${{ vars.CREDENTIAL_LIMIT_CRITICAL_PERCENT }}
+-          CREDENTIAL_LIMIT_MAX_OBSERVATIONS_PER_REPORT: ${{ vars.CREDENTIAL_LIMIT_MAX_OBSERVATIONS_PER_REPORT }}
+-          CREDENTIAL_LIMIT_TRANSITION_RECOMPUTE_ATTEMPTS: ${{ vars.CREDENTIAL_LIMIT_TRANSITION_RECOMPUTE_ATTEMPTS }}
+-          CREDENTIAL_LIMIT_USAGE_CALLBACK_MAX_BODY_BYTES: ${{ vars.CREDENTIAL_LIMIT_USAGE_CALLBACK_MAX_BODY_BYTES }}
+-          CREDENTIAL_LIMIT_USAGE_CALLBACK_RATE_LIMIT_RPM: ${{ vars.CREDENTIAL_LIMIT_USAGE_CALLBACK_RATE_LIMIT_RPM }}
+-          CREDENTIAL_LIMIT_USAGE_CALLBACK_RATE_LIMIT_WINDOW_SECONDS: ${{ vars.CREDENTIAL_LIMIT_USAGE_CALLBACK_RATE_LIMIT_WINDOW_SECONDS }}
+-          CREDENTIAL_LIMIT_OBSERVATION_MAX_AGE_MS: ${{ vars.CREDENTIAL_LIMIT_OBSERVATION_MAX_AGE_MS }}
+-          CREDENTIAL_LIMIT_OBSERVATION_FUTURE_SKEW_MS: ${{ vars.CREDENTIAL_LIMIT_OBSERVATION_FUTURE_SKEW_MS }}
+-          CREDENTIAL_LIMIT_RESET_MAX_FUTURE_MS: ${{ vars.CREDENTIAL_LIMIT_RESET_MAX_FUTURE_MS }}
+-          CREDENTIAL_LIMIT_SUPPORTED_PROVIDERS: ${{ vars.CREDENTIAL_LIMIT_SUPPORTED_PROVIDERS }}
+-          CREDENTIAL_LIMIT_SUPPORTED_SOURCES: ${{ vars.CREDENTIAL_LIMIT_SUPPORTED_SOURCES }}
+-          CREDENTIAL_LIMIT_SUPPORTED_WINDOW_TYPES: ${{ vars.CREDENTIAL_LIMIT_SUPPORTED_WINDOW_TYPES }}
+-          CREDENTIAL_LIMIT_READ_MAX_ROWS: ${{ vars.CREDENTIAL_LIMIT_READ_MAX_ROWS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_SWEEP_WALL_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_SWEEP_WALL_MS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_ADMISSION_TIMEOUT_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_ADMISSION_TIMEOUT_MS }}
+-          PROJECT_EVENT_SOURCE_OUTBOX_TERMINAL_RETENTION_MS: ${{ vars.PROJECT_EVENT_SOURCE_OUTBOX_TERMINAL_RETENTION_MS }}
+-          MCP_ARCHIVED_TOOL_PAYLOAD_LIST_LIMIT: ${{ vars.MCP_ARCHIVED_TOOL_PAYLOAD_LIST_LIMIT }}
+-          MCP_ARCHIVED_TOOL_PAYLOAD_LIST_MAX: ${{ vars.MCP_ARCHIVED_TOOL_PAYLOAD_LIST_MAX }}
+-          MAX_VM_AGENT_ERROR_BODY_BYTES: ${{ vars.MAX_VM_AGENT_ERROR_BODY_BYTES }}
+-          MAX_VM_AGENT_ERROR_BATCH_SIZE: ${{ vars.MAX_VM_AGENT_ERROR_BATCH_SIZE }}
+-          MAX_VM_AGENT_ERROR_SOURCE_LENGTH: ${{ vars.MAX_VM_AGENT_ERROR_SOURCE_LENGTH }}
+-          OBSERVABILITY_ERROR_MESSAGE_MAX_LENGTH: ${{ vars.OBSERVABILITY_ERROR_MESSAGE_MAX_LENGTH }}
+-          OBSERVABILITY_ERROR_STACK_MAX_LENGTH: ${{ vars.OBSERVABILITY_ERROR_STACK_MAX_LENGTH }}
+-          OBSERVABILITY_ERROR_USER_AGENT_MAX_LENGTH: ${{ vars.OBSERVABILITY_ERROR_USER_AGENT_MAX_LENGTH }}
+-          SAM_MODEL: ${{ vars.SAM_MODEL }}
+-          DEBUG_AGENT_MODEL: ${{ vars.DEBUG_AGENT_MODEL }}
+-          DEBUG_AGENT_MAX_TURNS: ${{ vars.DEBUG_AGENT_MAX_TURNS }}
+-          DEBUG_AGENT_RUN_TOKEN_LIMIT: ${{ vars.DEBUG_AGENT_RUN_TOKEN_LIMIT }}
+-          DEBUG_AGENT_MODEL_OUTPUT_TOKENS: ${{ vars.DEBUG_AGENT_MODEL_OUTPUT_TOKENS }}
+-          DEBUG_AGENT_DAILY_TOKEN_LIMIT: ${{ vars.DEBUG_AGENT_DAILY_TOKEN_LIMIT }}
+-          DEBUG_AGENT_TOOL_RESULT_LIMIT: ${{ vars.DEBUG_AGENT_TOOL_RESULT_LIMIT }}
+-          DEBUG_AGENT_TOOL_RESULT_BYTES: ${{ vars.DEBUG_AGENT_TOOL_RESULT_BYTES }}
+-          DEBUG_AGENT_MAX_WINDOW_HOURS: ${{ vars.DEBUG_AGENT_MAX_WINDOW_HOURS }}
+-          DEBUG_AGENT_TIMEOUT_MS: ${{ vars.DEBUG_AGENT_TIMEOUT_MS }}
+-          DEBUG_AGENT_HARD_DEADLINE_MS: ${{ vars.DEBUG_AGENT_HARD_DEADLINE_MS }}
+-          DEBUG_AGENT_STALE_HEARTBEAT_MS: ${{ vars.DEBUG_AGENT_STALE_HEARTBEAT_MS }}
+-          DEBUG_AGENT_RETRY_BASE_DELAY_MS: ${{ vars.DEBUG_AGENT_RETRY_BASE_DELAY_MS }}
+-          DEBUG_AGENT_RETRY_MAX_DELAY_MS: ${{ vars.DEBUG_AGENT_RETRY_MAX_DELAY_MS }}
+-          DEBUG_AGENT_STEP_MAX_RETRIES: ${{ vars.DEBUG_AGENT_STEP_MAX_RETRIES }}
+-          VM_INCIDENT_ARTIFACT_MAX_BYTES: ${{ vars.VM_INCIDENT_ARTIFACT_MAX_BYTES }}
+-          VM_INCIDENT_REGISTRATION_MAX_BYTES: ${{ vars.VM_INCIDENT_REGISTRATION_MAX_BYTES }}
+-          VM_INCIDENT_MANIFEST_MAX_BYTES: ${{ vars.VM_INCIDENT_MANIFEST_MAX_BYTES }}
+-          VM_INCIDENT_PREVIEW_MAX_BYTES: ${{ vars.VM_INCIDENT_PREVIEW_MAX_BYTES }}
+-          VM_INCIDENT_MAX_ARTIFACTS_PER_NODE: ${{ vars.VM_INCIDENT_MAX_ARTIFACTS_PER_NODE }}
+-          VM_INCIDENT_MAX_BYTES_PER_NODE: ${{ vars.VM_INCIDENT_MAX_BYTES_PER_NODE }}
+-          VM_INCIDENT_METADATA_RETENTION_DAYS: ${{ vars.VM_INCIDENT_METADATA_RETENTION_DAYS }}
+-          VM_INCIDENT_PENDING_TIMEOUT_MINUTES: ${{ vars.VM_INCIDENT_PENDING_TIMEOUT_MINUTES }}
+-          VM_INCIDENT_RECONCILE_BATCH_SIZE: ${{ vars.VM_INCIDENT_RECONCILE_BATCH_SIZE }}
+-          ERROR_REPORT_FLUSH_INTERVAL: ${{ vars.ERROR_REPORT_FLUSH_INTERVAL }}
+-          ERROR_REPORT_MAX_BATCH_SIZE: ${{ vars.ERROR_REPORT_MAX_BATCH_SIZE }}
+-          ERROR_REPORT_MAX_BATCH_BYTES: ${{ vars.ERROR_REPORT_MAX_BATCH_BYTES }}
+-          ERROR_REPORT_MAX_QUEUE_SIZE: ${{ vars.ERROR_REPORT_MAX_QUEUE_SIZE }}
+-          ERROR_REPORT_HTTP_TIMEOUT: ${{ vars.ERROR_REPORT_HTTP_TIMEOUT }}
+-          ERROR_REPORT_RETRY_INITIAL: ${{ vars.ERROR_REPORT_RETRY_INITIAL }}
+-          ERROR_REPORT_RETRY_MAX: ${{ vars.ERROR_REPORT_RETRY_MAX }}
+-          ERROR_REPORT_MAX_ATTEMPTS: ${{ vars.ERROR_REPORT_MAX_ATTEMPTS }}
+-          ERROR_REPORT_DB_PATH: ${{ vars.ERROR_REPORT_DB_PATH }}
+-          ERROR_REPORT_DB_BUSY_TIMEOUT: ${{ vars.ERROR_REPORT_DB_BUSY_TIMEOUT }}
+-          ERROR_REPORT_SPOOL_DIR: ${{ vars.ERROR_REPORT_SPOOL_DIR }}
+-          ERROR_REPORT_ARTIFACT_MAX_BYTES: ${{ vars.ERROR_REPORT_ARTIFACT_MAX_BYTES }}
+-          ERROR_REPORT_SPOOL_MAX_BYTES: ${{ vars.ERROR_REPORT_SPOOL_MAX_BYTES }}
+-          ERROR_REPORT_RETENTION: ${{ vars.ERROR_REPORT_RETENTION }}
+-          ERROR_REPORT_COLLECTOR_TIMEOUT: ${{ vars.ERROR_REPORT_COLLECTOR_TIMEOUT }}
+-          ERROR_REPORT_MAX_COLLECTOR_DOCS: ${{ vars.ERROR_REPORT_MAX_COLLECTOR_DOCS }}
+-          ERROR_REPORT_MAX_DOCUMENT_BYTES: ${{ vars.ERROR_REPORT_MAX_DOCUMENT_BYTES }}
+-          ERROR_REPORT_MAX_VALUE_DEPTH: ${{ vars.ERROR_REPORT_MAX_VALUE_DEPTH }}
+-          ERROR_REPORT_MAX_VALUE_ITEMS: ${{ vars.ERROR_REPORT_MAX_VALUE_ITEMS }}
+-          ERROR_REPORT_MAX_STRING_BYTES: ${{ vars.ERROR_REPORT_MAX_STRING_BYTES }}
+-          ERROR_REPORT_EVENT_LIMIT: ${{ vars.ERROR_REPORT_EVENT_LIMIT }}
+-          ERROR_REPORT_RESPONSE_MAX_BYTES: ${{ vars.ERROR_REPORT_RESPONSE_MAX_BYTES }}
+-          ERROR_REPORT_STORED_ERROR_MAX_BYTES: ${{ vars.ERROR_REPORT_STORED_ERROR_MAX_BYTES }}
+-          ERROR_REPORT_COLLECTOR_CONCURRENCY: ${{ vars.ERROR_REPORT_COLLECTOR_CONCURRENCY }}
+-          PLATFORM_FEEDBACK_PROJECT_ID: ${{ vars.PLATFORM_FEEDBACK_PROJECT_ID }}
+-          ARTIFACTS_BROWSE_MAX_TRANSFER_BYTES: ${{ vars.ARTIFACTS_BROWSE_MAX_TRANSFER_BYTES }}
+-          ARTIFACTS_BROWSE_MAX_EXPANDED_BYTES: ${{ vars.ARTIFACTS_BROWSE_MAX_EXPANDED_BYTES }}
+-          ARTIFACTS_BROWSE_MAX_OBJECT_BYTES: ${{ vars.ARTIFACTS_BROWSE_MAX_OBJECT_BYTES }}
+-          ARTIFACTS_BROWSE_MAX_OBJECTS: ${{ vars.ARTIFACTS_BROWSE_MAX_OBJECTS }}
+-          ARTIFACTS_BROWSE_MAX_DIFF_BYTES: ${{ vars.ARTIFACTS_BROWSE_MAX_DIFF_BYTES }}
+-          ARTIFACTS_BROWSE_MAX_DIFF_EDITS: ${{ vars.ARTIFACTS_BROWSE_MAX_DIFF_EDITS }}
+-          ARTIFACTS_BROWSE_MAX_CONCURRENT: ${{ vars.ARTIFACTS_BROWSE_MAX_CONCURRENT }}
+-          ARTIFACTS_BROWSE_TIMEOUT_MS: ${{ vars.ARTIFACTS_BROWSE_TIMEOUT_MS }}
+-          REPORT_ISSUE_TITLE_MAX_LENGTH: ${{ vars.REPORT_ISSUE_TITLE_MAX_LENGTH }}
+-          REPORT_ISSUE_DESCRIPTION_MAX_LENGTH: ${{ vars.REPORT_ISSUE_DESCRIPTION_MAX_LENGTH }}
+-          REPORT_ISSUE_CONTENT_MAX_LENGTH: ${{ vars.REPORT_ISSUE_CONTENT_MAX_LENGTH }}
+-          RATE_LIMIT_REPORT_ISSUE_POST: ${{ vars.RATE_LIMIT_REPORT_ISSUE_POST }}
+-          PLATFORM_FEEDBACK_TRIAGE_WINDOW_MINUTES: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_WINDOW_MINUTES }}
+-          PLATFORM_FEEDBACK_TRIAGE_ERROR_LIMIT: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_ERROR_LIMIT }}
+-          PLATFORM_FEEDBACK_TRIAGE_GROUP_LIMIT: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_GROUP_LIMIT }}
+-          PLATFORM_FEEDBACK_TRIAGE_EVIDENCE_LIMIT: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_EVIDENCE_LIMIT }}
+-          PLATFORM_FEEDBACK_TRIAGE_CLAIM_TTL_MS: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_CLAIM_TTL_MS }}
+-          PLATFORM_FEEDBACK_TRIAGE_MAX_FAILURES: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_MAX_FAILURES }}
+-          PLATFORM_FEEDBACK_TRIAGE_FAILURE_REASON_MAX_LENGTH: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_FAILURE_REASON_MAX_LENGTH }}
+-          PLATFORM_FEEDBACK_TRIAGE_BUDGET_DEFER_MS: ${{ vars.PLATFORM_FEEDBACK_TRIAGE_BUDGET_DEFER_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_DISPATCH_LEASE_TTL_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_DISPATCH_LEASE_TTL_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_AGENT_LEASE_TTL_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_AGENT_LEASE_TTL_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_MAX_DISPATCH_ATTEMPTS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_MAX_DISPATCH_ATTEMPTS }}
+-          PLATFORM_FEEDBACK_INCIDENT_REOPEN_COOLDOWN_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_REOPEN_COOLDOWN_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_RECLAIM_LIMIT: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_RECLAIM_LIMIT }}
+-          PLATFORM_FEEDBACK_INCIDENT_MAX_AGE_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_MAX_AGE_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_STALE_SINGLETON_MAX_AGE_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_STALE_SINGLETON_MAX_AGE_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_STALE_SINGLETON_EXPIRY_BATCH_SIZE: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_STALE_SINGLETON_EXPIRY_BATCH_SIZE }}
+-          PLATFORM_FEEDBACK_INCIDENT_MIN_DISPATCH_SEVERITY: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_MIN_DISPATCH_SEVERITY }}
+-          PLATFORM_FEEDBACK_INCIDENT_MIN_DISPATCH_BATCH_SIZE: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_MIN_DISPATCH_BATCH_SIZE }}
+-          PLATFORM_FEEDBACK_INCIDENT_MIN_PENDING_AGE_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_MIN_PENDING_AGE_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_DISPATCH_RATE_WINDOW_MS: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_DISPATCH_RATE_WINDOW_MS }}
+-          PLATFORM_FEEDBACK_INCIDENT_MAX_DISPATCHES_PER_TRIGGER_WINDOW: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_MAX_DISPATCHES_PER_TRIGGER_WINDOW }}
+-          PLATFORM_FEEDBACK_INCIDENT_TRIGGER_LIMIT: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_TRIGGER_LIMIT }}
+-          PLATFORM_FEEDBACK_INCIDENT_SUMMARY_LIMIT: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_SUMMARY_LIMIT }}
+-          PLATFORM_FEEDBACK_INCIDENT_EVIDENCE_REF_LIMIT: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_EVIDENCE_REF_LIMIT }}
+-          PLATFORM_FEEDBACK_INCIDENT_EVIDENCE_MAX_BYTES: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_EVIDENCE_MAX_BYTES }}
+-          PLATFORM_FEEDBACK_INCIDENT_RESOLUTION_NOTE_MAX_LENGTH: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_RESOLUTION_NOTE_MAX_LENGTH }}
+-          PLATFORM_FEEDBACK_INCIDENT_AUTO_TRIGGER_ENABLED: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_AUTO_TRIGGER_ENABLED }}
+-          PLATFORM_FEEDBACK_INCIDENT_TRIGGER_NAME: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_TRIGGER_NAME }}
+-          PLATFORM_FEEDBACK_INCIDENT_TRIGGER_TEMPLATE: ${{ vars.PLATFORM_FEEDBACK_INCIDENT_TRIGGER_TEMPLATE }}
+-          ARTIFACTS_BINDING_ENABLED: ${{ vars.ARTIFACTS_BINDING_ENABLED }}
+-          WEB_PUSH_TTL_SECONDS: ${{ vars.WEB_PUSH_TTL_SECONDS }}
+-          WEB_PUSH_VAPID_TTL_SECONDS: ${{ vars.WEB_PUSH_VAPID_TTL_SECONDS }}
+-          WEB_PUSH_DELIVERY_TIMEOUT_MS: ${{ vars.WEB_PUSH_DELIVERY_TIMEOUT_MS }}
+-          WEB_PUSH_DELIVERY_BUDGET_MS: ${{ vars.WEB_PUSH_DELIVERY_BUDGET_MS }}
+-          WEB_PUSH_FANOUT_CONCURRENCY: ${{ vars.WEB_PUSH_FANOUT_CONCURRENCY }}
+-          WEB_PUSH_MAX_ATTEMPTS: ${{ vars.WEB_PUSH_MAX_ATTEMPTS }}
+-          WEB_PUSH_MAX_RETRY_AFTER_SECONDS: ${{ vars.WEB_PUSH_MAX_RETRY_AFTER_SECONDS }}
+-          WEB_PUSH_MAX_PAYLOAD_BYTES: ${{ vars.WEB_PUSH_MAX_PAYLOAD_BYTES }}
+-          WEB_PUSH_FAILURE_THRESHOLD: ${{ vars.WEB_PUSH_FAILURE_THRESHOLD }}
+-          WEB_PUSH_MAX_SUBSCRIPTIONS_PER_USER: ${{ vars.WEB_PUSH_MAX_SUBSCRIPTIONS_PER_USER }}
+-          WEB_PUSH_USER_AGENT_MAX_LENGTH: ${{ vars.WEB_PUSH_USER_AGENT_MAX_LENGTH }}
+-          RATE_LIMIT_PUSH_SUBSCRIPTION: ${{ vars.RATE_LIMIT_PUSH_SUBSCRIPTION }}
+-          GITHUB_TRIGGER_RECOVERY_MAX_WALL_TIME_MS: ${{ vars.GH_TRIGGER_RECOVERY_MAX_WALL_TIME_MS }}
+-          GITHUB_TRIGGER_RECOVERY_LEASE_MS: ${{ vars.GH_TRIGGER_RECOVERY_LEASE_MS }}
+-          GITHUB_TRIGGER_RECOVERY_RETRY_BASE_MS: ${{ vars.GH_TRIGGER_RECOVERY_RETRY_BASE_MS }}
+-          GITHUB_TRIGGER_RECOVERY_RETRY_MAX_MS: ${{ vars.GH_TRIGGER_RECOVERY_RETRY_MAX_MS }}
+-          GITHUB_TRIGGER_RECOVERY_MAX_ATTEMPTS: ${{ vars.GH_TRIGGER_RECOVERY_MAX_ATTEMPTS }}
+-          GITHUB_TRIGGER_RECOVERY_BATCH_SIZE: ${{ vars.GH_TRIGGER_RECOVERY_BATCH_SIZE }}
+-          GITHUB_TRIGGER_RECOVERY_PAYLOAD_MAX_BYTES: ${{ vars.GH_TRIGGER_RECOVERY_PAYLOAD_MAX_BYTES }}
+-          GITHUB_TRIGGER_RECOVERY_PAYLOAD_RETENTION_MS: ${{ vars.GH_TRIGGER_RECOVERY_PAYLOAD_RETENTION_MS }}
+-          GITHUB_TRIGGER_RECOVERY_DEDUP_RETENTION_MS: ${{ vars.GH_TRIGGER_RECOVERY_DEDUP_RETENTION_MS }}
+-          CONNECTOR_REQUEST_MAX_BYTES: ${{ vars.CONNECTOR_REQUEST_MAX_BYTES }}
+-          CONNECTOR_CLIENT_NAME_MAX_LENGTH: ${{ vars.CONNECTOR_CLIENT_NAME_MAX_LENGTH }}
+-          CONNECTOR_REDIRECT_URI_MAX_COUNT: ${{ vars.CONNECTOR_REDIRECT_URI_MAX_COUNT }}
+-          CONNECTOR_INBOX_SESSION_LIMIT: ${{ vars.CONNECTOR_INBOX_SESSION_LIMIT }}
+-          CONNECTOR_LIST_PAGE_SIZE: ${{ vars.CONNECTOR_LIST_PAGE_SIZE }}
+-          CONNECTOR_OAUTH_REQUEST_MAX_BYTES: ${{ vars.CONNECTOR_OAUTH_REQUEST_MAX_BYTES }}
+-          CONNECTOR_REGISTRATION_PER_IP_PER_HOUR: ${{ vars.CONNECTOR_REGISTRATION_PER_IP_PER_HOUR }}
+-          CONNECTOR_REGISTRATION_GLOBAL_PER_HOUR: ${{ vars.CONNECTOR_REGISTRATION_GLOBAL_PER_HOUR }}
+-          CONNECTOR_CLIENT_IDLE_TTL_SECONDS: ${{ vars.CONNECTOR_CLIENT_IDLE_TTL_SECONDS }}
+-          CONNECTOR_RESPONSE_MAX_BYTES: ${{ vars.CONNECTOR_RESPONSE_MAX_BYTES }}
+-          CONNECTOR_ENABLED: ${{ vars.CONNECTOR_ENABLED }}
+-          CONNECTOR_WRITE_ENABLED: ${{ vars.CONNECTOR_WRITE_ENABLED }}
+-          CONNECTOR_CLIENT_REGISTRATION: ${{ vars.CONNECTOR_CLIENT_REGISTRATION }}
+-          CONNECTOR_ALLOWED_REDIRECT_HOSTS: ${{ vars.CONNECTOR_ALLOWED_REDIRECT_HOSTS }}
+-          CONNECTOR_ACCESS_TOKEN_TTL_SECONDS: ${{ vars.CONNECTOR_ACCESS_TOKEN_TTL_SECONDS }}
+-          CONNECTOR_REFRESH_TOKEN_TTL_SECONDS: ${{ vars.CONNECTOR_REFRESH_TOKEN_TTL_SECONDS }}
+-          CONNECTOR_READ_RATE_LIMIT_PER_MINUTE: ${{ vars.CONNECTOR_READ_RATE_LIMIT_PER_MINUTE }}
+-          CONNECTOR_WRITE_RATE_LIMIT_PER_MINUTE: ${{ vars.CONNECTOR_WRITE_RATE_LIMIT_PER_MINUTE }}
+-          CONNECTOR_MAX_STARTS_PER_USER_PER_HOUR: ${{ vars.CONNECTOR_MAX_STARTS_PER_USER_PER_HOUR }}
+-          CONNECTOR_MAX_STARTS_PER_USER_PER_DAY: ${{ vars.CONNECTOR_MAX_STARTS_PER_USER_PER_DAY }}
+-          ORIGIN_CA_RETRY_MAX_ATTEMPTS: ${{ vars.ORIGIN_CA_RETRY_MAX_ATTEMPTS }}
+-          ORIGIN_CA_RETRY_BASE_DELAY_MS: ${{ vars.ORIGIN_CA_RETRY_BASE_DELAY_MS }}
+-          ORIGIN_CA_RETRY_MAX_DELAY_MS: ${{ vars.ORIGIN_CA_RETRY_MAX_DELAY_MS }}
+-          ORIGIN_CA_REQUEST_TIMEOUT_MS: ${{ vars.ORIGIN_CA_REQUEST_TIMEOUT_MS }}
+-          CLOUD_INIT_AGENT_DOWNLOAD_TIMEOUT_SECONDS: ${{ vars.CLOUD_INIT_AGENT_DOWNLOAD_TIMEOUT_SECONDS }}
+-          CLOUD_INIT_CERT_MAX_ATTEMPTS: ${{ vars.CLOUD_INIT_CERT_MAX_ATTEMPTS }}
+-          CLOUD_INIT_CERT_BASE_DELAY_SECONDS: ${{ vars.CLOUD_INIT_CERT_BASE_DELAY_SECONDS }}
+-          CLOUD_INIT_CERT_MAX_DELAY_SECONDS: ${{ vars.CLOUD_INIT_CERT_MAX_DELAY_SECONDS }}
+-          CLOUD_INIT_CERT_REQUEST_TIMEOUT_SECONDS: ${{ vars.CLOUD_INIT_CERT_REQUEST_TIMEOUT_SECONDS }}
+-          TASK_RUNNER_FIRST_HEARTBEAT_TIMEOUT_MS: ${{ vars.TASK_RUNNER_FIRST_HEARTBEAT_TIMEOUT_MS }}
+-          TASK_RUNNER_BOOT_MAX_REPLACEMENTS: ${{ vars.TASK_RUNNER_BOOT_MAX_REPLACEMENTS }}
+-          HUMAN_INPUT_ESCALATION_FRACTIONS: ${{ vars.HUMAN_INPUT_ESCALATION_FRACTIONS }}
+-          HUMAN_INPUT_UNDELIVERED_GRACE_MS: ${{ vars.HUMAN_INPUT_UNDELIVERED_GRACE_MS }}
+-          HUMAN_INPUT_MAX_WAIT_MS: ${{ vars.HUMAN_INPUT_MAX_WAIT_MS }}
+-          DURABLE_PROMPT_DELIVERY_ENABLED: ${{ vars.DURABLE_PROMPT_DELIVERY_ENABLED }}
+-          PROMPT_DELIVERY_LEGACY_VM_COMPAT_ENABLED: ${{ vars.PROMPT_DELIVERY_LEGACY_VM_COMPAT_ENABLED }}
+-          PROMPT_DELIVERY_MAX_CANDIDATES_PER_ALARM: ${{ vars.PROMPT_DELIVERY_MAX_CANDIDATES_PER_ALARM }}
+-          PROMPT_DELIVERY_MAX_ATTEMPTS: ${{ vars.PROMPT_DELIVERY_MAX_ATTEMPTS }}
+-          PROMPT_DELIVERY_RETRY_BASE_MS: ${{ vars.PROMPT_DELIVERY_RETRY_BASE_MS }}
+-          PROMPT_DELIVERY_RETRY_MAX_MS: ${{ vars.PROMPT_DELIVERY_RETRY_MAX_MS }}
+-          PROMPT_DELIVERY_TTL_MS: ${{ vars.PROMPT_DELIVERY_TTL_MS }}
+-          PROMPT_DELIVERY_RECEIPT_TIMEOUT_MS: ${{ vars.PROMPT_DELIVERY_RECEIPT_TIMEOUT_MS }}
+-          PROMPT_DELIVERY_BACKGROUND_TIMEOUT_MS: ${{ vars.PROMPT_DELIVERY_BACKGROUND_TIMEOUT_MS }}
+-          PROMPT_DELIVERY_MIN_ALARM_DELAY_MS: ${{ vars.PROMPT_DELIVERY_MIN_ALARM_DELAY_MS }}
+-          ACP_LONG_TURN_SUPERVISOR_ENABLED: ${{ vars.ACP_LONG_TURN_SUPERVISOR_ENABLED }}
+-          ACP_LONG_TURN_CHECKPOINT_MS: ${{ vars.ACP_LONG_TURN_CHECKPOINT_MS }}
+-          ACP_CHECKPOINT_PREEMPT_GRACE_MS: ${{ vars.ACP_CHECKPOINT_PREEMPT_GRACE_MS }}
+-          DO_MIGRATION_STATE_PROBE_ATTEMPTS: ${{ vars.DO_MIGRATION_STATE_PROBE_ATTEMPTS }}
+-          DO_MIGRATION_STATE_PROBE_RETRY_DELAY_MS: ${{ vars.DO_MIGRATION_STATE_PROBE_RETRY_DELAY_MS }}
+-          CF_CONTAINER_ENABLED: ${{ vars.CF_CONTAINER_ENABLED }}
+-          CF_CONTAINER_SLEEP_AFTER: ${{ vars.CF_CONTAINER_SLEEP_AFTER }}
+-          CF_CONTAINER_ACTIVE_WORK_MAX_MS: ${{ vars.CF_CONTAINER_ACTIVE_WORK_MAX_MS }}
+-          CF_CONTAINER_KEEPALIVE_RENEW_INTERVAL_MS: ${{ vars.CF_CONTAINER_KEEPALIVE_RENEW_INTERVAL_MS }}
+-          CF_CONTAINER_PORT_READY_TIMEOUT_MS: ${{ vars.CF_CONTAINER_PORT_READY_TIMEOUT_MS }}
+-          CF_CONTAINER_WAKE_TIMEOUT_MS: ${{ vars.CF_CONTAINER_WAKE_TIMEOUT_MS }}
+-          CF_CONTAINER_RECOVERY_MAX_ATTEMPTS: ${{ vars.CF_CONTAINER_RECOVERY_MAX_ATTEMPTS }}
+-          CF_CONTAINER_CREATE_WORKSPACE_TIMEOUT_MS: ${{ vars.CF_CONTAINER_CREATE_WORKSPACE_TIMEOUT_MS }}
+-          CF_CONTAINER_CLONE_FILTER: ${{ vars.CF_CONTAINER_CLONE_FILTER }}
+-          CF_CONTAINER_VM_AGENT_PORT: ${{ vars.CF_CONTAINER_VM_AGENT_PORT }}
+-          VM_AGENT_TRANSPORT: ${{ vars.VM_AGENT_TRANSPORT }}
+-          INFOMANIAK_NETWORK_NAME: ${{ vars.INFOMANIAK_NETWORK_NAME }}
+-          VM_AGENT_TUNNEL_PORT: ${{ vars.VM_AGENT_TUNNEL_PORT }}
+-          CLOUDFLARED_VERSION: ${{ vars.CLOUDFLARED_VERSION }}
+-          VM_AGENT_TUNNEL_LISTENER_WAIT_SECONDS: ${{ vars.VM_AGENT_TUNNEL_LISTENER_WAIT_SECONDS }}
+-          VM_AGENT_TUNNEL_PROBE_TIMEOUT_SECONDS: ${{ vars.VM_AGENT_TUNNEL_PROBE_TIMEOUT_SECONDS }}
+-          VM_AGENT_TUNNEL_PROBE_INTERVAL_SECONDS: ${{ vars.VM_AGENT_TUNNEL_PROBE_INTERVAL_SECONDS }}
+-          VM_AGENT_TUNNEL_RESTART_SECONDS: ${{ vars.VM_AGENT_TUNNEL_RESTART_SECONDS }}
+-          SANDBOX_CONTAINER_MAX_INSTANCES: ${{ vars.SANDBOX_CONTAINER_MAX_INSTANCES }}
+-          VM_AGENT_CONTAINER_MAX_INSTANCES: ${{ vars.VM_AGENT_CONTAINER_MAX_INSTANCES }}
+-          DEPLOY_BUILDER_MAX_INSTANCES: ${{ vars.DEPLOY_BUILDER_MAX_INSTANCES }}
+-          DEPLOY_BUILDER_INSTANCE_TYPE: ${{ vars.DEPLOY_BUILDER_INSTANCE_TYPE }}
+-          SANDBOX_ENABLED: ${{ vars.SANDBOX_ENABLED }}
+-          MAX_CONCURRENT_SETUP_SESSIONS: ${{ vars.MAX_CONCURRENT_SETUP_SESSIONS }}
+-          SETUP_SESSION_TTL_MS: ${{ vars.SETUP_SESSION_TTL_MS }}
+-          SETUP_SESSION_CAPTURE_POLL_MS: ${{ vars.SETUP_SESSION_CAPTURE_POLL_MS }}
+-          CODEX_DEVICE_AUTH_REQUEST_TIMEOUT_MS: ${{ vars.CODEX_DEVICE_AUTH_REQUEST_TIMEOUT_MS }}
+-          SETUP_SESSION_SWEEP_MAX_CANDIDATES: ${{ vars.SETUP_SESSION_SWEEP_MAX_CANDIDATES }}
+-          POOL_LEASE_BUFFER_MS: ${{ vars.POOL_LEASE_BUFFER_MS }}
+-          SANDBOX_EXEC_TIMEOUT_MS: ${{ vars.SANDBOX_EXEC_TIMEOUT_MS }}
+-          SANDBOX_VM_AGENT_PORT: ${{ vars.SANDBOX_VM_AGENT_PORT }}
++        env: *wrangler_sync_env
+ 
+       - name: Re-deploy API Worker (with tail_consumers)
+         if: ${{ !inputs.use_shared_engine && (inputs.dry_run != true && steps.first_deploy.outputs.is_first == 'true') }}
+diff --git a/.github/workflows/edge.yml b/.github/workflows/edge.yml
+new file mode 100644
+index 000000000..fc2895b1e
+--- /dev/null
++++ b/.github/workflows/edge.yml
+@@ -0,0 +1,124 @@
++name: Advance Edge
++
++# The Edge release channel (apps/installer/src/service/release-channels.ts): the branch `edge`
++# points at the newest main commit whose own CI run succeeded. It only ever fast-forwards, so an
++# installation following Edge never sees it move backwards. Safe to re-run: a run that finds edge
++# already at (or ahead of) the newest green commit changes nothing.
++
++on:
++  workflow_run:
++    workflows: [CI]
++    types: [completed]
++    branches: [main]
++  # Catches up after a missed or failed run.
++  workflow_dispatch:
++
++permissions: {}
++
++concurrency:
++  # One writer of `edge` at a time; queued runs each re-read the newest green commit.
++  group: advance-edge
++  cancel-in-progress: false
++
++jobs:
++  advance:
++    name: Fast-forward edge to the newest green main commit
++    if: >-
++      github.repository == 'raphaeltm/simple-agent-manager' &&
++      (github.event_name == 'workflow_dispatch' ||
++      (github.event.workflow_run.conclusion == 'success' &&
++      github.event.workflow_run.event == 'push' &&
++      github.event.workflow_run.head_repository.full_name == github.repository))
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write
++      actions: read
++    steps:
++      - name: Checkout
++        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          fetch-depth: 0
++
++      - name: Advance edge
++        env:
++          GH_TOKEN: ${{ github.token }}
++          GH_REPOSITORY: ${{ github.repository }}
++          # The commit whose CI run woke this workflow (empty for a dispatch).
++          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
++          # How many of the most recent successful main CI runs to consider.
++          EDGE_CI_RUN_LOOKBACK: ${{ vars.EDGE_CI_RUN_LOOKBACK || '30' }}
++        run: |
++          case "$EDGE_CI_RUN_LOOKBACK" in
++            '' | *[!0-9]*)
++              echo "::error::EDGE_CI_RUN_LOOKBACK must be a whole number from 1 to 100 (got: '$EDGE_CI_RUN_LOOKBACK')"
++              exit 1
++              ;;
++            *) ;;
++          esac
++          if [ "$EDGE_CI_RUN_LOOKBACK" -lt 1 ] || [ "$EDGE_CI_RUN_LOOKBACK" -gt 100 ]; then
++            echo "::error::EDGE_CI_RUN_LOOKBACK must be a whole number from 1 to 100 (got: '$EDGE_CI_RUN_LOOKBACK')"
++            exit 1
++          fi
++
++          # A dispatch from another ref runs that ref's copy of this workflow.
++          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
++            echo "::error::Edge is advanced from main only."
++            exit 1
++          fi
++
++          git fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main'
++
++          # The triggering run succeeded (the job condition); the list also covers runs whose
++          # event was missed. The API orders runs by creation, and a re-run keeps its place, so
++          # pick by position on main: the green commit closest to the tip.
++          candidates=$(
++            gh api "repos/${GH_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=${EDGE_CI_RUN_LOOKBACK}" \
++              --jq '.workflow_runs[].head_sha'
++          )
++          candidates=$(printf '%s\n%s\n' "${TRIGGER_SHA:-}" "$candidates")
++
++          EDGE_SHA=""
++          closest=""
++          while IFS= read -r sha; do
++            case "$sha" in
++              '' | *[!0-9a-f]*) continue ;;
++              *) ;;
++            esac
++            [ "${#sha}" -eq 40 ] || continue
++            git cat-file -e "${sha}^{commit}" 2>/dev/null || continue
++            git merge-base --is-ancestor "$sha" refs/remotes/origin/main || continue
++            behind=$(git rev-list --count "${sha}..refs/remotes/origin/main")
++            if [ -z "$closest" ] || [ "$behind" -lt "$closest" ]; then
++              closest="$behind"
++              EDGE_SHA="$sha"
++            fi
++          done <<< "$candidates"
++
++          if [ -z "$EDGE_SHA" ]; then
++            echo "No main commit with a successful CI run found. Edge is unchanged."
++            exit 0
++          fi
++
++          if git ls-remote --exit-code --heads origin edge >/dev/null; then
++            git fetch --quiet origin '+refs/heads/edge:refs/remotes/origin/edge'
++            CURRENT=$(git rev-parse refs/remotes/origin/edge)
++            if [ "$CURRENT" = "$EDGE_SHA" ]; then
++              echo "Edge is already at $EDGE_SHA."
++              exit 0
++            fi
++            # Never backwards: an older green commit (a late or re-run CI) leaves edge alone.
++            if git merge-base --is-ancestor "$EDGE_SHA" "$CURRENT"; then
++              echo "Edge ($CURRENT) already contains $EDGE_SHA. Edge is unchanged."
++              exit 0
++            fi
++            if ! git merge-base --is-ancestor "$CURRENT" "$EDGE_SHA"; then
++              echo "::error::Edge ($CURRENT) is not an ancestor of $EDGE_SHA, so it cannot be fast-forwarded. This happens only after main's history was restarted: see docs/guides/history-restart.md."
++              exit 1
++            fi
++          fi
++
++          # No --force: the server refuses anything but a fast-forward of the ref it holds, so a
++          # concurrent writer can only make this run fail, never move edge back.
++          git push --quiet origin "${EDGE_SHA}:refs/heads/edge"
++          echo "Edge advanced to $EDGE_SHA ($closest behind main)."
++          echo "Edge advanced to \`$EDGE_SHA\`." >> "$GITHUB_STEP_SUMMARY"
+diff --git a/.github/workflows/installer-artifacts.yml b/.github/workflows/installer-artifacts.yml
+index 5f37f8150..1beac0001 100644
+--- a/.github/workflows/installer-artifacts.yml
++++ b/.github/workflows/installer-artifacts.yml
+@@ -92,7 +92,7 @@ jobs:
+           BUILD_DATE: ${{ steps.agent.outputs.build_date }}
+         run: |
+           bash scripts/deploy/prepare-codex-runtime-artifact.sh apps/api/container-artifacts
+-          make -C packages/vm-agent build-all VERSION="$RELEASE" BUILD_DATE="$BUILD_DATE"
++          make -C packages/vm-agent build-linux-amd64 build-linux-arm64 VERSION="$RELEASE" BUILD_DATE="$BUILD_DATE"
+           make -C packages/vm-agent -o prepare-codex-runtime -o build-linux-amd64 prepare-container \
+             VERSION="$RELEASE" BUILD_DATE="$BUILD_DATE"
+ 
+-- 
+2.56.1
+
