@@ -7,7 +7,54 @@ This page summarizes recent changes that affect how people use SAM. Use it as a 
 
 ## This cycle: 15 – 22 December 2026
 
+### For everyone
+
+Most of these arrived in v2026.12.16; the release is named where it's later.
+
+- **The Inbox archive is newest first.** **Archived** is now a chip pinned at the end of the filter
+  row (an icon on phones) instead of sitting behind **⋯**, and it lists what you archived, answered
+  or replied to most recently at the top, with when on each row (**Archived 2h ago**). It used to
+  list the oldest first, so with more than 500 archived items the recent ones were past the first
+  load.
+  → [The list](/docs/guides/inbox/#the-list)
+- **Human terminals have been removed.** Ask the agent to run commands in chat. Workspace chat, files, Git, and boot logs remain available.
+- **The Library has no folder limit, and `_` works** (v2026.12.16.2). A project could hold at most
+  500 Library folders; now it holds as many as its files need, within its file and storage limits. In a
+  Library of 300 files or more, a search containing `_` found nothing; listing a folder whose name
+  contains `_` together with its subfolders, as agents do, returned nothing; and folders inside
+  such a folder did not show. All three work now. The Library also has its own guide.
+  → [Project Library](/docs/guides/library/)
+- **Sleep finishes after you close the tab.** Once you select **Sleep** on a chat, you can close the
+  tab or lock your phone: SAM finishes saving the snapshot and putting the chat to sleep without
+  the page open.
+  → [Sleep didn't finish](/docs/guides/session-troubleshooting/#sleep-didnt-finish)
+- **Agent messages are not lost when a machine moves on to your next chat.** When SAM reuses a
+  warm workspace for a new chat, it first delivers what the previous chat's agent was still
+  sending. Anything it cannot deliver stays on the machine for recovery instead of being dropped.
+  → [Recover undelivered messages](/docs/reference/vm-agent/#recover-undelivered-messages-after-a-session-switch)
+- **A task no longer fails when its machine finishes booting right at the timeout.** A machine
+  that finished booting just
+  as SAM's boot timeout ran out was declared failed, and then sat empty, counting against your
+  machine limit and holding back later tasks until someone deleted it. SAM now uses the machine,
+  or hands an empty one back to the warm pool.
+- **Deleting a workspace that never got a machine finishes.** It no longer stays **stopping**.
+- **Settings → Usage counts each SAM assistant request once.** Requests that went through
+  Cloudflare AI Gateway were counted twice. Usage recorded before the fix can still include the
+  duplicates.
+  → [Usage totals](/docs/guides/sam-assistant/#usage-totals)
+- **Files says when a repository is too big to browse.** For SAM-native repositories, when
+  **Browse** or **Changes** reaches its safety limits, Files explains and suggests opening the
+  repository in a workspace, instead of showing an empty repository or "no changes".
+  → [When browsing reaches a limit](/docs/guides/project-files/#when-browsing-reaches-a-limit)
+- **For agents: idea writes that are too long are refused, not cut.** An idea title over 200
+  characters, or plan content over 65,536, returns an error and saves nothing from that call.
+  The agent can shorten the plan, or post a progress note instead, which does not count against
+  the plan's limit.
+  → [For agents](/docs/guides/ideas/#for-agents)
+
 ### Model changes
+
+The Claude changes below arrive in the first release after v2026.12.21.2.
 
 - **Claude Opus 5.6 and Claude Sonnet 5.6.** Anthropic's newest Opus and Sonnet (1M-token context)
   are selectable for Claude Code in an agent profile and through the SAM AI proxy. Sessions that
@@ -20,6 +67,65 @@ This page summarizes recent changes that affect how people use SAM. Use it as a 
   message between tool calls without cancelling queued work, the same behaviour SAM previously
   patched in.
   → [Sending a message while the agent works](/docs/guides/chat-features/#sending-a-message-while-the-agent-works)
+- **SAM-managed AI prices for Claude Opus 5.5 and Sonnet 5 now match Anthropic's list prices**:
+  $4 / $20 per million input / output tokens for Opus 5.5 (was $5 / $25), and $2 / $10 for Sonnet 5
+  (was $3 / $15). Where SAM prices usage itself (an installation without Cloudflare AI Gateway,
+  and the SAM assistant), Usage and spending caps count new requests at these prices; with AI
+  Gateway, Cloudflare's own figures still decide.
+- **OpenCode** adds Kimi K3.1 Pro Fast, Hy4, GLM-5.3 Fast, DeepSeek V4.1 Flash 1214 Fast, MiniMax
+  M3.1 Flash, Gemini Helium, Nemotron 3.5 Super VL and Muse Ember 1.1 (several also on OpenCode
+  Go), and renames the DeepSeek V4.1 Flash models to their 1214 versions. It drops Tidepool Alpha
+  Free, and on OpenCode Go, Muse Ember 1.1 Free and Muse Spark 1.2 and 1.3 Contributor: check any
+  profile that names one of these. From v2026.12.21.1.
+
+### For self-hosters & admins
+
+**Updating needs no action this cycle** beyond approving the update across the history restart
+below: no new secrets, settings or database migrations.
+
+- **Choose an update channel.** Under **Settings → Update channel** in your installation service,
+  pick **Edge** (the newest `main` commit whose checks passed), **Daily** (unchanged, and still the
+  default) or **Versioned** (numbered versions such as `v1.2.0`). Every update still moves forward
+  only and needs your approval; moving to a slower channel waits for it to catch up instead of
+  going back. Your service gets the control with its next update.
+  → [Choose an update channel](/docs/guides/installer/#choose-an-update-channel)
+
+**SAM's git history restarted on 19 December 2026.** `main` became one new first commit with the
+same files; the old history is kept under the tag `archive/pre-fresh-root-2026-12`.
+
+- **A fork made before the restart can no longer sync with SAM**, and the **Update Self-Hosted
+  Instance** workflow that synced forks is gone (v2026.12.20). To keep updating, move the
+  installation to the installer with a takeover.
+  → [Forks can no longer sync with SAM](/docs/guides/self-hosting/#forks-can-no-longer-sync-with-sam)
+- **An installation service updates across the restart** once you approve it: **Check for an
+  update** shows **GitHub history was replaced** instead of refusing. Agents cannot start that
+  update. This needs a service whose own code is new enough: its **Overview** tab shows v2026.12.16.2
+  or later, it does not say **This service could not update itself**, and its `/health` page shows
+  a `version`. A service that fails any of these refuses every update after the restart and cannot
+  fix itself: open an issue on GitHub for help moving it.
+  → [If SAM's GitHub history was replaced](/docs/guides/installer/#if-sams-github-history-was-replaced)
+- **Releases continue on the new history**, starting with v2026.12.19.1 (the same files as
+  v2026.12.19).
+
+Also for self-hosters and admins:
+
+- **The installation service page has tabs** (v2026.12.18): **Overview** (the build, the deployed
+  version and **Check for an update**), **Source**, **Agents** and **Settings**. It opens at once and
+  fills each tab in as it loads; long lists, such as recent agent calls, show the newest entries
+  with the rest folded away. A tab with something that needs you carries a dot.
+  → [Come back later](/docs/guides/installer/#come-back-later)
+- **Takeover accepts a renamed migration** (v2026.12.21): it no longer refuses a deployment whose
+  database applied the storage-relief migration under its old number, `0138`.
+  → [Move an existing SAM to the installer](/docs/guides/installer/#move-an-existing-sam-to-the-installer)
+- **Admin → Logs filters by level again.** Choosing a level such as **error** failed with a
+  Cloudflare API error; it now returns the matching logs (v2026.12.16).
+- **Deploy Production runs only when you start it**: it has no automatic trigger at all. No action
+  needed.
+- **`LIBRARY_MAX_DIRECTORIES_PER_PROJECT` is gone** with the folder limit; a value you set is
+  ignored.
+- **New Worker variables bound Files browsing of SAM-native repositories**
+  (`ARTIFACTS_BROWSE_*`), with defaults that need no change.
+  → [Project Files configuration](/docs/guides/project-files/#configuration-self-hosting)
 
 ## Previous cycle: 8 – 15 December 2026
 
@@ -92,6 +198,8 @@ held releases at v2026.11.24 for two weeks). What each one brings:
   the service, and takeovers that no longer stop on unused Pages build settings.
 - **v2026.12.14.1**: VM agent builds identified by their content (see below), the OpenCode model
   refresh.
+- **After v2026.12.23.1** (not in a release when this was written): a one-command deploy of the
+  installer into your own Cloudflare account.
 
 What changed in the installer's installation service, the page in your Cloudflare account where
 you update SAM:
@@ -236,7 +344,6 @@ Also changed:
   Mode map to Vibe's own modes, and Manual or Don't Ask to asking first.
   → [AI Agents](/docs/guides/agents/)
 - **Amp chats, and chats using an MCP server configured without headers, no longer fail to start.**
-- **The terminal moved to xterm 6.** Nothing to do; a hidden terminal tab no longer shrinks.
 
 ### For self-hosters & admins
 
@@ -255,7 +362,7 @@ Which release brought what, if you update a self-hosted instance:
   spike escalation.
 - **v2026.11.22**: the debug agent and AI proxy moved off retired Workers AI models.
 - **v2026.11.23**: the agent model refresh, release of deployment servers deleted at the provider,
-  DNS cleanup for released deployment nodes, xterm 6.
+  DNS cleanup for released deployment nodes.
 - **v2026.11.24**: project chats check access before streaming.
 - **v2026.12.12** (the next release after v2026.11.24): installer takeover of an existing
   SAM, installation keys kept only in the API Worker, the AI spending ceiling on AI Gateway
@@ -275,10 +382,9 @@ What to do when you update:
   → [Updating an existing self-hosted instance](/docs/guides/self-hosting/#updating-an-existing-self-hosted-instance)
 - **Moving off a GitHub fork.** Installing and updating through a fork's GitHub Actions is being
   retired. An installer from 27 November 2026 or later can take over the SAM a fork deployed, so it
-  is updated from an installation service in your Cloudflare account. The hosted installer's sign-in
-  is still private, so for now most people [host the installer
-  themselves](/docs/guides/installer/#host-the-installer-yourself) first. Afterwards, disable the
-  fork's workflows and retire its credentials. The fork keeps working until you move.
+  is updated from an installation service in your Cloudflare account. You put the installer in that
+  account first, with [one command](/docs/guides/installer/#put-the-installer-in-your-account).
+  Afterwards, disable the fork's workflows and retire its credentials. The fork keeps working until you move.
   → [Move an existing SAM to the installer](/docs/guides/installer/#move-an-existing-sam-to-the-installer)
 - **Google Cloud workload identity.** A workload identity pool now has one owner: saving a
   credential for a pool someone else owns is refused. Setup now scopes access to your user; to narrow
@@ -483,8 +589,8 @@ Nothing needs doing when you update: every new permission and setting above is o
   update run a Claude Code version that supports it. → [Agent profiles](/docs/guides/agents/#agent-profiles)
 - **Install your own SAM from the browser.** The installer signs in with Cloudflare, builds a
   complete SAM in your account in about half an hour, then hands you a setup link, and later offers
-  updates. No GitHub fork or secrets to copy. The hosted installer's Cloudflare sign-in isn't open
-  to everyone yet, so check the guide first.
+  updates. No GitHub fork or secrets to copy. You run the installer in your own Cloudflare account:
+  one command puts it there.
   → [Install SAM with the installer](/docs/guides/installer/)
 - **SAM sets you up on your first visit.** It asks only what your instance leaves open (where agents
   should work, where your code should live), connects your agent, creates your first project and
@@ -1445,12 +1551,12 @@ If a model you want isn't in the list yet, type its ID — see
 
 ### For self-hosters & admins
 
-| Change                               | What it enables                                                                                                                                                              | Where to configure it                      |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| Change                               | What it enables                                                                                                                                                                                                                                                                                                                      | Where to configure it                      |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------ |
 | **One-click instance updates**       | An **Update Self-Hosted Instance** workflow fetches the latest upstream release, fast-forwards your fork, and deploys. Deploy Production's commit SHA input is now optional. (Removed with the 19 December 2026 history restart: [Forks can no longer sync with SAM](/docs/guides/self-hosting/#forks-can-no-longer-sync-with-sam).) | Actions → **Update Self-Hosted Instance**  |
-| **Dated releases to update to**      | Upstream tags the latest successful production deploy daily as `vYYYY.MM.DD`, so "update to a known release" is a real option.                                               | GitHub releases on the upstream repository |
-| **Storage controls in the admin UI** | **Admin → Storage** lists per-project storage telemetry and archive circuit breakers, with a **Close breaker** button that works from a phone.                               | **Admin → Storage**                        |
-| **Errored deployments recover**      | An environment parked in `error` is visible to agent deploy tools again, so a new release can bring it back without manual database surgery.                                 | Deployment environments                    |
+| **Dated releases to update to**      | Upstream tags the latest successful production deploy daily as `vYYYY.MM.DD`, so "update to a known release" is a real option.                                                                                                                                                                                                       | GitHub releases on the upstream repository |
+| **Storage controls in the admin UI** | **Admin → Storage** lists per-project storage telemetry and archive circuit breakers, with a **Close breaker** button that works from a phone.                                                                                                                                                                                       | **Admin → Storage**                        |
+| **Errored deployments recover**      | An environment parked in `error` is visible to agent deploy tools again, so a new release can bring it back without manual database surgery.                                                                                                                                                                                         | Deployment environments                    |
 
 ### A session can now tell you what it used
 

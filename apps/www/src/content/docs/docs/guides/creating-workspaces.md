@@ -34,7 +34,7 @@ own workspaces can share one. That machine, not the devcontainer, is the securit
 is why your repository's devcontainer settings, including Docker-in-Docker, are applied as written.
 See the [workspace isolation model](/docs/architecture/security/#workspace-isolation-model).
 
-Everything below — providers, VM sizes, the terminal, stop/restart/delete — describes the **VM** path. If your sessions are starting in seconds and the agent can't run your build tooling, you're on Instant; see [Instant Sessions](/docs/guides/instant-sessions/) for its behavior, limits, and how to pin a runtime explicitly.
+Everything below — providers, VM sizes, stop/restart/delete — describes the **VM** path. If your sessions are starting in seconds and the agent can't run your build tooling, you're on Instant; see [Instant Sessions](/docs/guides/instant-sessions/) for its behavior, limits, and how to pin a runtime explicitly.
 
 ## Where your workspaces run: Bring Your Own Cloud
 
@@ -84,21 +84,17 @@ Claude Code, Codex, Gemini CLI, OpenCode, and Amp are installed with npm and nee
 ## Using a Workspace Directly
 
 Most work happens through chat, but every workspace also has a direct view for hands-on control.
-To find one, select **Infrastructure** in the main navigation (between **Tools** and **Settings**;
-on a phone, in the menu). It opens the **Nodes** page, which lists each machine with the sessions
-running on it (see [What each machine is using](/docs/guides/compute-pools/#what-each-machine-is-using)).
-Open **Advanced** on a machine for links to its workspaces, or select **Details** to see all of them
+From a project chat, press **⌘K** (**Ctrl+K** on Windows and Linux; on a phone, open the menu and
+choose **Search**), then choose **Go to Workspace** to open the workspace behind that chat.
+
+To browse every workspace instead, select **Infrastructure** in the main navigation (between
+**Tools** and **Settings**; on a phone, in the menu). It opens the **Nodes** page, which lists each
+machine with the sessions running on it (see
+[What each machine is using](/docs/guides/compute-pools/#what-each-machine-is-using)). Open
+**Advanced** on a machine for links to its workspaces, or select **Details** to see all of them
 under **Workspaces**. There's no longer a single list of every workspace; old links to the
 Workspaces page open Nodes. There's no form for creating a workspace by hand: start a project chat
 and SAM provisions one, and old links to the create-workspace form open Nodes.
-
-### Terminal
-
-Open a workspace to get a browser-based terminal — a full interactive shell that behaves like a real terminal.
-
-- **Session persistence** — terminal sessions survive page refreshes
-- **Multiple tabs** — run several shells alongside agent chats
-- **Copy/paste and resize** — standard shortcuts work; the terminal fits the window
 
 ### What SAM sets in the workspace
 
@@ -123,10 +119,13 @@ should handle an unset variable.
 
 ### Agent chat in a workspace
 
-Click **+ New Chat** to start an AI coding session directly in the workspace. If you've connected more than one agent, you can choose which one to use. Each chat runs in its own tab alongside your shells.
+A workspace that a project chat started shows that chat as a tab named **Chat**, and lists it
+under **Sessions** in its sidebar. It is the same conversation as in the project chat, so you can
+talk to the agent from either place.
 
-A workspace that a project chat started also lists that chat under **Sessions** in its sidebar,
-and you can talk to its agent from this page too.
+The **+** menu also lists your agents. Use those entries only in a workspace that no project chat
+started: on a chat's workspace they start an extra agent that gets no tab of its own. To work
+with another agent, start a new project chat instead.
 
 - **To stop the agent**, select the stop button on the chat's row. Closing the chat's tab also
   stops its agent. A chat whose agent isn't running shows its state, such as **sleeping** or

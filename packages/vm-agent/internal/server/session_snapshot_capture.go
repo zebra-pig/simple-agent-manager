@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 )
@@ -11,7 +12,9 @@ type snapshotArtifactCapture struct {
 	target            *containerSnapshotTarget
 	workDir, token    string
 	prepare           *snapshotPrepareResponse
-	threshold, budget int64
+	threshold, budget int64 // budget is what is left for both artifacts
+	homeLimits        snapshotHomeLimits
+	home              *snapshotHomeArchiver
 	idleTimeout       time.Duration
 	progress          *snapshotProgressReporter
 	manifest          *snapshotManifest
@@ -37,19 +40,21 @@ func (c *snapshotArtifactCapture) uploadArtifact(ctx context.Context, legacyPath
 
 func (c *snapshotArtifactCapture) captureWIP(ctx context.Context) bool {
 	nextLifecyclePhase(ctx, "wip_capture")
+	stop := c.progress.heartbeat(ctx, "wip-capturing")
+	defer stop()
 	var err error
 	var baseCommit, wipPath string
 	var wipSkipped []snapshotSkippedEntry
 	var gitState snapshotGitState
 	if c.target == nil {
-		baseCommit, wipPath, wipSkipped, err = createWIPBundleWithGitState(ctx, c.workDir, c.threshold, &gitState)
+		baseCommit, wipPath, wipSkipped, err = c.server.createWIPBundleWithGitState(ctx, c.workDir, c.threshold, &gitState)
 	} else {
 		baseCommit, wipPath, wipSkipped, err = c.server.createContainerWIPBundleWithGitState(ctx, c.target, c.threshold, c.budget, c.progress.Report, &gitState)
 	}
 	c.manifest.BaseCommit = baseCommit
 	if baseCommit != "" && err == nil {
 		if c.target == nil {
-			err = validateCapturedSnapshotGitState(ctx, standaloneSnapshotGit(c.workDir), gitState)
+			err = validateCapturedSnapshotGitState(ctx, c.server.standaloneSnapshotGit(c.workDir), gitState)
 		} else {
 			err = validateCapturedSnapshotGitState(ctx, func(ctx context.Context, env []string, args ...string) (string, error) {
 				return c.server.containerGit(ctx, c.target, env, args...)
@@ -71,6 +76,17 @@ func (c *snapshotArtifactCapture) captureWIP(ctx context.Context) bool {
 	}
 
 	if wipPath != "" {
+		info, statErr := os.Stat(wipPath)
+		if statErr != nil || info.Size() > c.budget {
+			reason := fmt.Sprintf("snapshot WIP artifact exceeds remaining budget: %d", c.budget)
+			if statErr != nil {
+				reason = statErr.Error()
+			}
+			c.noteFailure("wip_capture")
+			c.manifest.Skipped = append(c.manifest.Skipped, snapshotSkippedEntry{Path: c.workDir, Reason: reason})
+			_ = os.Remove(wipPath)
+			return true
+		}
 		nextLifecyclePhase(ctx, "wip_upload")
 		size, sha, uploadErr := c.uploadArtifact(ctx, c.prepare.Upload.WIP, c.prepare.DirectUpload.WIP, wipPath, "wip-uploading")
 		_ = os.Remove(wipPath)
@@ -87,38 +103,72 @@ func (c *snapshotArtifactCapture) captureWIP(ctx context.Context) bool {
 	return wipCaptureFailed
 }
 
-func (c *snapshotArtifactCapture) captureHome(ctx context.Context) bool {
+// captureHomeState saves the agent's conversation and harness state. It runs before the WIP
+// bundle, so a rejected or unexpectedly large bundle cannot take that state's room.
+func (c *snapshotArtifactCapture) captureHomeState(ctx context.Context) {
 	nextLifecyclePhase(ctx, "home_capture")
-	var err error
-	var homePath string
-	var homeSkipped []snapshotSkippedEntry
-	if c.target == nil {
-		homePath, homeSkipped, err = createSessionStateTarWithContext(ctx, os.UserHomeDir, c.threshold, c.budget, true, c.progress.Report)
-	} else {
-		homePath, homeSkipped, err = c.server.createContainerHomeTar(ctx, c.target, c.threshold, c.budget, c.progress.Report)
+	stop := c.progress.heartbeat(ctx, "home-copy")
+	defer stop()
+	var source snapshotHomeSource = localSnapshotHomeSource{homeDir: os.UserHomeDir}
+	if c.target != nil {
+		source = containerSnapshotHomeSource{server: c.server, target: c.target}
 	}
-	c.progress.Report(ctx, "home-captured")
-	c.manifest.Skipped = append(c.manifest.Skipped, homeSkipped...)
-	homeCaptureFailed := err != nil
+	home, err := newSnapshotHomeArchiver(source, c.homeLimits)
+	if err == nil {
+		err = home.captureRequired(ctx)
+		c.manifest.Skipped = append(c.manifest.Skipped, home.takeSkipped()...)
+	}
 	if err != nil {
-		c.noteFailure("home_capture")
-		c.manifest.Skipped = append(c.manifest.Skipped, snapshotSkippedEntry{Path: "$HOME", Reason: err.Error()})
-	}
-	if homePath != "" {
-		nextLifecyclePhase(ctx, "home_upload")
-		size, sha, uploadErr := c.uploadArtifact(ctx, c.prepare.Upload.Home, c.prepare.DirectUpload.Home, homePath, "home-uploading")
-		_ = os.Remove(homePath)
-		if uploadErr != nil {
-			homeCaptureFailed = true
-			c.noteFailure("home_upload")
-			c.manifest.Skipped = append(c.manifest.Skipped, snapshotSkippedEntry{Path: "$HOME", Reason: uploadErr.Error()})
-		} else {
-			c.manifest.Artifacts["home"] = snapshotArtifact{SizeBytes: size, SHA256: sha}
+		if home != nil {
+			home.discard()
 		}
-		c.progress.Report(ctx, "home-upload")
+		c.failHome("home_capture", err)
+		return
 	}
-	if _, ok := c.manifest.Artifacts["home"]; !ok {
-		homeCaptureFailed = true
+	c.home = home
+	c.budget -= home.size()
+}
+
+// finishHome fills the room the WIP bundle left with optional files and uploads the archive.
+func (c *snapshotArtifactCapture) finishHome(ctx context.Context) (failed bool) {
+	if c.home == nil {
+		return true
 	}
-	return homeCaptureFailed
+	nextLifecyclePhase(ctx, "home_capture")
+	path, contents, err := c.addOptionalHome(ctx)
+	if err != nil {
+		c.failHome("home_capture", err)
+		return true
+	}
+	defer os.Remove(path)
+	nextLifecyclePhase(ctx, "home_upload")
+	size, sha, err := c.uploadArtifact(ctx, c.prepare.Upload.Home, c.prepare.DirectUpload.Home, path, "home-uploading")
+	c.progress.Report(ctx, "home-upload")
+	if err != nil {
+		c.failHome("home_upload", err)
+		return true
+	}
+	artifact := snapshotArtifact{SizeBytes: size, SHA256: sha, Compression: c.homeLimits.compression}
+	if artifact.Compression != "" {
+		artifact.UncompressedBytes = contents
+	}
+	c.manifest.Artifacts["home"] = artifact
+	return false
+}
+
+func (c *snapshotArtifactCapture) addOptionalHome(ctx context.Context) (path string, contents int64, err error) {
+	stop := c.progress.heartbeat(ctx, "home-copy")
+	defer stop()
+	if err := c.home.captureOptional(ctx, c.budget+c.home.size()); err != nil {
+		c.home.discard()
+		return "", 0, err
+	}
+	c.manifest.Skipped = append(c.manifest.Skipped, c.home.takeSkipped()...)
+	applySnapshotLeftOut(c.manifest, c.home.leftOut)
+	return c.home.finish()
+}
+
+func (c *snapshotArtifactCapture) failHome(phase string, err error) {
+	c.noteFailure(phase)
+	c.manifest.Skipped = append(c.manifest.Skipped, snapshotSkippedEntry{Path: "$HOME", Reason: err.Error()})
 }

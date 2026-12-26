@@ -8,7 +8,8 @@ desktop. A change applies within a minute, with no redeploy. On a self-hosted in
 arrived in v2026.10.17. Later groups came with their features: Collaboration in v2026.10.20, Chat
 and the Workflows settings (under Operations) in v2026.10.22, AI models in v2026.10.23, Email, linked work, pull request tracking
 and workload identity in v2026.10.24, the Connector read limits in v2026.10.26, and the GitHub
-trigger queue limits in the first release after v2026.10.26.
+trigger queue limits in the first release after v2026.10.26. Security (two-factor limits) arrived
+with two-factor authentication.
 Before v2026.10.17, sign-in providers and the SAM Connector were set in `/setup` and
 **Admin → Integrations**, and the background-job switches only through GitHub Environment variables
 and KV. The anonymous-trial switch (`trials.enabled`, once on **Admin → Trials**) was removed with
@@ -26,7 +27,7 @@ superadmin is deleted. If no account can open **Admin**, follow
 [Recovering when no account can administer the instance](/docs/guides/self-hosting/#recovering-when-no-account-can-administer-the-instance).
 
 Settings are grouped into **OAuth**, **Connector**, **Operations**, **Collaboration**,
-**Chat**, **AI models**, and **Email**. Type in **Search settings** to filter by name, group, or
+**Chat**, **AI models**, **Email**, and **Security**. Type in **Search settings** to filter by name, group, or
 description. Each card is named after the setting, split into words (`operations.cronSweepsEnabled`
 shows as **operations · cron Sweeps Enabled**), and shows:
 
@@ -197,13 +198,15 @@ before you try again.
 | Operations    | `nodes.usageWindowMinutes`, `nodes.usageChunkLookbackMinutes`, `nodes.usageMaxHistoryWorkspaces`, `nodes.usageMaxWorkspaces`, `nodes.usageMaxChunksPerWorkspace`                                                                                                      | 60, 60, 150, 500, 48                              | On the [Nodes page](/docs/guides/compute-pools/#what-each-machine-is-using): minutes of CPU and memory history drawn (15–360); how early a history chunk may start and still be read, which must cover the longest chunk a VM agent uploads (15–1,440); most workspaces per person whose history is read (1–500, running first, each machine's newest before any machine's second); most workspaces per person listed (50–2,000, running and most recently changed first); most history chunks read per workspace, newest first (4–500). The page says what each cap left out                                       | —                                                                                 |
 | Operations    | `appRouteDns.sweepBudgetMs`, `appRouteDns.sweepPageSize`, `appRouteDns.sweepMaxDeletes`, `appRouteDns.failureBackoffSeconds`                                                                                                                                          | 20,000 ms; 500 records; 50 deletions; 3,600 s     | The scheduled sweep that deletes [app-route DNS records left pointing at released servers](/docs/guides/app-deployments/#stop-and-start-lifecycle): its time budget per run (1,000–120,000), records read per request (1–5,000), deletions per run (1–5,000), and how long a record whose delete failed waits before it is retried (60–86,400; it is still reported as a failure meanwhile). Work left over continues on the next run                                                                                                                                                                               | —                                                                                 |
 | Operations    | `deploymentNodeExistence.enabled`, `deploymentNodeExistence.checkIntervalSeconds`, `deploymentNodeExistence.confirmIntervalSeconds`, `deploymentNodeExistence.sweepBudgetMs`, `deploymentNodeExistence.maxProbesPerSweep`, `deploymentNodeExistence.requestTimeoutMs` | On; 900 s; 600 s; 20,000 ms; 50 lookups; 5,000 ms | The check that [releases deployment servers deleted at the cloud provider outside SAM](/docs/guides/app-deployments/#stop-and-start-lifecycle): on/off (off when settings cannot be read), how often each running server is checked (300–86,400), the minimum time between the two "not found" answers that release a server (300–86,400; a first answer more than three intervals old starts over), the time budget per run (1,000–120,000), servers looked up per run (1–200), and the timeout of one lookup (500–30,000; a timeout never counts as "not found"). Servers not reached are checked on the next run | —                                                                                 |
+| Chat          | `chat.keptSaveDays`, `chat.keptSavesPerChat`                                                                                                                                                                                                                          | 7 days; 10                                        | How long, and how many, saves SAM keeps for a chat [after a wake could not restore its files](/docs/guides/session-troubleshooting/#get-the-files-back)                                                                                                                                                                                                                                                                                                                                                                                                                                                             | —                                                                                 |
 | Chat          | `chat.profileUsageWindowDays`, `chat.profilePinCandidateLimit`                                                                                                                                                                                                        | 30                                                | How far back the new-chat profile picker looks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | —                                                                                 |
 | Chat          | `secrets.*`                                                                                                                                                                                                                                                           | see [Chat](#chat) below                           | Agent secret requests: how long they stay open, allowed expiries, the open-request cap, retention and purging                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | —                                                                                 |
 | AI models     | `aiModels.*` (below)                                                                                                                                                                                                                                                  | see below                                         | Which AI models agents may call, and the spending limits                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | —                                                                                 |
 | AI models     | `overviewBrief.*` ([Project Overview brief](#project-overview-brief))                                                                                                                                                                                                 | see below                                         | How often the generated brief on each Project Overview is written, and whether it is on                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | —                                                                                 |
 | Email         | `agentEmail.*` (below)                                                                                                                                                                                                                                                | see below                                         | Limits for agent email (preview)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | —                                                                                 |
+| Security      | `security.twoFactorStepUpMaxAgeSeconds`, `security.twoFactorMaxFailedAttempts`, `security.twoFactorLockoutSeconds`                                                                                                                                                    | 600 (60–86,400), 10 (3–100), 900 (60–86,400)      | How long a second-factor check counts as fresh for changes that ask again; wrong codes in a row (across one account's sessions) before verification locks; how long it stays locked. See [Two-factor authentication](/docs/guides/two-factor-authentication/)                                                                                                                                                                                                                                                                                                                                                       | —                                                                                 |
 
-**Operations** also holds the [lifecycle latency budgets](#lifecycle-latency-monitoring), limits for [workflows](#workflows), [linked work](#linked-work), pull
+**Operations** also holds the [lifecycle latency budgets](#lifecycle-latency-monitoring), the [sleep snapshot](#sleep-snapshots) limit, limits for [workflows](#workflows), [linked work](#linked-work), pull
 request tracking, the GitHub trigger queue, the Account Map, [workload identity](/docs/guides/workload-identity/)
 tokens, the [SAM assistant](/docs/reference/configuration/#private-sam-assistant-runtime-controls),
 the [Google Cloud machine catalog](#google-cloud-machine-catalog),
@@ -282,19 +285,21 @@ where it says so and the app continues from there.
 
 ## Chat
 
-| Setting                          | Default             | Range         | What it controls                                                                                                                                                                                                        |
-| -------------------------------- | ------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chat.profileUsageWindowDays`    | 30                  | 1–365         | Days of each person's own new chats used to show their recent profiles first and to suggest hiding profiles they haven't picked. See [Agents](/docs/guides/agents/#choosing-a-profile-for-a-new-chat).                  |
-| `chat.profilePinCandidateLimit`  | 500                 | 50–5,000      | Most agent profiles listed when someone picks which profiles use one of their accounts (**Use in profiles…**). The list says when it was cut. See [Agents](/docs/guides/agents/#using-another-account-for-one-profile). |
-| `secrets.requestLifetimeMinutes` | 1,440               | 5–10,080      | Minutes an agent's [secret request](/docs/guides/secret-execution/#let-the-agent-ask-you-for-a-secret) stays open before it expires and the agent is told                                                               |
-| `secrets.minTtlSeconds`          | 60                  | 10–3,600      | Shortest expiry an agent may ask for on a collected secret                                                                                                                                                              |
-| `secrets.maxTtlSeconds`          | 2,592,000 (30 days) | 60–31,536,000 | Longest expiry an agent may ask for. A request without an expiry keeps the value until someone deletes it                                                                                                               |
-| `secrets.maxPendingPerSession`   | 10                  | 1–100         | Most open secret requests one chat may have                                                                                                                                                                             |
-| `secrets.historyRetentionDays`   | 30                  | 1–365         | Days a finished request's record is kept. Records of values that still exist are kept as their provenance                                                                                                               |
-| `secrets.sweepBatchSize`         | 50                  | 1–90          | Expired values or old request records one daily purge statement deletes; the purge repeats batches until done or out of time                                                                                            |
-| `secrets.purgeBudgetSeconds`     | 20                  | 1–120         | Seconds the daily purge may run                                                                                                                                                                                         |
-| `secrets.expirySweepBatchSize`   | 10                  | 1–25          | Expired or unnotified requests one five-minute sweep handles (each one notifies its agent)                                                                                                                              |
-| `secrets.notifyRetryMinutes`     | 60                  | 15–1,440      | Minutes during which the sweep retries telling an agent about its request's outcome if the first notice could not be queued                                                                                             |
+| Setting                          | Default             | Range         | What it controls                                                                                                                                                                                                                                                                                 |
+| -------------------------------- | ------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chat.profileUsageWindowDays`    | 30                  | 1–365         | Days of each person's own new chats used to show their recent profiles first and to suggest hiding profiles they haven't picked. See [Agents](/docs/guides/agents/#choosing-a-profile-for-a-new-chat).                                                                                           |
+| `chat.profilePinCandidateLimit`  | 500                 | 50–5,000      | Most agent profiles listed when someone picks which profiles use one of their accounts (**Use in profiles…**). The list says when it was cut. See [Agents](/docs/guides/agents/#using-another-account-for-one-profile).                                                                          |
+| `chat.keptSaveDays`              | 7                   | 1–90          | Days SAM keeps a sleeping chat's save after a wake [could not restore its files](/docs/guides/session-troubleshooting/#get-the-files-back). A change applies to saves kept from then on. A chat that stays asleep longer than `SESSION_SNAPSHOT_TTL_DAYS` (7) can no longer wake to recover them |
+| `chat.keptSavesPerChat`          | 10                  | 1–100         | Most such saves for one chat. At the limit a new one is not kept, so the oldest work is never pushed out. Each save can use up to `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES` (256 MiB) of storage                                                                                                     |
+| `secrets.requestLifetimeMinutes` | 1,440               | 5–10,080      | Minutes an agent's [secret request](/docs/guides/secret-execution/#let-the-agent-ask-you-for-a-secret) stays open before it expires and the agent is told                                                                                                                                        |
+| `secrets.minTtlSeconds`          | 60                  | 10–3,600      | Shortest expiry an agent may ask for on a collected secret                                                                                                                                                                                                                                       |
+| `secrets.maxTtlSeconds`          | 2,592,000 (30 days) | 60–31,536,000 | Longest expiry an agent may ask for. A request without an expiry keeps the value until someone deletes it                                                                                                                                                                                        |
+| `secrets.maxPendingPerSession`   | 10                  | 1–100         | Most open secret requests one chat may have                                                                                                                                                                                                                                                      |
+| `secrets.historyRetentionDays`   | 30                  | 1–365         | Days a finished request's record is kept. Records of values that still exist are kept as their provenance                                                                                                                                                                                        |
+| `secrets.sweepBatchSize`         | 50                  | 1–90          | Expired values or old request records one daily purge statement deletes; the purge repeats batches until done or out of time                                                                                                                                                                     |
+| `secrets.purgeBudgetSeconds`     | 20                  | 1–120         | Seconds the daily purge may run                                                                                                                                                                                                                                                                  |
+| `secrets.expirySweepBatchSize`   | 10                  | 1–25          | Expired or unnotified requests one five-minute sweep handles (each one notifies its agent)                                                                                                                                                                                                       |
+| `secrets.notifyRetryMinutes`     | 60                  | 15–1,440      | Minutes during which the sweep retries telling an agent about its request's outcome if the first notice could not be queued                                                                                                                                                                      |
 
 ## Inbox
 
@@ -307,7 +312,7 @@ items agents file (`packages/operations/src/inbox-settings-definition.ts`).
 | `inbox.listPageMax`                | 100     | 1–200      | Most items one list page returns                                                                                        |
 | `inbox.titleMaxChars`              | 200     | 40–1,000   | Characters of an item title; longer titles are refused when the item is filed                                           |
 | `inbox.bodyMaxChars`               | 4,000   | 200–20,000 | Characters of an item body (the agent's reason)                                                                         |
-| `inbox.linksMax`                   | 20      | 0–100      | Links one item may carry                                                                                                |
+| `inbox.linksMax`                   | 20      | 0–100      | Links one item, or one agent response, may carry                                                                        |
 | `inbox.openItemsPerChat`           | 20      | 1–500      | Open items one chat may have at once; filing past it is refused                                                         |
 | `inbox.answerMaxChars`             | 4,000   | 100–20,000 | Characters of a typed answer or comment                                                                                 |
 | `inbox.similarMatchesMax`          | 3       | 0–20       | Similar open items an agent is shown when it files an ask, review or result; 0 turns it off                             |
@@ -323,6 +328,9 @@ items agents file (`packages/operations/src/inbox-settings-definition.ts`).
 | `inbox.taskActivityMax`            | 100     | 10–500     | Lifecycle rows a task view returns, newest kept; the view says when older ones exist                                    |
 | `inbox.archiveCheckinHoldHours`    | 168     | 1–2,160    | Hours SAM's automatic check-ins stay off a chat after its question is archived, unless someone writes in the chat first |
 | `inbox.closedTaskWatchHours`       | 168     | 1–2,160    | Hours a finished, archived or cancelled task still wakes the chats watching it                                          |
+| `inbox.conversationUpdatesMax`     | 100     | 10–500     | The newest update notes one read of an item returns; older ones are read a page at a time                               |
+| `inbox.itemFilesMax`               | 100     | 10–500     | Files listed and counted for one item, and newest responses with links read for them; past either, a minimum is shown   |
+| `inbox.updateNoteMaxChars`         | 300     | 40–2,000   | Characters of the short line an agent may add to an update note                                                         |
 
 A question an agent asks with `request_human_input` is an inbox item, and these settings set its
 schedule (`apps/api/src/services/inbox/sweep.ts`, every five minutes):
@@ -532,6 +540,16 @@ that part as a percent of the lifetime. The default is 10 (no new workspaces aft
 admins can set a whole number from 0 to 99, and 0 turns the cutoff off. SAM starts the new work on
 another VM, creating one if it needs to. Restarting a stopped workspace on its own VM is still
 allowed. VMs you added yourself, and VMs no task created, have no lifetime limit and no cutoff.
+
+## Sleep snapshots
+
+When a chat sleeps, SAM compresses the files outside the repository before saving them. The saved
+copy is limited by `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES` (256 MiB for everything together).
+`sessionSnapshots.uncompressedMaxMb` limits how many megabytes of those files one save can hold
+before compression, which is also the most a wake writes back to disk. The default is 2,048; admins can set a whole number from
+256 to 16,384. Optional files past the limit are left out, and the agent is told
+([What gets restored](/docs/guides/instant-sessions/#what-gets-restored)). A change applies from the
+next sleep.
 
 ## Archiving ended chats
 
@@ -1067,7 +1085,7 @@ knowledge.
 `ops_capture_debug_package` saves a node's debug package (cloud-init and system logs, the agent
 log, Docker state, the agent's event and metrics databases) as
 `/debug-packages/<node ID>/<time>.tar.gz` in the Operations project's
-[library](/docs/guides/project-files/). The agent downloads it into its own workspace with
+[library](/docs/guides/library/). The agent downloads it into its own workspace with
 `download_library_file`. Packages are **raw and unredacted**: they can contain anything the node
 logged. In the app only superadmins see them, and over MCP only tokens that pass the debugger-tool
 check can list, download or display them; every MCP download is audited. A daily 03:00 UTC cleanup
@@ -1189,6 +1207,50 @@ again once one has expired.
 | `operations.actionApprovalRetentionDays`        | 90        | 1–365           | Days decided, expired and executed approval records are kept                                                                                                         |
 | `operations.debugAgentTraceRetentionDays`       | 180       | 1–365           | Days full debugging-agent run traces are kept                                                                                                                        |
 | `operations.debugAgentTraceWriteTimeoutMs`      | 5,000     | 500–30,000      | Longest saving a debugging-agent trace may add to a diagnosis                                                                                                        |
+| `operations.memoryPredictionShadowEnabled`      | On        | On or off       | Whether SAM records a memory prediction for each task it dispatches to a VM                                                                                          |
+| `operations.memoryPredictionRetentionDays`      | 180       | 1–365           | Days shadow memory predictions are kept                                                                                                                              |
+| `operations.memoryPredictionTimeoutMs`          | 5,000     | 100–30,000      | Longest a memory prediction may run after a dispatch; after that it is abandoned                                                                                     |
+
+### Shadow memory predictions
+
+SAM is testing whether it can predict how much memory a task will need. When a task is dispatched to
+a VM, SAM records what each predictor would have said (`recordShadowMemoryPredictions()` in
+`apps/api/src/services/memory-prediction/shadow.ts`). It changes nothing else: the memory request, the
+reservation and the machine stay the same. It runs after the dispatch is saved, so it cannot delay a
+task. A predictor that fails leaves no record and one warning in the logs.
+
+Turn it off with `operations.memoryPredictionShadowEnabled` (on by default). Each record holds the
+predictor's probability for five memory sizes (up to 1 GB, 1–2, 2–4, 4–8 and over 8 GB), whether the
+task was a subtask, and the memory SAM really requested. It never holds text from the task. Records
+are deleted with their task. Instant tasks are not predicted, because SAM reserves no memory for them.
+
+| Predictor            | What it uses                                                                                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rules-v1`           | Words in the title and description, such as "implement" or "investigate", and whether the task is a subtask                                                        |
+| `project-history-v1` | Memory peaks of up to 300 finished tasks among the project's 2,000 newest, split by subtask when there are at least 10 of that kind. No record without any history |
+
+To compare the predictions with what tasks really used, sign in as a superadmin and open
+`https://api.<your-domain>/api/admin/memory-predictions/scorecard`. Add `?days=` (1–365, default 30)
+to change the period, and `?confidence=` (between 0 and 1, default 0.8) to change how sure a predictor
+must be. The answer has one entry per predictor:
+
+| Field                                                      | Meaning                                                                                                                               |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `predictions`, `scored`                                    | Tasks predicted, and those that have finished with a measured peak. Every other number covers only the scored ones                    |
+| `meanPeakGb`                                               | Average memory peak: the largest working set across all of a task's workspaces                                                        |
+| `topBucketAccuracy`                                        | Share of tasks whose peak was in the predictor's most likely size                                                                     |
+| `brierScore`                                               | Error of the whole set of probabilities. 0 is perfect, 0.8 is an even guess, 2 is worst                                               |
+| `predictedRequest`, `actualRequest` → `underRequestedRate` | Share of tasks that used more than the request: the one the predictor would have made at that confidence, and the one SAM really made |
+| `predictedRequest`, `actualRequest` → `meanRequestGb`      | Average size of those requests. `predictedRequest` counts "over 8 GB" as 12; `actualRequest` uses the real size                       |
+
+A predictor is better than today's requests when both its `underRequestedRate` and its
+`meanRequestGb` are lower. Compare two predictors only when they scored a similar number of tasks:
+`project-history-v1` skips projects without history. `actualRequest` is empty when none of the scored
+tasks recorded a memory reservation.
+
+The measured peaks are kept 180 days, and are deleted with their workspace. After that a task still
+counts in `predictions` but no longer in `scored`, or is scored on the workspaces that are left. Read
+the scorecard for recent periods, and note the numbers you want to compare later.
 
 ## If the database can't be read
 
@@ -1196,7 +1258,7 @@ The page shows an error instead of guessing. Meanwhile SAM fails safe: the Conne
 off, and cron sweeps, alarms, and the stalled-turn check stay switched off if they already
 were. Sign-in and security checks refuse rather than fall back, and so does anything that needs the
 linked-work, Account Map, GitHub trigger queue or workload identity limits. The SAM assistant
-switches off. The collaboration, chat, workflow, email and Connector read limits, and the AI-model
+switches off, and shadow memory predictions stop. The collaboration, chat, workflow, email and Connector read limits, and the AI-model
 settings, fall back to their code defaults; that includes the AI-model monthly limits, even ones you
 lowered. A single saved value that SAM can't read stops the whole page from loading.
 

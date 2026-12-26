@@ -10,15 +10,18 @@ import type {
 
 import type { Env } from '../env';
 import type { AppRouteDnsSettingName } from './admin-settings-app-route-dns-definitions';
+import type { ApprovedCommandSettingName } from './admin-settings-approved-commands-definitions';
 import type { DeploymentNodeExistenceSettingName } from './admin-settings-deployment-node-existence-definitions';
 import { type GcpCatalogSettingName } from './admin-settings-gcp-catalog-definitions';
 import { type InfomaniakSettingName } from './admin-settings-infomaniak-definitions';
 import { type InstructionBudgetSettingName } from './admin-settings-instructions-definitions';
-import type { LibraryMultipartSettingName } from './admin-settings-library-definitions';
+import type { LibrarySettingName } from './admin-settings-library-definitions';
 import type { NodeTunnelSettingName } from './admin-settings-node-tunnel-definitions';
 import type { OrchestratorSettingName } from './admin-settings-orchestrator-definitions';
 import { type OutboundSettingName } from './admin-settings-outbound-definitions';
+import type { SessionSnapshotSettingName } from './admin-settings-session-snapshot-definitions';
 import type { StallWatchSettingName } from './admin-settings-stall-watch-definitions';
+import type { TwoFactorSettingName } from './admin-settings-two-factor-definitions';
 import { type AgentEmailSettingName } from './agent-email/setting-definitions';
 import { type AgentModelSettingKey } from './agent-models/settings-definition';
 import type { AiProxySettingName } from './ai-proxy-settings';
@@ -35,6 +38,7 @@ import { type LifecycleLatencySettingKey } from './lifecycle-latency/defaults';
 import type { LlmEndpointSettingName } from './llm-endpoint-settings';
 import { type OperationsTelemetrySettingName } from './operations-telemetry-defaults';
 import { type RuntimeSecretRequestSettingName } from './runtime-secret-request-settings-definition';
+import type { KeptSaveSettingName } from './session-kept-save-settings';
 import { type WORKFLOW_DEFAULTS } from './workflow-defaults';
 
 export type AdminSettingValue = boolean | number | string | readonly string[] | null;
@@ -42,10 +46,14 @@ export type AdminSettingValue = boolean | number | string | readonly string[] | 
 export type AdminSettingType = 'boolean' | 'integer' | 'string' | 'string-list' | 'enum';
 
 export type AdminSettingName =
+  | KeptSaveSettingName
+  | 'operations.providerOrphanListMaxAttempts'
   | 'operations.githubWebhookD1Attempts'
   | 'operations.githubWebhookD1RetryWindowMs'
-  | LibraryMultipartSettingName
+  | ApprovedCommandSettingName
+  | LibrarySettingName
   | 'security.accountLinkProofTtlSeconds'
+  | TwoFactorSettingName
   | LlmEndpointSettingName
   | AiProxySettingName
   | DeploymentPublishJobSettingName
@@ -75,6 +83,7 @@ export type AdminSettingName =
   | AgentEmailSettingName
   | FleetOpsSettingName
   | NodeTunnelSettingName
+  | SessionSnapshotSettingName
   | AppRouteDnsSettingName
   | DeploymentNodeExistenceSettingName
   | OrchestratorSettingName
@@ -86,6 +95,7 @@ export type AdminSettingName =
   | RepositorySettingName
   | OutboundSettingName
   | 'operations.projectDataRowUsageIntervalMs'
+  | 'operations.memoryPredictionShadowEnabled'
   | 'chat.profileUsageWindowDays'
   | 'nodes.usageWindowMinutes'
   | 'nodes.usageChunkLookbackMinutes'
@@ -201,7 +211,14 @@ export interface AdminSettingDefinition {
   readonly type: AdminSettingType;
   readonly defaultValue: AdminSettingValue;
   readonly category:
-    'OAuth' | 'Connector' | 'Operations' | 'Collaboration' | 'Chat' | 'AI models' | 'Email';
+    | 'OAuth'
+    | 'Connector'
+    | 'Operations'
+    | 'Collaboration'
+    | 'Chat'
+    | 'AI models'
+    | 'Email'
+    | 'Security';
   readonly description: string;
   readonly secret: boolean;
   readonly risky: boolean;

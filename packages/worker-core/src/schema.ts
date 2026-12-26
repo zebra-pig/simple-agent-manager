@@ -44,7 +44,10 @@
 //
 // =============================================================================
 
-import { DEFAULT_WORKSPACE_PROFILE } from '@simple-agent-manager/shared';
+import {
+  DEFAULT_WORKSPACE_PROFILE,
+  INBOX_CONVERSATION_ENTRY_KINDS,
+} from '@simple-agent-manager/shared';
 import { sql } from 'drizzle-orm';
 import {
   index,
@@ -124,6 +127,8 @@ export const users = sqliteTable('users', {
   status: text('status').notNull().default('active'), // 'active' | 'pending' | 'suspended'
   /** Start of the current suspension; null unless suspended (migration 0270). */
   suspendedAt: integer('suspended_at', { mode: 'timestamp_ms' }),
+  /** At least one confirmed second factor (migration 0273). Read with every session. */
+  twoFactorEnabled: integer('two_factor_enabled', { mode: 'boolean' }).notNull().default(false),
   createdAt: integer('created_at', { mode: 'timestamp_ms' })
     .notNull()
     .default(sql`(cast(unixepoch() * 1000 as integer))`),
@@ -201,11 +206,85 @@ export const sessions = sqliteTable(
      * NULL for every other session. Enforced by `session.update.before` in auth.ts.
      */
     hardExpiresAt: integer('hard_expires_at', { mode: 'timestamp_ms' }),
+    /**
+     * When and how this session proved a second factor (migration 0273). NULL for a user with
+     * two-factor on means the session is still waiting for it (`services/two-factor/`).
+     */
+    twoFactorVerifiedAt: integer('two_factor_verified_at', { mode: 'timestamp_ms' }),
+    twoFactorMethod: text('two_factor_method'),
   },
   (table) => ({
     userIdIdx: index('idx_sessions_user_id').on(table.userId),
   })
 );
+
+// =============================================================================
+// Two-factor authentication (migration 0273, services/two-factor/). Times are ms.
+// =============================================================================
+/** One authenticator app per user; the secret is AES-GCM encrypted with ENCRYPTION_KEY. */
+export const userTotpFactors = sqliteTable('user_totp_factors', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  secretCiphertext: text('secret_ciphertext').notNull(),
+  secretIv: text('secret_iv').notNull(),
+  /** NULL while setup is unconfirmed; such a row is not a factor. */
+  confirmedAt: integer('confirmed_at'),
+  /** Last accepted TOTP time step: a code for this step or earlier is a replay. */
+  lastUsedStep: integer('last_used_step'),
+  createdAt: integer('created_at').notNull(),
+});
+
+/** WebAuthn credentials registered as a second factor (base64url ids and keys). */
+export const userPasskeys = sqliteTable(
+  'user_passkeys',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    credentialId: text('credential_id').notNull(),
+    publicKey: text('public_key').notNull(),
+    counter: integer('counter').notNull().default(0),
+    transports: text('transports'),
+    deviceType: text('device_type'),
+    backedUp: integer('backed_up', { mode: 'boolean' }).notNull().default(false),
+    name: text('name').notNull(),
+    createdAt: integer('created_at').notNull(),
+    lastUsedAt: integer('last_used_at'),
+  },
+  (table) => ({
+    userIdIdx: index('idx_user_passkeys_user_id').on(table.userId),
+    credentialIdIdx: uniqueIndex('idx_user_passkeys_credential_id').on(table.credentialId),
+  })
+);
+
+/** Single-use recovery codes, stored only as keyed hashes. */
+export const userRecoveryCodes = sqliteTable(
+  'user_recovery_codes',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    codeHash: text('code_hash').notNull(),
+    usedAt: integer('used_at'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({
+    userHashIdx: uniqueIndex('idx_user_recovery_codes_user_hash').on(table.userId, table.codeHash),
+  })
+);
+
+/** Consecutive failed second-factor attempts per user, across sessions. */
+export const userTwoFactorAttempts = sqliteTable('user_two_factor_attempts', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  failedCount: integer('failed_count').notNull().default(0),
+  lockedUntil: integer('locked_until'),
+  updatedAt: integer('updated_at').notNull(),
+});
 
 /**
  * Accepted agent sign-ins through workload identity (`services/agent-sign-in/`). Each row is
@@ -477,8 +556,9 @@ export const projects = sqliteTable(
     defaultBranch: text('default_branch').notNull().default('main'),
     /** Repo provider: 'github' (default) or 'artifacts' (Cloudflare Artifacts). */
     repoProvider: text('repo_provider').notNull().default('github'),
-    /** Cloudflare Artifacts repo ID. Null for GitHub-backed projects. */
+    /** SAM Git repository name, including a reservation before creation completes. */
     artifactsRepoId: text('artifacts_repo_id'),
+    internalGitUrl: text('internal_git_url'),
     githubRepoId: integer('github_repo_id'),
     githubRepoNodeId: text('github_repo_node_id'),
     // Per-project defaults (null = use platform defaults from env vars).
@@ -2477,6 +2557,35 @@ export const workspaceResourceSummaries = sqliteTable(
   })
 );
 
+/**
+ * Shadow memory predictions made at dispatch, one row per task and predictor (migration 0279).
+ * Compared later with `workspaceResourceSummaries`; nothing decides anything from them. No column
+ * may hold the title or prompt.
+ */
+export const taskMemoryPredictions = sqliteTable(
+  'task_memory_predictions',
+  {
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    predictor: text('predictor').notNull(),
+    pUpTo1Gb: real('p_up_to_1gb').notNull(),
+    p1To2Gb: real('p_1_to_2gb').notNull(),
+    p2To4Gb: real('p_2_to_4gb').notNull(),
+    p4To8Gb: real('p_4_to_8gb').notNull(),
+    pOver8Gb: real('p_over_8gb').notNull(),
+    sampleCount: integer('sample_count'),
+    isSubtask: integer('is_subtask', { mode: 'boolean' }).notNull(),
+    requestedMemoryMb: integer('requested_memory_mb'),
+    requestedMemorySource: text('requested_memory_source'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.taskId, table.predictor] }),
+    createdIdx: index('idx_task_memory_predictions_created').on(table.createdAt),
+  })
+);
+
 export type WorkspaceResourceSummaryRow = typeof workspaceResourceSummaries.$inferSelect;
 
 export const workspaceResourceChunks = sqliteTable(
@@ -2819,6 +2928,44 @@ export const sessionSnapshots = sqliteTable(
       table.sleepStatus,
       table.expiresAt
     ),
+  })
+);
+
+/**
+ * Saves kept after a wake could not restore their files (`apps/api/src/services/session-kept-saves.ts`,
+ * migration 0281). Each row protects one replaced generation's R2 objects until `expiresAt`.
+ */
+export const sessionSnapshotKeptSaves = sqliteTable(
+  'session_snapshot_kept_saves',
+  {
+    id: text('id').primaryKey(),
+    chatSessionId: text('chat_session_id').notNull(),
+    snapshotGeneration: text('snapshot_generation').notNull(),
+    /** NULL once the project or user is deleted; the purge then deletes the objects. */
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    userId: text('user_id').references(() => users.id, { onDelete: 'set null' }),
+    homeR2Key: text('home_r2_key'),
+    wipR2Key: text('wip_r2_key'),
+    manifestR2Key: text('manifest_r2_key').notNull(),
+    homeSha256: text('home_sha256'),
+    wipSha256: text('wip_sha256'),
+    totalBytes: integer('total_bytes'),
+    baseCommit: text('base_commit'),
+    gitBranch: text('git_branch'),
+    /** What the failed wake reported as restored; NULL when the VM agent did not say. */
+    homeRestored: integer('home_restored', { mode: 'boolean' }),
+    repositoryRestored: integer('repository_restored', { mode: 'boolean' }),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+  },
+  (table) => ({
+    generationUnique: uniqueIndex('idx_session_snapshot_kept_saves_generation').on(
+      table.chatSessionId,
+      table.snapshotGeneration
+    ),
+    expiresAtIdx: index('idx_session_snapshot_kept_saves_expires_at').on(table.expiresAt),
+    projectIdIdx: index('idx_session_snapshot_kept_saves_project_id').on(table.projectId),
+    userIdIdx: index('idx_session_snapshot_kept_saves_user_id').on(table.userId),
   })
 );
 
@@ -3464,6 +3611,7 @@ export type AgentSession = typeof agentSessions.$inferSelect;
 export type NewAgentSession = typeof agentSessions.$inferInsert;
 export type CredentialLimitWindow = typeof credentialLimitWindows.$inferSelect;
 export type NewCredentialLimitWindow = typeof credentialLimitWindows.$inferInsert;
+export type SessionSnapshotKeptSave = typeof sessionSnapshotKeptSaves.$inferSelect;
 export type SessionSnapshot = typeof sessionSnapshots.$inferSelect;
 export type NewSessionSnapshot = typeof sessionSnapshots.$inferInsert;
 export type UIStandard = typeof uiStandards.$inferSelect;
@@ -6405,6 +6553,38 @@ export const installationCostSync = sqliteTable('installation_cost_sync', {
   rowsWritten: integer('rows_written').notNull().default(0),
 });
 
+/**
+ * What an inbox item's conversation shows beyond chat messages and comment bodies (0278): the
+ * note of each `inbox_write update` and the links attached to each agent response.
+ */
+export const inboxConversationEntries = sqliteTable(
+  'inbox_conversation_entries',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    itemRef: text('item_ref').notNull(),
+    kind: text('kind', { enum: INBOX_CONVERSATION_ENTRY_KINDS }).notNull(),
+    threadId: text('thread_id'),
+    sessionId: text('session_id').notNull(),
+    detailJson: text('detail_json').notNull(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({
+    itemIdx: index('idx_inbox_conversation_entries_item').on(
+      table.projectId,
+      table.itemRef,
+      table.kind,
+      table.createdAt,
+      table.id
+    ),
+    threadIdx: uniqueIndex('idx_inbox_conversation_entries_thread')
+      .on(table.projectId, table.threadId)
+      .where(sql`thread_id IS NOT NULL`),
+  })
+);
+
 /** Inbox visibility ledger; bodies remain canonical ProjectData chat messages (0263). */
 export const inboxReplies = sqliteTable(
   'inbox_replies',
@@ -6419,6 +6599,8 @@ export const inboxReplies = sqliteTable(
     repliedAt: integer('replied_at').notNull(),
     agentActedAt: integer('agent_acted_at'),
     permissionRejected: integer('permission_rejected').notNull().default(0),
+    /** Set on the rejection row when the person archives the declined permission (0280). */
+    archivedAt: integer('archived_at'),
     deliveryState: text('delivery_state', { enum: ['pending', 'delivered', 'failed'] })
       .notNull()
       .default('pending'),
@@ -6431,7 +6613,7 @@ export const inboxReplies = sqliteTable(
     ),
     latestIdx: index('idx_inbox_replies_latest').on(table.projectId, table.itemRef, table.id),
     permissionIdx: index('idx_inbox_replies_permissions')
-      .on(table.projectId, table.itemRef, table.repliedAt)
+      .on(table.projectId, table.itemRef, table.repliedAt, table.archivedAt)
       .where(sql`permission_rejected = 1`),
   })
 );

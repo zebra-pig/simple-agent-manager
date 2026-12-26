@@ -649,6 +649,7 @@ func initSnapshotRemoteRepo(t *testing.T) (string, string) {
 	runGit(t, repo, "branch", "-M", "main")
 	runGit(t, repo, "remote", "add", "origin", remote)
 	runGit(t, repo, "push", "-u", "origin", "main")
+	runGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
 	return repo, remote
 }
 
@@ -694,7 +695,7 @@ func TestDownloadAndExtractTarRejectsExistingHomeSymlink(t *testing.T) {
 	}))
 	defer server.Close()
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
-	if err := s.downloadAndExtractTar(context.Background(), server.URL, "token", time.Second); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if err := s.downloadAndExtractSessionStateTar(context.Background(), server.URL, "token", time.Second, plainHomeLimits(1<<20, 1<<30)); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("error = %v, want symlink rejection", err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "credential")); !os.IsNotExist(err) {

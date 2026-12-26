@@ -1,4 +1,5 @@
 import { AGENT_EMAIL_TOOLS } from './tool-definitions-agent-email-tools';
+import { APPROVED_COMMAND_TOOLS } from './tool-definitions-approved-commands';
 import { PROJECT_SCHEDULE_TOOLS } from './tool-definitions-project-schedule-tools';
 import { SECRET_EXEC_TOOLS, SECRET_REQUEST_TOOLS } from './tool-definitions-secret-exec';
 import { WORKFLOW_TOOLS } from './tool-definitions-workflow-tools';
@@ -27,6 +28,7 @@ export { DEPLOYMENT_TOOLS } from './tool-definitions-deployment-tools';
 export { PROJECT_EVENT_SUBSCRIPTION_TOOLS } from './tool-definitions-event-subscription-tools';
 export { INBOX_TOOLS } from './tool-definitions-inbox-tools';
 export { INCIDENT_TOOLS } from './tool-definitions-incident-tools';
+export { KEPT_SAVE_TOOLS } from './tool-definitions-kept-save-tools';
 export { KNOWLEDGE_TOOLS } from './tool-definitions-knowledge-tools';
 export { LIBRARY_FILE_COMMENT_TOOLS } from './tool-definitions-library-file-comment-tools';
 export { LIBRARY_TOOLS } from './tool-definitions-library-tools';
@@ -51,6 +53,7 @@ import { PROJECT_EVENT_SUBSCRIPTION_TOOLS } from './tool-definitions-event-subsc
 import { INBOX_TOOLS } from './tool-definitions-inbox-tools';
 import { INCIDENT_TOOLS } from './tool-definitions-incident-tools';
 import { INSIGHTS_TOOLS } from './tool-definitions-insights-tools';
+import { KEPT_SAVE_TOOLS } from './tool-definitions-kept-save-tools';
 import { KNOWLEDGE_TOOLS } from './tool-definitions-knowledge-tools';
 import { LIBRARY_FILE_COMMENT_TOOLS } from './tool-definitions-library-file-comment-tools';
 import { LIBRARY_TOOLS } from './tool-definitions-library-tools';
@@ -70,6 +73,7 @@ import { TRIGGER_TOOLS } from './tool-definitions-trigger-tools';
 import { WORKSPACE_TOOLS } from './tool-definitions-workspace-tools';
 
 export const MCP_TOOLS = [
+  ...APPROVED_COMMAND_TOOLS,
   ...WORKFLOW_TOOLS,
   ...SECRET_EXEC_TOOLS,
   ...SECRET_REQUEST_TOOLS,
@@ -82,6 +86,7 @@ export const MCP_TOOLS = [
   ...AGENT_MODEL_TOOLS,
   ...DEPLOYMENT_TOOLS,
   ...LIBRARY_TOOLS,
+  ...KEPT_SAVE_TOOLS,
   ...ORCHESTRATION_TOOLS,
   ...COMMENT_TOOLS,
   ...LIBRARY_FILE_COMMENT_TOOLS,

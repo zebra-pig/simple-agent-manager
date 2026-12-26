@@ -883,10 +883,14 @@ describe('MCP Routes', () => {
           'update_trigger',
           // Library tools (download writes into the workspace; writes render as cards)
           'download_library_file',
+          'recover_saved_files',
           'list_library_files',
           'display_from_library',
           'replace_library_file',
           'upload_to_library',
+          'update_library_file',
+          'delete_library_file',
+          'delete_library_files',
           // Workspace actions, secrets, models, email
           'exec_with_secrets',
           'exec_with_secrets_cancel',
