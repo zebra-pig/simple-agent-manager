@@ -201,7 +201,21 @@ export function terminalizeChatSessionActivity(
     chatSessionId,
     ...WORKING_ACTIVITIES
   );
-  return cursor.rowsWritten;
+  // An idle ACP row keeps its turn provenance (above), but the runtime it describes has ended
+  // with the session: a leftover active/settling marker would read as live work forever.
+  return cursor.rowsWritten + clearLeftoverRuntimeWork(sql, chatSessionId, now);
+}
+
+function clearLeftoverRuntimeWork(sql: SqlStorage, chatSessionId: string, now: number): number {
+  const whereClause = `${CHAT_SESSION_STATE_WHERE} AND runtime_work_state IN ('active', 'settling')`;
+  return sql.exec(
+    `UPDATE session_state
+     SET runtime_work_state = 'inactive', runtime_work_count = 0, runtime_work_updated_at = ?
+     WHERE ${whereClause}`,
+    now,
+    chatSessionId,
+    chatSessionId
+  ).rowsWritten;
 }
 
 /**

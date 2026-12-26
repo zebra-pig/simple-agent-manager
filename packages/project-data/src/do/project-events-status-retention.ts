@@ -481,11 +481,14 @@ function eligibleMatchDeletionPhases(
       params: [projectId, cutoff],
     },
     {
+      // Nothing runs ANALYZE on Durable Object SQLite, so without the hint the planner reads
+      // every match of the project once per old batch (old batches x all matches). Production
+      // reached 500M rows and ~95 s of CPU per retention pass on 2026-12-26.
       query: `SELECT m.id AS id
-       FROM project_event_matches m
-       JOIN project_event_delivery_batches b
-         ON b.project_id = m.project_id AND b.id = m.batch_id
-       WHERE m.project_id = ?
+       FROM project_event_delivery_batches b
+       CROSS JOIN project_event_matches m INDEXED BY idx_project_event_matches_project_batch
+         ON m.project_id = b.project_id AND m.batch_id = b.id
+       WHERE b.project_id = ?
          AND b.updated_at < ?
          AND b.state IN (${TERMINAL_BATCH_STATES_SQL})
          AND ${RETENTION_SAFE_MATCH_BATCH_PREDICATE}

@@ -782,6 +782,12 @@ function assertEligibleTerminalSource(
   // describes no live writer. Live work is still refused by prompting/recovering, an active or
   // settling runtime, and the active ACP check above. Counting 'error' froze 125 production
   // sessions (2026-11-12) that nothing could ever unfreeze.
+  //
+  // A busy row counts only while it was touched within the grace. `terminalizeChatSessionActivity`
+  // did not clear an idle ACP row's leftover `runtime_work_state`, and a late VM report can write
+  // a busy row after the stop; nothing updates either again, so without the age bound the session
+  // is refused forever (8 FilmKit sessions, 2026-12-24 to 2026-12-26). A live writer refreshes
+  // these stamps and also holds an active ACP session, which is refused above.
   if (
     countRows(
       sql,
@@ -792,9 +798,15 @@ function assertEligibleTerminalSource(
          AND (
            ss.activity IN ('prompting', 'recovering')
            OR ss.runtime_work_state IN ('active', 'settling')
-         )`,
+         )
+         AND MAX(
+           COALESCE(ss.activity_at, 0),
+           COALESCE(ss.runtime_work_updated_at, 0),
+           COALESCE(ss.runtime_work_progress_at, 0)
+         ) >= ?`,
       sessionId,
-      sessionId
+      sessionId,
+      now - minTerminalAgeMs
     ) > 0
   ) {
     throw new ProjectDataArchiveInvariantError(

@@ -1228,6 +1228,54 @@ describe('ProjectData terminal archive sharding bridge', () => {
     }
   });
 
+  it.each([
+    { name: 'leftover active runtime work on an idle row', activity: 'idle', work: 'active' },
+    { name: 'leftover settling runtime work on an idle row', activity: 'idle', work: 'settling' },
+    { name: 'a late prompting report', activity: 'prompting', work: null },
+  ])('archives a long-ended session with $name, but refuses a recent one', async (state) => {
+    const source = makeSql();
+    const graceMs = 1_000_000; // inside the fixture clock (NOW)
+    try {
+      const prepare = async (sessionId: string, touchedAt: number) => {
+        seedTerminalSession(source.sql, sessionId);
+        source.sql.exec(
+          'UPDATE chat_sessions SET ended_at = ? WHERE id = ?',
+          NOW - graceMs - 1,
+          sessionId
+        );
+        source.sql.exec(
+          `INSERT INTO session_state (session_id, activity, activity_at, runtime_work_state,
+             runtime_work_updated_at) VALUES (?, ?, ?, ?, ?)`,
+          sessionId,
+          state.activity,
+          touchedAt,
+          state.work,
+          state.work === null ? null : touchedAt
+        );
+        return prepareArchiveSourceIntentOrRefuse(source.sql, {
+          projectId: 'project-archive',
+          sessionId,
+          migrationId: `migration-${sessionId}`,
+          sourceOwnerName: 'project-archive',
+          targetOwnerName: 'project-archive:archive:g1:s3',
+          targetGeneration: 1,
+          sourceIntentToken: `intent-${sessionId}`,
+          now: NOW,
+          minTerminalAgeMs: graceMs,
+        });
+      };
+      await expect(prepare('session-stale-busy', NOW - graceMs - 1)).resolves.toMatchObject({
+        idempotent: false,
+      });
+      await expect(prepare('session-fresh-busy', NOW - 60_000)).resolves.toMatchObject({
+        refused: true,
+        reason: 'active_session_state',
+      });
+    } finally {
+      source.db.close();
+    }
+  });
+
   it('refuses active sessions and sessions with comments before any source delete can cascade', async () => {
     const source = makeSql();
     try {
