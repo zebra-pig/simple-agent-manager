@@ -250,7 +250,8 @@ describe('launchInstantSession', () => {
         'chat-session-1',
         'user',
         buildVisibleInitialPrompt({ message: 'Look at this', attachments: [attachment] }),
-        null,
+        // The web shows cards from this metadata and cuts the generated list.
+        { attachments: [attachment] },
       ],
     ]);
     expect(userMessages[0]![4]).toContain(
@@ -260,15 +261,23 @@ describe('launchInstantSession', () => {
 
   it('keeps a forked first message plain, matching its plain agent prompt', async () => {
     const { db } = makeDb();
+    const attachment = {
+      uploadId: 'upload-1',
+      filename: 'a.png',
+      size: 1,
+      contentType: 'image/png',
+    };
     await acceptInstantSession(db as never, env, {
       ...(baseLaunchInput() as LaunchInstantSessionInput),
       displayMessage: 'Continue',
       historicalContext: 'Earlier context',
-      attachments: [{ uploadId: 'upload-1', filename: 'a.png', size: 1, contentType: 'image/png' }],
+      attachments: [attachment],
     });
     expect(
       mocks.projectData.persistMessage.mock.calls.filter((call) => call[3] === 'user')
-    ).toEqual([[env, 'project-1', 'chat-session-1', 'user', 'Continue', null]]);
+    ).toEqual([
+      [env, 'project-1', 'chat-session-1', 'user', 'Continue', { attachments: [attachment] }],
+    ]);
   });
 
   it('creates a linked cf-container workspace, ACP session, and running agent session', async () => {
@@ -694,7 +703,8 @@ describe('launchInstantSession', () => {
           'project-1',
           'chat-session-1',
           'user',
-          'Read debug.txt',
+          // Fork: the stored text keeps the generated list too (native app, agent echo dedup).
+          buildVisibleInitialPrompt({ message: 'Read debug.txt', attachments: [attachment] }),
           { attachments: [attachment] }
         );
         expect(mocks.nodeAgent.fetchNodeAgent.mock.invocationCallOrder[0]).toBeLessThan(

@@ -21,8 +21,8 @@ import { ORCHESTRATOR_SETTINGS } from './admin-settings-orchestrator-definitions
 import { OUTBOUND_SETTINGS } from './admin-settings-outbound-definitions';
 import { OVERVIEW_BRIEF_SETTINGS } from './admin-settings-overview-brief-definitions';
 import { PROJECT_EVENT_SETTINGS } from './admin-settings-project-event-definitions';
-import { STALL_WATCH_SETTINGS } from './admin-settings-stall-watch-definitions';
 import { SESSION_SNAPSHOT_SETTINGS } from './admin-settings-session-snapshot-definitions';
+import { STALL_WATCH_SETTINGS } from './admin-settings-stall-watch-definitions';
 import { TWO_FACTOR_SETTINGS } from './admin-settings-two-factor-definitions';
 import { AI_PROXY_SETTINGS } from './ai-proxy-settings';
 import { REPOSITORY_SETTINGS } from './artifacts/settings';

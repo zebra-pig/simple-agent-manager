@@ -114,7 +114,8 @@ describe('provider-limit capacity sweep', () => {
         'project',
         'owner',
         `chat-${id}`,
-        new Date(NOW + 6 * DAY).toISOString(),
+        // resumeProviderLimitTask checks expiry against the real clock, not NOW.
+        new Date(Math.max(NOW, Date.now()) + 6 * DAY).toISOString(),
         new Date(NOW - 50 * 60_000).toISOString()
       );
     return wait;

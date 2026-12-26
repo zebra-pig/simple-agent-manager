@@ -468,7 +468,7 @@ describe('task submit capacity-pool placement', () => {
         '- `/workspaces/.private/01M7GE2BN1VC90CZ76HN0FFKCQ/screenshot.png` (4 bytes, image/png)'
       );
       expect(mocks.persistMessage.mock.calls.filter((call) => call[3] === 'user')).toEqual([
-        [env, 'project-1', 'session-1', 'user', visible, null],
+        [env, 'project-1', 'session-1', 'user', visible, { attachments: [attachment] }],
       ]);
       // The agent's echo of its first prompt is the same text, so it is deduplicated.
       expect(mocks.startTaskRunnerDO).toHaveBeenCalledWith(
