@@ -76,19 +76,21 @@ export { inboxAgentReplyState } from './inbox-agent-conversation';
 export {
   type AgentAskInput,
   AgentAskInputSchema,
-  AgentCancelInputSchema,
   type AgentFileResult,
-  type AgentLinkInput,
   type AgentResultInput,
   type AgentReviewInput,
   AgentReviewInputSchema,
-  AgentUpdateInputSchema,
-  cancelAgentAsk,
   fileAgentAsk,
   fileAgentResult,
   fileAgentReview,
-  updateAgentAsk,
 } from './inbox-agent-core';
+export {
+  AgentCancelInputSchema,
+  AgentUpdateInputSchema,
+  cancelAgentAsk,
+  updateAgentAsk,
+} from './inbox-agent-edits';
+export { type AgentLinkInput } from './inbox-agent-links';
 export {
   type AgentInboxSource,
   type AgentListInput,
@@ -108,6 +110,8 @@ export {
   getAgentItem,
 } from './inbox-agent-tasks';
 export { createAsk, type CreateAskInput } from './inbox-ask-create-core';
+export type { InboxConversationPage } from './inbox-conversation-entries';
+export { conversationStreams } from './inbox-conversation-entries';
 export {
   fileSystemError,
   quotedName,

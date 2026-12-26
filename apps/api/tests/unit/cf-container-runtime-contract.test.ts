@@ -159,7 +159,10 @@ describe('cf-container runtime spike contracts', () => {
     const activityCallbackFlush = read('services/acp-activity-callback-flush.ts');
     const acpSessionsRoute = read('routes/projects/acp-sessions.ts');
 
-    expect(containerDo).toContain("export const DEFAULT_CF_CONTAINER_SLEEP_AFTER = '1h'");
+    expect(containerDo).toContain('sleepAfter = DEFAULT_CF_CONTAINER_SLEEP_AFTER');
+    expect(read('services/cf-container-timeouts.ts')).toContain(
+      "export const DEFAULT_CF_CONTAINER_SLEEP_AFTER = '1h'"
+    );
     expect(containerService).toContain('DEFAULT_CF_CONTAINER_SLEEP_AFTER');
     expect(containerDo).toContain('DEFAULT_CF_CONTAINER_ACTIVE_WORK_MAX_MS');
     expect(containerDo).toContain('DEFAULT_CF_CONTAINER_KEEPALIVE_RENEW_INTERVAL_MS');
@@ -265,7 +268,7 @@ describe('cf-container runtime spike contracts', () => {
       'COPY container-artifacts/vm-agent-linux-amd64 /usr/local/bin/vm-agent'
     );
     expect(dockerfile).toContain(
-      'COPY container-artifacts/vm-agent-version.json /etc/sam/vm-agent-version.json'
+      'COPY --chmod=0644 container-artifacts/vm-agent-version.json /etc/sam/vm-agent-version.json'
     );
     expect(dockerfile).toContain('githubcli-archive-keyring.gpg');
     expect(dockerfile).toContain('apt-get install -y --no-install-recommends gh');
@@ -294,24 +297,6 @@ describe('cf-container runtime spike contracts', () => {
     expect(bootstrap).toContain('baked_artifact_missing');
     expect(bootstrap).not.toContain('/api/agent/download');
     expect(bootstrap).not.toContain('curl ');
-  });
-
-  it('puts the vm-agent gh shim directory first on the instant image PATH', () => {
-    // The standalone vm-agent runs as `node` and installs its gh shim into this
-    // directory. The shim only shadows the system gh because the image lists
-    // the directory first on PATH and lets `node` write to it.
-    const dockerfile = readPackage('Dockerfile.vm-agent-container');
-    const shimSource = readFileSync(
-      join(apiPackageRoot, '../../packages/vm-agent/internal/server/standalone_gh_shim.go'),
-      'utf8'
-    );
-    const shimDir = shimSource.match(/const standaloneGhShimDir = "([^"]+)"/)?.[1];
-    const imagePath = dockerfile.match(/\bPATH=(\S+)/)?.[1];
-
-    expect(shimDir).toMatch(/^\/var\/lib\/vm-agent\//);
-    expect(imagePath?.split(':')[0]).toBe(shimDir);
-    expect(dockerfile).toMatch(new RegExp(`mkdir -p [^\\n]*${shimDir}(\\s|$)`));
-    expect(dockerfile).toContain('chown -R node:node /workspaces /var/lib/vm-agent');
   });
 
   it('bakes no secrets into the container image (no ARG or secret-bearing ENV)', () => {

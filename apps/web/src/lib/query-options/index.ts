@@ -73,6 +73,13 @@ export {
   projectSkillsQueryOptions,
 } from './agents';
 export {
+  approvedCommandsQueryKeys,
+  approvedCommandsQueryOptions,
+  hasRunningCommand,
+  isApprovedCommandsMissing,
+  isApprovedCommandsView,
+} from './approved-commands';
+export {
   automationQueryKeys,
   type BoundedList,
   type ChannelCatalog,
@@ -198,6 +205,7 @@ export {
 } from './tasks';
 export { trialQueryKeys, trialStatusQueryOptions } from './trial';
 export { triggerQueryKeys, triggersQueryOptions } from './triggers';
+export { twoFactorQueryKeys, twoFactorStatusQueryOptions } from './two-factor';
 export {
   recentWorkflowRunsQueryOptions,
   workflowQueryKeys,

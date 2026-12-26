@@ -1,6 +1,6 @@
 ---
 title: Architecture Overview
-description: How SAM's components fit together — from the browser to the VM terminal.
+description: How SAM's components fit together — from the browser to the VM agent.
 ---
 
 SAM is a serverless platform for ephemeral AI coding environments. The architecture splits into three layers: **edge** (Cloudflare), **compute** (cloud VMs — Hetzner, Scaleway, Vultr, Infomaniak, DigitalOcean, UpCloud, or GCP), and **external services** (GitHub, DNS).
@@ -15,7 +15,6 @@ The optional [SAM account assistant](/docs/architecture/sam-account-assistant/) 
 graph TD
     subgraph Browser
         SPA["React SPA<br/>(app.domain)"]
-        XTERM["xterm.js"]
         CHAT["Agent Chat"]
         NOTIF["Notifications"]
         CMDK["Command Palette"]
@@ -46,7 +45,6 @@ graph TD
 
     subgraph VM["Cloud VM (Hetzner / Scaleway / Vultr / Infomaniak / DigitalOcean / UpCloud / GCP)"]
         subgraph AGENT["VM Agent (Go, :8443)"]
-            PTY["PTY Manager"]
             CM["Container Manager"]
             ACP["ACP Gateway"]
             PS["Port Scanner"]
@@ -103,22 +101,28 @@ The API Worker (`apps/api/`) is a Hono application handling:
 
 ### Key Route Groups
 
-| Route                   | Purpose                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| `/api/auth/*`           | GitHub OAuth sign-in/out, sessions                                             |
-| `/api/nodes/*`          | Node CRUD, lifecycle, health callbacks                                         |
-| `/api/workspaces/*`     | Workspace CRUD, lifecycle, boot logs, agent sessions                           |
-| `/api/projects/*`       | Project CRUD, runtime config, ideas, chat sessions, file proxy                 |
-| `/api/credentials/*`    | Cloud provider + agent API key management                                      |
-| `/api/notifications/*`  | Notification list, preferences, WebSocket, and Web Push subscriptions          |
-| `/api/tasks/*`          | Idea submission, lifecycle, status updates                                     |
-| `/api/github/*`         | GitHub App installations, repos                                                |
-| `/api/terminal/token`   | Workspace JWT for WebSocket auth                                               |
-| `/api/agent/*`          | VM Agent binary download (VM/cloud-init path; container image has it baked in) |
-| `/api/bootstrap/:token` | One-time credential injection                                                  |
-| `/api/admin/*`          | Admin dashboard, error logs, real-time log stream                              |
-| `/api/tts/*`            | Text-to-speech synthesis                                                       |
-| `/api/transcribe`       | Voice-to-text transcription                                                    |
+| Route                             | Purpose                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------ |
+| `/api/auth/*`                     | GitHub OAuth sign-in/out, sessions                                             |
+| `/api/nodes/*`                    | Node CRUD, lifecycle, health callbacks                                         |
+| `/api/workspaces/*`               | Workspace CRUD, lifecycle, boot logs, agent sessions                           |
+| `/api/projects/*`                 | Project CRUD, runtime config, ideas, chat sessions, file proxy                 |
+| `/api/credentials/*`              | Cloud provider + agent API key management                                      |
+| `/api/notifications/*`            | Notification list, preferences, WebSocket, and Web Push subscriptions          |
+| `/api/tasks/*`                    | Idea submission, lifecycle, status updates                                     |
+| `/api/github/*`                   | GitHub App installations, repos                                                |
+| `/api/workspace-connection/token` | Workspace JWT for WebSocket auth                                               |
+| `/api/agent/*`                    | VM Agent binary download (VM/cloud-init path; container image has it baked in) |
+| `/api/bootstrap/:token`           | One-time credential injection                                                  |
+| `/api/admin/*`                    | Admin dashboard, error logs, real-time log stream                              |
+| `/api/tts/*`                      | Text-to-speech synthesis                                                       |
+| `/api/transcribe`                 | Voice-to-text transcription                                                    |
+
+Instant images bake the agent and a version manifest readable by the image's `node` user
+(`apps/api/Dockerfile.vm-agent-container`). A failed baked-artifact check returns `baked_artifact_missing`
+with the failed checks; startup retries once only after the same container has stopped, then
+surfaces the reason to the task (`vm-agent-bootstrap.sh`, `startWithBootstrapRetry`). Installation
+updates wait for the container rollout before reporting completion (`deployEngineApi`).
 
 ## Data Layer — Hybrid D1 + Durable Objects
 
@@ -190,11 +194,11 @@ Summary data flows back from DOs to D1 via debounced sync (e.g., `last_activity_
 
 ### Other Bindings
 
-| Service        | Binding | Purpose                                                                                                                                          |
-| -------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **KV**         | `KV`    | Auth sessions, bootstrap tokens, boot logs, MCP tokens                                                                                           |
-| **R2**         | `R2`    | VM Agent binaries, private diagnostic artifacts, session snapshots, compose image artifacts, TTS audio cache, ProjectData archived tool payloads |
-| **Workers AI** | `AI`    | Idea title generation, transcription, TTS, agent model calls (`run_ai_model`)                                                                    |
+| Service        | Binding | Purpose                                                                                                                                                                                            |
+| -------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **KV**         | `KV`    | Auth sessions, bootstrap tokens, boot logs, MCP tokens                                                                                                                                             |
+| **R2**         | `R2`    | VM Agent binaries, private diagnostic artifacts, session snapshots, compose image artifacts, TTS audio cache, ProjectData archived tool payloads, files people sent in chats (`chat-attachments/`) |
+| **Workers AI** | `AI`    | Idea title generation, transcription, TTS, agent model calls (`run_ai_model`)                                                                                                                      |
 
 ### API error diagnostics
 
@@ -385,7 +389,6 @@ The VM Agent (`packages/vm-agent/`) is a Go binary running on each node:
 
 | Subsystem         | Package                   | Responsibility                                                  |
 | ----------------- | ------------------------- | --------------------------------------------------------------- |
-| PTY Manager       | `internal/pty/`           | Terminal multiplexing, ring buffer replay                       |
 | Container Manager | `internal/container/`     | Docker exec, devcontainer CLI                                   |
 | ACP Gateway       | `internal/acp/`           | Agent protocol, streaming responses, notification serialization |
 | Port Scanner      | `internal/ports/`         | Auto-detect listening ports, build proxy URLs                   |
@@ -411,7 +414,7 @@ graph TD
     P5 -.- P5D["Deployed commit via Cloudflare API, then best-effort /health. Staging also polls /health"]
 ```
 
-CI runs lint, typecheck, tests, and build on pull requests and on canonical-repository `main` pushes. A merge to `main` does not deploy production. The daily **Create Release** workflow (`release.yml`) tags the newest `main` commit whose own `main` push CI run succeeded, and every installation, SAM's production installation included, updates to a release through its installation service when its operator approves the update. **Deploy Production** (`deploy.yml`) runs only when someone dispatches it by hand on `main`: it is the audited emergency path, and it deploys only the current `main` tip, which must have its own successful `main` push CI run unless an audited emergency override reason is given (`validateProductionDispatch()` in `scripts/deploy/validate-production-dispatch.ts`). Do not run it while an installation service may be updating the same installation, because both deploy the same Pulumi state. In self-host forks, `main` push CI is intentionally skipped, so a fork that has not moved to an installation service redeploys by manually running **Deploy Production** on the fork's `main`; forks no longer sync with SAM's releases after the 19 December 2026 history restart, so installations update from the installer's installation service instead. The production GitHub Environment must separately restrict deployments to the selected `main` branch so other refs cannot access its secrets with modified workflow code.
+CI runs lint, typecheck, tests, and build on pull requests and on canonical-repository `main` pushes. A merge to `main` does not deploy production. The daily **Create Release** workflow (`release.yml`) tags the newest `main` commit whose own `main` push CI run succeeded, and every installation, SAM's production installation included, updates to a release through its installation service when its operator approves the update. Releases come on three channels, chosen per installation in its service (`apps/installer/src/service/release-channels.ts`, default Daily): **Edge**, the `edge` branch that **Advance Edge** (`edge.yml`) fast-forwards to the newest green `main` commit after each `main` CI run; **Daily**, the `vYYYY.MM.DD[.N]` tags above; and **Versioned**, `vMAJOR.MINOR.PATCH` tags with a GitHub Release that **Cut Version** (`cut-version.yml`) creates by hand from a green `main` commit, by default the newest Daily release. Every channel passes the same forward-only, installer-protocol and owner-approval checks. **Deploy Production** (`deploy.yml`) runs only when someone dispatches it by hand on `main`: it is the audited emergency path, and it deploys only the current `main` tip, which must have its own successful `main` push CI run unless an audited emergency override reason is given (`validateProductionDispatch()` in `scripts/deploy/validate-production-dispatch.ts`). Do not run it while an installation service may be updating the same installation, because both deploy the same Pulumi state. In self-host forks, `main` push CI is intentionally skipped, so a fork that has not moved to an installation service redeploys by manually running **Deploy Production** on the fork's `main`; forks no longer sync with SAM's releases after the 19 December 2026 history restart, so installations update from the installer's installation service instead. The production GitHub Environment must separately restrict deployments to the selected `main` branch so other refs cannot access its secrets with modified workflow code.
 
 ## Key Design Decisions
 

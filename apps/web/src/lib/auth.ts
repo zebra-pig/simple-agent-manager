@@ -2,12 +2,12 @@ import { createAuthClient } from 'better-auth/react';
 
 import { request } from './api/client';
 import { unsubscribeWebPush } from './api/notifications';
-import { clearLegacyLibraryCache, clearLibraryCache } from './library-cache';
 import {
   broadcastAuthRevocation,
-  cleanupTerminalSecrets,
+  cleanupAuthSecrets,
   resetAuthRevoked,
-} from './terminal-cleanup';
+} from './auth-cleanup';
+import { clearLegacyLibraryCache, clearLibraryCache } from './library-cache';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8787';
 
@@ -134,7 +134,7 @@ export async function signInWithEmailCode(email: string, code: string): Promise<
  * Clears session and redirects to home.
  */
 export async function signOut() {
-  cleanupTerminalSecrets();
+  cleanupAuthSecrets();
   broadcastAuthRevocation();
   try {
     await revokeBrowserPushSubscription();
@@ -155,13 +155,18 @@ export async function signOut() {
     .then((m) => m.removeAllPersistedQueryCaches())
     .catch(() => undefined);
   try {
-    await authClient.signOut({
+    // BetterAuth reports an HTTP failure in the result rather than throwing, so surface it the
+    // same way as a network failure: callers must be able to tell that nothing was signed out.
+    const result = await authClient.signOut({
       fetchOptions: {
         onSuccess: () => {
           window.location.href = '/';
         },
       },
     });
+    if (result?.error) {
+      throw new Error(result.error.message || 'Could not sign out. Try again.');
+    }
   } catch (err) {
     resetAuthRevoked();
     throw err;

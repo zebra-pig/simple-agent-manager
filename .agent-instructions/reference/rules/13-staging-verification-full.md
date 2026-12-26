@@ -180,19 +180,20 @@ stay in Actions, deploy nothing, and target primary `staging` only. Run them whi
 - **GitHub-trigger audit:** prepare and verify locally (`node scripts/e2e/github-trigger-staging.mjs
 --phase=prepare|verify`); send the prepared fixture (signed webhook, or a real GitHub-originated
   issue event, `scripts/e2e/github-originated-audit.mjs`) with
-  `gh workflow run staging-github-trigger-audit.yml --ref <branch> -f github_trigger_audit_fixture='<json>'`.
+  `gh workflow run staging-github-trigger-audit.yml --ref <branch> -f github_trigger_audit_fixture='<json>'`
+  (in a SAM session, through `exec_with_secrets` with `github: { access: "write" }` and an `idempotencyKey`).
 - **Storage activation:** the `Reliability Storage Activation` workflow with `environment: staging`.
   It cannot target `staging2`.
 
-For container-backed Instant verification, a completed service deploy means the container
-rollout **started**, not that it finished: the installer engine has no equivalent of the
-production workflow's **Wait for container rollout completion** step (tracked in
-`tasks/backlog/2026-12-14-installer-engine-container-rollout-wait.md`). Before counting a VM-agent
-or Instant trial as evidence, verify the new Instant node's recorded `agent_version` matches the
-deployed `VM_AGENT_REQUIRED_VERSION`. The authenticated `/ready` callback logs
-`instant_session.agent_version_mismatch` with nodeId, expectedVersion and reportedVersion without
-rejecting readiness; `/health` only reports liveness. The unexplained post-rollout version
-transition remains tracked in idea 01M7BQJ14BKVMPMKRA2GCSP8MJ.
+For container-backed Instant verification, `deployEngineApi` snapshots container rollout identities
+before publishing the API Worker and waits for completion through the shared
+`scripts/deploy/container-rollout.ts` gate. A service deploy completes only after its pinned
+rollouts finish. A service deploy reuses or appends to unchanged images and, in staging mode, rolls
+new ones out in one step; the job's timings name each image's outcome and cause
+(`container-image <class> <outcome> <cause>`). A `reused` image starts no rollout when the application already runs it; one recorded by an
+earlier deploy than the last can still start one, and the gate waits for it. Still verify the new Instant node's recorded `agent_version` matches the deployed
+`VM_AGENT_REQUIRED_VERSION`: the authenticated `/ready` callback logs
+`instant_session.agent_version_mismatch` without rejecting readiness, while `/health` reports liveness.
 
 If the deployment fails:
 
@@ -470,6 +471,12 @@ See `.claude/rules/30-never-ship-broken-features.md` for the full anti-rationali
 - "The tests pass" → tests passed for the TLS YAML bug too; staging is the real gate
 - "Staging is currently broken by something else" → distinguish your changes from pre-existing issues; your PR must not make it worse
 - "This is the fix for the broken staging" → that's the STRONGEST reason to verify — confirm your fix actually works
+
+## Annotated MP4 required before merge
+
+Plan the recording before the live test. Include real staging evidence for backend work too.
+Follow [the video guide](../../../scripts/quality/staging-video.md) for capture, privacy,
+zoom, annotation, verification and the PR timeline. Keep the existing UI screenshots.
 
 ## PR Template Checkboxes
 

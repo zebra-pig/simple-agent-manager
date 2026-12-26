@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,22 +19,35 @@ import (
 	"github.com/workspace/vm-agent/internal/auth"
 	"github.com/workspace/vm-agent/internal/config"
 	"github.com/workspace/vm-agent/internal/messagereport"
-	"github.com/workspace/vm-agent/internal/pty"
 )
 
 type startupSnapshotStore struct {
 	mu        sync.Mutex
 	manifest  snapshotManifest
 	artifacts map[string][]byte
+	config    map[string]any // prepare and restore config; nil for the default
+	calls     []string       // progress steps and uploads, in order
 }
 
 func (store *startupSnapshotStore) serve(w http.ResponseWriter, r *http.Request) bool {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	snapshotConfig := store.config
+	if snapshotConfig == nil {
+		snapshotConfig = map[string]any{"totalBudgetBytes": 16 * 1024 * 1024, "entryThresholdBytes": 8 * 1024 * 1024}
+	}
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/session-snapshot/prepare"):
-		json.NewEncoder(w).Encode(map[string]any{"generation": "startup-generation", "config": map[string]any{"totalBudgetBytes": 16 * 1024 * 1024, "entryThresholdBytes": 8 * 1024 * 1024}, "upload": map[string]string{"home": "/upload/home", "wip": "/upload/wip"}})
+		json.NewEncoder(w).Encode(map[string]any{"generation": "startup-generation", "config": snapshotConfig, "upload": map[string]string{"home": "/upload/home", "wip": "/upload/wip"}})
+	case strings.HasSuffix(r.URL.Path, "/session-snapshot/progress"):
+		var body struct {
+			Step string `json:"step"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		store.calls = append(store.calls, body.Step)
+		w.Write([]byte(`{}`))
 	case strings.HasPrefix(r.URL.Path, "/upload/"):
+		store.calls = append(store.calls, r.URL.Path)
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "upload failed", http.StatusInternalServerError)
@@ -52,12 +66,23 @@ func (store *startupSnapshotStore) serve(w http.ResponseWriter, r *http.Request)
 		store.manifest = body.Manifest
 		json.NewEncoder(w).Encode(map[string]string{"status": body.Manifest.Status, "degradation": body.Manifest.Degradation})
 	case strings.HasSuffix(r.URL.Path, "/session-snapshot/restore"):
+		// Like requireReadableHomeCompression in the Worker.
+		if saved := store.manifest.Artifacts["home"].Compression; saved != "" && r.URL.Query().Get("homeCompression") != saved {
+			http.Error(w, "agent cannot read the saved session", http.StatusServiceUnavailable)
+			return true
+		}
 		base := "http://" + r.Host
-		json.NewEncoder(w).Encode(snapshotRestoreResponse{Available: true, Status: store.manifest.Status, Degradation: store.manifest.Degradation, BaseCommit: store.manifest.BaseCommit, Manifest: &store.manifest, Download: struct {
+		restore := snapshotRestoreResponse{Available: true, Status: store.manifest.Status, Degradation: store.manifest.Degradation, BaseCommit: store.manifest.BaseCommit, Manifest: &store.manifest, Download: struct {
 			Home     string `json:"home"`
 			WIP      string `json:"wip"`
 			Manifest string `json:"manifest"`
-		}{Home: base + "/download/home", WIP: base + "/download/wip"}})
+		}{Home: base + "/download/home", WIP: base + "/download/wip"}}
+		encodedConfig, _ := json.Marshal(snapshotConfig)
+		if json.Unmarshal(encodedConfig, &restore.Config) != nil {
+			http.Error(w, "bad config", http.StatusInternalServerError)
+			return true
+		}
+		json.NewEncoder(w).Encode(restore)
 	case strings.HasPrefix(r.URL.Path, "/download/"):
 		w.Write(store.artifacts[strings.TrimPrefix(r.URL.Path, "/download/")])
 	default:
@@ -67,16 +92,16 @@ func (store *startupSnapshotStore) serve(w http.ResponseWriter, r *http.Request)
 }
 
 // The startup error is triggered by the real accepted start endpoint and ACP
-// handshake. During that handshake a real authenticated PTY writes then closes.
+// handshake. During that handshake an ordinary workspace command writes then exits.
 // The production capture and restore handlers must preserve those bytes and
 // report restored only after a real fresh ACP session becomes ready.
-func TestInstantStartupFailurePreservesTerminalWorkThroughFreshHarnessRoundTrip(t *testing.T) {
+func TestInstantStartupFailurePreservesCommandWorkThroughFreshHarnessRoundTrip(t *testing.T) {
 	repo, remote := initSnapshotRemoteRepo(t)
 	home := t.TempDir()
 	isolateStartupSnapshotHome(t, home)
 	mustWriteSnapshotFile(t, home, "personal-notes.txt", "home work survives")
 	store := &startupSnapshotStore{artifacts: make(map[string][]byte)}
-	f := newInstantStartupFixture(t, instantStartupScenario{mode: config.TaskModeConversation, freshWorkspace: true, terminalDuringHandshake: true, handleExtra: store.serve})
+	f := newInstantStartupFixture(t, instantStartupScenario{mode: config.TaskModeConversation, freshWorkspace: true, holdHandshake: true, handleExtra: store.serve})
 	f.prepareSession(t, instantStartupScenario{})
 	s := f.server
 	runtime := s.workspaces["workspace-1"]
@@ -92,7 +117,7 @@ func TestInstantStartupFailurePreservesTerminalWorkThroughFreshHarnessRoundTrip(
 	case <-time.After(5 * time.Second):
 		t.Fatal("ACP handshake barrier not reached")
 	}
-	writeAndCloseStartupTerminal(t, s, runtime, "printf 'terminal work survives' > terminal-edit.txt\n")
+	runStartupWorkspaceCommand(t, runtime, "printf 'command work survives' > command-edit.txt\n")
 	f.releaseHandshake()
 	select {
 	case body := <-f.received:
@@ -119,51 +144,60 @@ func TestInstantStartupFailurePreservesTerminalWorkThroughFreshHarnessRoundTrip(
 	if restored["status"] != "restored" {
 		t.Fatalf("wake did not establish a fresh ready harness: %#v", restored)
 	}
-	assertStartupPreservedFile(t, filepath.Join(destination, "terminal-edit.txt"), "terminal work survives")
+	assertStartupPreservedFile(t, filepath.Join(destination, "command-edit.txt"), "command work survives")
 	assertStartupPreservedFile(t, filepath.Join(destinationHome, "personal-notes.txt"), "home work survives")
 }
 
-func writeAndCloseStartupTerminal(t *testing.T, s *Server, runtime *WorkspaceRuntime, command string) {
+// A command does not need a browser terminal or VM PTY to create workspace state.
+func runStartupWorkspaceCommand(t *testing.T, runtime *WorkspaceRuntime, command string) {
 	t.Helper()
-	conn := openStartupPreservationTerminal(t, s, runtime)
-	readMsgOfType(t, conn, MessageTypeSession)
-	if err := conn.WriteJSON(map[string]any{"type": "input", "data": map[string]string{"data": command}}); err != nil {
-		t.Fatal(err)
+	cmd := exec.Command("/bin/sh", "-c", command)
+	cmd.Dir = runtime.WorkspaceDir
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("workspace command: %v", err)
 	}
-	waitUntil(t, func() bool {
-		body, err := os.ReadFile(filepath.Join(runtime.WorkspaceDir, "terminal-edit.txt"))
-		return err == nil && string(body) == "terminal work survives"
-	}, "terminal edit persisted")
-	conn.Close()
-	waitUntil(t, func() bool { return runtime.PTY.SessionCount() == 0 }, "terminal closed before startup failure")
 }
 
-func openStartupPreservationTerminal(t *testing.T, s *Server, runtime *WorkspaceRuntime) *websocket.Conn {
+// Keep a real boot-log upgrade active while the final-capture fence drains connections.
+func openStartupPreservationLog(t *testing.T, s *Server, runtime *WorkspaceRuntime) *websocket.Conn {
 	t.Helper()
 	s.config.AllowedOrigins = []string{"*"}
-	s.config.DefaultShell = "/bin/sh"
-	s.config.TerminalWSMaxMessageBytes = config.DefaultTerminalWSMaxMessageBytes
-	s.config.TerminalWSReadTimeout = config.DefaultTerminalWSReadTimeout
-	s.config.TerminalWSPingInterval = config.DefaultTerminalWSPingInterval
 	s.sessionManager = auth.NewSessionManager("session", false, time.Hour)
 	session, err := s.sessionManager.CreateSession(&auth.Claims{RegisteredClaims: jwt.RegisteredClaims{Subject: "test-user"}, Workspace: runtime.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime.PTY = pty.NewManager(pty.ManagerConfig{ProcessGroup: true, DefaultShell: "/bin/sh", WorkDir: runtime.WorkspaceDir, DefaultRows: 24, DefaultCols: 80})
-	t.Cleanup(runtime.PTY.CloseAllSessions)
-	server := httptest.NewServer(s.startupPreservationHandler(s.handleTerminalWS))
+	if s.bootLogBroadcasters == nil {
+		s.bootLogBroadcasters = NewBootLogBroadcasterManager()
+	}
+	broadcaster := s.bootLogBroadcasters.GetOrCreate(runtime.ID)
+	broadcaster.Broadcast("bootstrap", "running", "capture fixture connected")
+	server := httptest.NewServer(s.startupPreservationHandler(s.handleBootLogWS))
 	t.Cleanup(server.Close)
 	header := http.Header{"Cookie": {"session=" + session.ID}, "X-SAM-Workspace-Id": {runtime.ID}}
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), header)
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/boot-log/ws", header)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	var entry BootLogWSEntry
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.ReadJSON(&entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Message != "capture fixture connected" {
+		t.Fatalf("missing boot-log fixture: %#v", entry)
+	}
 	return conn
 }
 
 func restoreStartupSnapshot(t *testing.T, source *instantStartupFixture, destination string) map[string]any {
+	t.Helper()
+	result, _ := restoreStartupSnapshotServer(t, source, destination)
+	return result
+}
+
+func restoreStartupSnapshotServer(t *testing.T, source *instantStartupFixture, destination string) (map[string]any, *Server) {
 	t.Helper()
 	s := newEvictionTestServer()
 	s.config.PersistenceDBPath = initializeEvictionTestStore(t, s)
@@ -190,7 +224,7 @@ func restoreStartupSnapshot(t *testing.T, source *instantStartupFixture, destina
 			t.Fatalf("restored result had no new live ACP session: %#v", session)
 		}
 	}
-	return result
+	return result, s
 }
 
 func assertStartupPreservedFile(t *testing.T, path, want string) {
@@ -221,7 +255,7 @@ func assertStartupCaptureControl(t *testing.T, fresh, oversized bool, degradatio
 	isolateStartupSnapshotHome(t, home)
 	mustWriteSnapshotFile(t, home, "notes.txt", "saved HOME")
 	if oversized {
-		mustWriteSnapshotFile(t, home, "too-large.txt", strings.Repeat("x", 8*1024*1024+1))
+		writeNestedHomeFile(t, home, ".codex/too-large.txt", strings.Repeat("x", 8*1024*1024+1))
 	}
 	store := &startupSnapshotStore{artifacts: make(map[string][]byte)}
 	f := newInstantStartupFixture(t, instantStartupScenario{handleExtra: store.serve})

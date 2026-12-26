@@ -118,6 +118,59 @@ describe('MCP instruction context handlers', () => {
     mocks.projectData.recordActivityEvent.mockResolvedValue('event-1');
   });
 
+  it('advertises a verified secondary Git destination and keeps the external output branch', async () => {
+    const url = 'https://store.example/git/sam-test.git';
+    mocks.selectRows = [[task], [{ ...project, artifactsRepoId: 'sam-test', internalGitUrl: url }]];
+    const env = Object.assign(makeEnv(), { ARTIFACTS_ENABLED: 'true', ARTIFACTS: {} });
+    const payload = parseInstructionPayload(await handleGetInstructions('req', baseToken, env));
+    expect(payload.project).toMatchObject({
+      repository: 'owner/repo',
+      internalGit: { url, branch: 'experiments/task-1', remotes: ['sam', 'sam-internal'] },
+    });
+    expect(payload.task).toMatchObject({ outputBranch: task.outputBranch });
+    expect((payload.instructions as string[]).join(' ')).toContain('Never substitute origin');
+  });
+
+  it.each([
+    ['github', 'workspace-1', true],
+    ['github', undefined, false],
+    ['gitlab', 'workspace-1', false],
+    ['artifacts', 'workspace-1', false],
+  ])(
+    'tells a %s session in workspace %s how to run gh: %s',
+    async (repoProvider, workspaceId, told) => {
+      mocks.selectRows = [[task], [{ ...project, repoProvider }]];
+      const payload = parseInstructionPayload(
+        await handleGetInstructions('req', { ...baseToken, workspaceId }, makeEnv())
+      );
+      const text = (payload.instructions as string[]).join(' ');
+      // The positive control: every case returned a full set of instructions.
+      expect(text).toContain('update_task_status');
+      expect(text.includes('github: { access: "read" }')).toBe(told);
+      expect(text.includes('idempotencyKey')).toBe(told);
+    }
+  );
+
+  it.each([
+    ['workspace-1', true],
+    [undefined, false],
+  ])('explains sleep to a session in workspace %s: %s', async (workspaceId, told) => {
+    mocks.selectRows = [[task], [project]];
+    const env = Object.assign(makeEnv(), {
+      SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES: String(100 * 1024 * 1024),
+      SESSION_SNAPSHOT_TTL_DAYS: '3',
+    });
+    const payload = parseInstructionPayload(
+      await handleGetInstructions('req', { ...baseToken, workspaceId }, env)
+    );
+    const text = (payload.instructions as string[]).join(' ');
+    expect(text).toContain('update_task_status');
+    // The folder the agent saves first, and this installation's own limits, not the defaults.
+    expect(text.includes('~/keep')).toBe(told);
+    expect(text.includes('about 100 MB after compression')).toBe(told);
+    expect(text.includes('kept for 3 days')).toBe(told);
+  });
+
   it('returns task-backed instructions with knowledge and policy directives', async () => {
     mocks.selectRows = [[task], [project]];
 

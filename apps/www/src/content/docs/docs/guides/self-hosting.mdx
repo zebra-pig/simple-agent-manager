@@ -11,8 +11,9 @@ problems.
 
 :::caution[New installation? Use the installer]
 To install a new SAM, use the [installer](/docs/guides/installer/): it builds and deploys SAM in your
-Cloudflare account and updates it later, from an installation service you control. For now most
-people [host the installer themselves](/docs/guides/installer/#host-the-installer-yourself).
+Cloudflare account and updates it later, from an installation service you control. You put the
+installer in your own account first, with
+[one command](/docs/guides/installer/#put-the-installer-in-your-account).
 
 Installing from a GitHub fork through its GitHub Actions workflows (Steps 2 to 7 below) is being
 retired, because it runs your installation's deploys in public CI logs. Updating a fork from SAM's
@@ -76,13 +77,13 @@ Set **Zone Resources** to your specific domain and **Account Resources** to your
 
 The default deploy configures AI Gateway and writes Analytics Engine data, so keep the **AI Gateway** permission and enable **Analytics Engine** even if every user brings their own model keys. SAM also enables the Cloudflare Container instant-session runtime by default, so **Containers: Edit** is required for the default Worker deploy. The same deploy automatically builds and versions the container vm-agent; no prebuilt image, registry credential, or manual vm-agent version is required. The **Account → SSL and Certificates → Edit** permission is required for issuing per-node Origin CA certificates used for VM-agent TLS — without it, new nodes cannot obtain a TLS certificate and will fail to boot.
 
-**Optional — VM Cloudflare Tunnels:** To use outbound-only VM agent connections for newly provisioned workspace and deployment VMs, grant the runtime token **Account → Cloudflare One Connector: cloudflared → Edit** (the API catalog calls this `Cloudflare One Connector: cloudflared Write`) and set the GitHub Environment variable `VM_AGENT_TRANSPORT` to `cloudflare-tunnel`. Manual deployments use `CF_API_TOKEN` for runtime operations, so update that token before enabling the setting. The hosted installer includes this permission in newly created runtime tokens; existing installations need their runtime token permission updated. DNS Edit is also required. No per-machine token setup is needed: SAM creates, configures, and removes the tunnels. Existing VMs and instant containers keep their current transport, and deployment VMs keep serving app routes on their public IP. See [VM transport configuration](/docs/reference/configuration/#vm-transport-and-tls).
+**Optional — VM Cloudflare Tunnels:** To use outbound-only VM agent connections for newly provisioned workspace and deployment VMs, grant the runtime token **Account → Cloudflare One Connector: cloudflared → Edit** (the API catalog calls this `Cloudflare One Connector: cloudflared Write`) and set the GitHub Environment variable `VM_AGENT_TRANSPORT` to `cloudflare-tunnel`. Manual deployments use `CF_API_TOKEN` for runtime operations, so update that token before enabling the setting. The installer includes this permission in newly created runtime tokens; existing installations need their runtime token permission updated. DNS Edit is also required. No per-machine token setup is needed: SAM creates, configures, and removes the tunnels. Existing VMs and instant containers keep their current transport, and deployment VMs keep serving app routes on their public IP. See [VM transport configuration](/docs/reference/configuration/#vm-transport-and-tls).
 
-**Optional — Account Analytics read:** Add **Account → Account Analytics → Read** so superadmins see what the Cloudflare account costs. It powers the Cloudflare card on **Admin → Health & cost** (a daily usage-derived estimate of this month's Cloudflare cost and a projection) and the Analytics Engine charts on **Admin → Analytics**. Without it, the Cloudflare card says the token cannot read account analytics and what to add; the Admin → Analytics charts and the optional daily analytics forward fail with a generic error. Runtime tokens created by the hosted installer do not include this permission yet. You can add it to an existing token in the Cloudflare dashboard; no redeploy is needed. See [Health & cost](/docs/guides/admin-settings/#cloudflare-cost-snapshot).
+**Optional — Account Analytics read:** Add **Account → Account Analytics → Read** so superadmins see what the Cloudflare account costs. It powers the Cloudflare card on **Admin → Health & cost** (a daily usage-derived estimate of this month's Cloudflare cost and a projection) and the Analytics Engine charts on **Admin → Analytics**. Without it, the Cloudflare card says the token cannot read account analytics and what to add; the Admin → Analytics charts and the optional daily analytics forward fail with a generic error. Runtime tokens created by the installer do not include this permission yet. You can add it to an existing token in the Cloudflare dashboard; no redeploy is needed. See [Health & cost](/docs/guides/admin-settings/#cloudflare-cost-snapshot).
 
 **Optional — Workers AI read:** [AI models for agents](/docs/guides/ai-models-for-agents/) works without extra permissions. Model calls and the model list use the Worker's own Workers AI binding and go through your AI Gateway. Adding **Account → Workers AI → Read** also lets agents fetch a model's full input schema with `list_ai_models`. Without it, agents get the model's documentation link instead. Model calls are billed to this Cloudflare account, and each project has a monthly limit.
 
-**Optional — email sign-in and agent email:** Give the deployment token **Zone → Zone Settings → Edit**, **Zone → Email Routing Rules → Edit**, and **Email Sending → Edit** (Workers Paid required), and every deploy prepares email automatically; no GitHub variable is needed, and without these permissions email stays off with a notice in the deploy log. With email prepared, people with an account can sign in with an emailed code. Installs made by the hosted installer, which records its owner's email, also let that owner create the first account by email, so their `/setup` needs no OAuth app; other deployments still configure one OAuth provider for the first sign-in. [Email triggers](/docs/guides/email-triggers/) give an automation its own address on `agents.<your-domain>`: a superadmin turns them on after signing in, in **Admin → Integrations → Agent email**, after reviewing any DNS change they would make to your main domain. Your MX records never change. See [Turn on agent email](/docs/guides/email-triggers/#turn-on-agent-email-admins) for the steps and for what to do when setup refuses your SPF record.
+**Optional — email sign-in and agent email:** Give the deployment token **Zone → Zone Settings → Edit**, **Zone → Email Routing Rules → Edit**, and **Email Sending → Edit** (Workers Paid required), and every deploy prepares email automatically; no GitHub variable is needed, and without these permissions email stays off with a notice in the deploy log. With email prepared, people with an account can sign in with an emailed code. Installs made by the installer, which records its owner's email, also let that owner create the first account by email, so their `/setup` needs no OAuth app; other deployments still configure one OAuth provider for the first sign-in. [Email triggers](/docs/guides/email-triggers/) give an automation its own address on `agents.<your-domain>`: a superadmin turns them on after signing in, in **Admin → Integrations → Agent email**, after reviewing any DNS change they would make to your main domain. Your MX records never change. See [Turn on agent email](/docs/guides/email-triggers/#turn-on-agent-email-admins) for the steps and for what to do when setup refuses your SPF record.
 
 **Optional — SAM-hosted repositories (experimental):** SAM can create and host Git repositories for projects directly on [Cloudflare Artifacts](https://developers.cloudflare.com/artifacts/) (currently in beta), letting users start a project without connecting GitHub. If your Cloudflare account has Artifacts access, add an **Account → Artifacts → Edit** permission to the token. The deploy **auto-detects** whether the token can reach the Artifacts REST API and enables the SAM-hosted project option only when it can — so it is safe to add the permission if it is available, or omit it entirely with no effect. To force the behavior regardless of detection, set the `ARTIFACTS_BINDING_ENABLED` GitHub Actions **variable** to `true` or `false`.
 
@@ -343,20 +344,20 @@ installations must add this policy before their next production deployment.
 
 **Environment variables:**
 
-| Variable                                           | Description                                                                                                                                                               | Example                                  |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| `BASE_DOMAIN`                                      | Your domain                                                                                                                                                               | `example.com`                            |
-| `PREVIEW_BASE_DOMAIN`                              | Optional full preview hostname override; defaults to `preview.BASE_DOMAIN`. Currently ignored: the deploy doesn't pass it to the Worker                                   | `usercontent.example.com`                |
-| `PREVIEW_URL_TTL_SECONDS`                          | Optional lifetime for signed interactive-preview URLs. Currently ignored: the deploy doesn't pass it to the Worker                                                        | `300`                                    |
-| `RESOURCE_PREFIX`                                  | Domain-derived Cloudflare resource prefix                                                                                                                                 | `sa379a6`                                |
-| `CF_CONTAINER_ENABLED`                             | Optional instant-session runtime toggle. Generated deploys set `true`; set `false` to force VM runtime.                                                                   | `false`                                  |
-| `D1_READ_REPLICATION_MODE`                         | Optional D1 read-replication mode applied on every deploy. Defaults to `auto`; set `disabled` to remove replicas.                                                         | `disabled`                               |
-| `D1_SESSION_MODE`                                  | Optional Worker D1 Sessions anchor. Defaults to `first-primary`; set `disabled` to send every query to the primary.                                                       | `disabled`                               |
-| `D1_RESTORE_RECOVERY_WINDOW_DAYS`                  | Optional D1 restore window for accounts with narrower retention. Defaults to `30`; range `1`–`30`.                                                                        | `7`                                      |
-| `D1_MIGRATION_CHURNING_TABLES`                     | Optional comma-separated `<binding>.<table>` subset of the reviewed retention/expiry table list. May narrow the built-in list but cannot expand it.                       | `OBSERVABILITY_DATABASE.platform_errors` |
-| `D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_PERCENT` | Maximum allowed decrease for reviewed churning tables. Defaults to `50`; range `0`–`100`. A decrease exactly at the limit is accepted.                                    | `25`                                     |
-| `D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_ROWS` | Absolute row allowance for reviewed churning tables, in addition to the percentage allowance. Defaults to `1`; non-negative safe integer. Set `0` to disable the absolute allowance. Business tables retain zero tolerance. | `1` |
-| `ACP_INTERACTIONS_ENABLED`                         | Optional. `true` lets agents ask users for permission in chat; off unless set. See [Let agents ask in chat](#let-agents-ask-in-chat) for it and the two related switches. | `true`                                   |
+| Variable                                           | Description                                                                                                                                                                                                                 | Example                                  |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `BASE_DOMAIN`                                      | Your domain                                                                                                                                                                                                                 | `example.com`                            |
+| `PREVIEW_BASE_DOMAIN`                              | Optional full preview hostname override; defaults to `preview.BASE_DOMAIN`. Currently ignored: the deploy doesn't pass it to the Worker                                                                                     | `usercontent.example.com`                |
+| `PREVIEW_URL_TTL_SECONDS`                          | Optional lifetime for signed interactive-preview URLs. Currently ignored: the deploy doesn't pass it to the Worker                                                                                                          | `300`                                    |
+| `RESOURCE_PREFIX`                                  | Domain-derived Cloudflare resource prefix                                                                                                                                                                                   | `sa379a6`                                |
+| `CF_CONTAINER_ENABLED`                             | Optional instant-session runtime toggle. Generated deploys set `true`; set `false` to force VM runtime.                                                                                                                     | `false`                                  |
+| `D1_READ_REPLICATION_MODE`                         | Optional D1 read-replication mode applied on every deploy. Defaults to `auto`; set `disabled` to remove replicas.                                                                                                           | `disabled`                               |
+| `D1_SESSION_MODE`                                  | Optional Worker D1 Sessions anchor. Defaults to `first-primary`; set `disabled` to send every query to the primary.                                                                                                         | `disabled`                               |
+| `D1_RESTORE_RECOVERY_WINDOW_DAYS`                  | Optional D1 restore window for accounts with narrower retention. Defaults to `30`; range `1`–`30`.                                                                                                                          | `7`                                      |
+| `D1_MIGRATION_CHURNING_TABLES`                     | Optional comma-separated `<binding>.<table>` subset of the reviewed retention/expiry table list. May narrow the built-in list but cannot expand it.                                                                         | `OBSERVABILITY_DATABASE.platform_errors` |
+| `D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_PERCENT` | Maximum allowed decrease for reviewed churning tables. Defaults to `50`; range `0`–`100`. A decrease exactly at the limit is accepted.                                                                                      | `25`                                     |
+| `D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_ROWS`    | Absolute row allowance for reviewed churning tables, in addition to the percentage allowance. Defaults to `1`; non-negative safe integer. Set `0` to disable the absolute allowance. Business tables retain zero tolerance. | `1`                                      |
+| `ACP_INTERACTIONS_ENABLED`                         | Optional. `true` lets agents ask users for permission in chat; off unless set. See [Let agents ask in chat](#let-agents-ask-in-chat) for it and the two related switches.                                                   | `true`                                   |
 
 By default, each deploy enables D1 read replication (`read_replication.mode = "auto"`) on the
 main and observability databases, and the API Worker runs each request against a single D1 session so its
@@ -412,7 +413,7 @@ compute credential configured by an administrator.
 | `CF_AIG_TOKEN`                             | Optional narrower Cloudflare AI Gateway Unified Billing token                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN`  | Optional narrower Cloudflare token for managed devcontainer registry credentials                                                                                                                                                                                                                                                                                                                                                                                         |
 | `DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID` | Optional Cloudflare account override for managed devcontainer registry credentials                                                                                                                                                                                                                                                                                                                                                                                       |
-| `DEPLOY_CHECK_HEADER_VALUE`                | Optional. Lets the signed GitHub-trigger audit through Cloudflare bot protection. Use a separate random value per environment, and add the matching skip rule: see [Deploy checks behind Cloudflare bot protection](#deploy-checks-behind-cloudflare-bot-protection)                                                                                                                                                                                   |
+| `DEPLOY_CHECK_HEADER_VALUE`                | Optional. Lets the signed GitHub-trigger audit through Cloudflare bot protection. Use a separate random value per environment, and add the matching skip rule: see [Deploy checks behind Cloudflare bot protection](#deploy-checks-behind-cloudflare-bot-protection)                                                                                                                                                                                                     |
 | `APNS_KEY_ID`                              | Optional native app push (iOS/macOS): APNs auth key id                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `APNS_TEAM_ID`                             | Optional: Apple Developer team id of that key                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `APNS_PRIVATE_KEY`                         | Optional: the APNs `.p8` key (PEM or base64)                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -514,7 +515,7 @@ If deployment stops with a Durable Object migration-state error:
 - **"tag is not present in the checked-in history"** means `apps/api/wrangler.toml` lacks migration entries that were already applied to your Worker. Usually a hand-edited or reverted `wrangler.toml` dropped `[[migrations]]` entries: restore them so the deployed tag appears in the history, then redeploy. If instead you deployed an older release than the one already running (a rollback), don't edit `[[migrations]]`: put `main` back on the newer release and deploy it (see [Update forward, not back](#update-forward-not-back)).
 - **Never delete the API Worker to recover.** Deleting a Worker destroys every Durable Object namespace behind it — all chat sessions, messages, and task state. There is no undo.
 
-VM diagnostic evidence, ProjectData archived tool payloads, and terminal-session archive chunks/manifests use the existing application R2 bucket; there is no separate bucket or manually generated secret to configure. Pulumi creates an independent lifecycle rule for the private diagnostic prefix and the deployment sync binds the same bucket as `PROJECT_DATA_ARCHIVE_R2` for ProjectData archival. Optional stack settings are `diagnosticIncidentPrefix` (default `diagnostic-incidents`) and `diagnosticIncidentTtlDays` (default `7`, any positive integer). Keep the diagnostic prefix private and distinct from the reserved application namespaces `agents`, `cli`, `compose-image-artifacts`, `library`, `project-data`, `resource-history`, `session-snapshots`, `temp-uploads`, and `tts`; Pulumi rejects overrides whose top-level segment would expire objects owned by one of those features.
+VM diagnostic evidence, ProjectData archived tool payloads, and terminal-session archive chunks/manifests use the existing application R2 bucket; there is no separate bucket or manually generated secret to configure. Pulumi creates an independent lifecycle rule for the private diagnostic prefix and the deployment sync binds the same bucket as `PROJECT_DATA_ARCHIVE_R2` for ProjectData archival. Optional stack settings are `diagnosticIncidentPrefix` (default `diagnostic-incidents`) and `diagnosticIncidentTtlDays` (default `7`, any positive integer). Keep the diagnostic prefix private and distinct from the reserved application namespaces `agents`, `chat-attachments`, `cli`, `compose-image-artifacts`, `library`, `project-data`, `resource-history`, `session-snapshots`, `temp-uploads`, and `tts`; Pulumi rejects overrides whose top-level segment would expire objects owned by one of those features.
 
 ## Verification
 
@@ -549,7 +550,10 @@ If you enabled GitLab in platform configuration, create a test project from a Gi
 ## Updating an Existing Self-Hosted Instance
 
 Update SAM from its installation service: select **Check for an update**, then approve the release
-it offers (see [Update your SAM](/docs/guides/installer/#update-your-sam)). If your SAM was
+it offers (see [Update your SAM](/docs/guides/installer/#update-your-sam)). It offers releases
+from the installation's update channel, **Daily** unless you choose **Edge** (the newest green
+`main` commit) or **Versioned** (numbered versions) under **Settings → Update channel**
+([Choose an update channel](/docs/guides/installer/#choose-an-update-channel)). If your SAM was
 deployed from a GitHub fork, first
 [move it to the installer](/docs/guides/installer/#move-an-existing-sam-to-the-installer): the
 installation service takes over the existing installation, keeps its data, keys and users, and
@@ -603,7 +607,8 @@ later: from your installation service, or for a fork by
 
 There's no rollback. If a release misbehaves, update to a newer one that fixes it:
 
-- The installation service only offers releases newer than the one you run.
+- The installation service only offers releases newer than the one you run, on every update
+  channel. Moving to a slower channel waits for that channel to catch up rather than going back.
 - **Deploy Production** only deploys the current tip of `main`.
 - If you move `main` back by hand, the deploy fails once the older release lacks a Durable Object
   migration that has already run. After v2026.10.18 or later has deployed, that's every release
@@ -645,9 +650,10 @@ To let only these checks through:
    skip managed rules or rate limiting: the header is only meant to get past bot detection. If one
    GitHub Environment deploys several installations (each with its own `BASE_DOMAIN`), add the same
    rule, with that environment's value, to every one of their zones.
+
 4. Under **Security → Bots**, turn off the simple **Bot Fight Mode** toggle if it is on. No rule
    can skip it; Super Bot Fight Mode is fine. If **I'm Under Attack** mode is on, also add a
-   Configuration Rule with the same expression that sets Security Level to *Essentially Off*.
+   Configuration Rule with the same expression that sets Security Level to _Essentially Off_.
 
 Without the secret, the workflows send no header and behave exactly as before. If a value leaks,
 replace it in both the GitHub Environment secret and the matching Cloudflare rule.
@@ -659,10 +665,10 @@ would hold the secret.
 
 ### Deploys wait for container rollout
 
-Deployments through the deploy workflow wait for container application rollouts to reach
-100% before reporting success. The installer's deployment engine does not wait yet: when it
-reports success, a rollout may still be in progress. Wrangler returning successfully only means the
-rollout started; the workflow's **Wait for container rollout completion** step
+Deployments wait for container application rollouts to reach 100% before reporting success:
+the deploy workflow's **Wait for container rollout completion** step, and the installation
+service's engine (`deployEngineApi` in `scripts/deploy/installer-engine-deploy.ts`). Wrangler
+returning successfully only means the rollout started; the gate
 compares rollout records before/after deployment and requires the exact pinned
 rollout to complete every step through 100% at its target. The application list
 can retain the previous version after completion; the gate logs this disagreement
@@ -670,10 +676,15 @@ without holding a finished rollout. Application version alone never establishes
 completion. Multiple new rollouts fail as ambiguous; no-op or
 metadata-only updates require no new rollout, but await an existing pending one.
 Gradual rollout behavior
-is preserved. During polling, HTTP 429, 5xx and network errors are logged and retried at the
+is preserved, except for deploys an installation service runs in staging mode, which use one step. During polling, HTTP 429, 5xx and network errors are logged and retried at the
 configured poll interval within the existing deadline. Other API errors, unreadable
 state and rollout failures remain immediate failures. Timeout diagnostics include
-the last read error. Pre-deploy snapshot errors remain immediate failures.
+the last read error. The pre-deploy snapshot (`snapshotApplications`) retries the same
+transient errors with exponential backoff (5 s, 10 s, 20 s, 40 s, then every 60 s), for up to its
+own timeout of the same length: about 24 reads at most. It runs before the Worker is published,
+so a re-read cannot hide the deployment's own change, and failing there would stop an update
+after the web app was already published. Other snapshot errors fail at once, and the Worker is
+not published.
 The wait closes the window where deployment reports success mid-rollout; it does
 not prove every running instance's binary version. The authenticated `/ready`
 callback logs `instant_session.agent_version_mismatch` with expected and reported
@@ -681,8 +692,9 @@ versions without rejecting readiness, providing evidence for remaining version
 discrepancies.
 Optional GitHub Environment variables `CONTAINER_ROLLOUT_TIMEOUT_MS` (default
 `1200000`, 20 minutes) and `CONTAINER_ROLLOUT_POLL_INTERVAL_MS` (default `10000`)
-accept positive integer milliseconds. These are deployment runner settings, not
-Worker runtime settings. Timeout errors include the rollout ID and last status.
+accept positive integer milliseconds, as do `CONTAINER_SNAPSHOT_RETRY_INITIAL_MS` (default
+`5000`) and `CONTAINER_SNAPSHOT_RETRY_MAX_MS` (default `60000`) for the snapshot backoff. These
+are deployment runner settings, not Worker runtime settings. Timeout errors include the rollout ID and last status.
 
 ### Final check
 
@@ -711,42 +723,57 @@ outside its range fails the step. With the defaults the step takes at most about
 
 ### Container image reuse
 
-Before the API Worker is deployed, the **Resolve container images** step
-(`scripts/deploy/container-image-reuse.ts`) gives each Instant container image a
-content key. The key covers the Dockerfile, every file it copies, and a
+Before the API Worker is deployed, `scripts/deploy/container-image-reuse.ts` gives
+each Instant container image a content key. It runs as the **Resolve container
+images** step of a **Deploy Production** run, and in every install and update by an
+installation service (`resolveContainerImages()` in
+`scripts/deploy/installer-engine-container-images.ts`). There it covers the images SAM's
+release did not publish ready-made: a published image is used when the Dockerfile and the files
+it copies are the same, and network inputs are then as new as that release. The key covers the Dockerfile, every file it copies, and a
 fingerprint of every input installed from the network: the apt package indexes
 of each suite the image installs from, every URL the build fetches, the resolved
 dependency tree of each `npm install -g` package, and the resolved PyPI
 dependencies of each `uv tool install` (`container-image-inputs.ts`,
-`container-image-fingerprints.ts`). The registry tag `inputs-<key>` in your
-account's container registry records an image built from those inputs.
+`container-image-fingerprints.ts`). A deploy that pushes an image records its digest
+under that key in your Pulumi state bucket, signed with a key derived from the Pulumi
+passphrase (`container-image-records.ts`). Later deploys use only digests with a valid
+record.
 
 - **Inputs unchanged:** the deploy uses that image's digest. Nothing is built or
   pushed, and when it is the running image Wrangler reports no change and starts
   no rollout, so the rollout gate returns at once.
-- **Inputs changed** (including an upstream security update or dependency
+- **Only SAM's own compiled binaries changed** (the VM agent or the app builder):
+  the new binaries go in one layer on top of the last image that was built in full
+  from otherwise identical inputs, which has a record of its own. Nothing is rebuilt or
+  downloaded. This needs `crane`, which the installation service's builder has; a
+  **Deploy Production** run has no `crane` and builds the image in full.
+- **Any other input changed** (including an upstream security update or dependency
   release): the image is built and pushed under the new key, and the rollout
   gate waits for the rollout as usual.
-- **Latest rollout failed or cancelled** (or its state cannot be read): the image
-  is rebuilt to a fresh digest even when its inputs are unchanged, so the deploy
-  starts a new rollout instead of re-pointing at the one that failed.
+- **No rollout is known to have delivered the current image** (the latest one failed, was cancelled
+  or never started, or its state cannot be read): the image is rebuilt to a fresh digest, without
+  Docker's layer cache, even when its inputs are unchanged. The deploy then starts a new rollout
+  instead of re-pointing at the one that failed. A new installation has no rollout yet, so its
+  second deploy builds the images once more.
 - **Any doubt** (a Dockerfile command, fetched URL or npm install script outside
   the reviewed lists in `container-image-reviewed-inputs.ts`, a failed
   fingerprint, a registry error): the Dockerfile is left in place and Wrangler
-  builds the image as it would without this step. A failed image build fails the
-  deployment.
+  builds the image as it would without this step. An image that cannot be built fails
+  the deployment.
 
-Anyone who can push to a repository in your account's container registry can
-replace the image a tag points at, so registry write access is deploy access. That
-was already true of the deploy token, which can publish Workers too; keep
-production in a Cloudflare account, or behind a token, that staging cannot use.
+A registry tag is never trusted: it does not show who pushed the image. Without a valid record,
+or when the state bucket cannot be read, the image is built. The deploy token itself can publish
+Workers, so keep production in a Cloudflare account, or behind a token, that staging cannot use.
 
-The step's job summary lists each image's outcome and reason. A clean install
-has no recorded images, so its first deploy builds them. To always build with
-Wrangler, set the GitHub Environment variable `CONTAINER_IMAGE_REUSE_ENABLED` to
-exactly `false`. Optional `CONTAINER_IMAGE_FINGERPRINT_TIMEOUT_MS` (default
+In a **Deploy Production** run, the step's job summary lists each image's outcome and
+reason. An installation service stores each image's outcome, cause and duration with the
+job's timings; if the step itself fails there, Wrangler builds the images and the
+update continues. A clean install has no recorded images, so its first deploy builds
+them. To make **Deploy Production** always build with Wrangler, set the GitHub
+Environment variable `CONTAINER_IMAGE_REUSE_ENABLED` to exactly `false`. Optional `CONTAINER_IMAGE_FINGERPRINT_TIMEOUT_MS` (default
 `180000`) bounds each fingerprint request and all of an image's lookups together, and `CONTAINER_REGISTRY_CREDENTIAL_MINUTES`
-(default `30`) sets the lifetime of each short-lived registry credential.
+(default `30`) sets the lifetime of each short-lived registry credential. These three variables
+apply to **Deploy Production** runs; an installation service uses the defaults.
 
 ## First Login & Admin Access
 
@@ -781,6 +808,8 @@ This applies when the only superadmin was deleted, or when no superadmin was eve
 
 1. **Bind an owner email (recommended).** Add the API Worker secret `BOOTSTRAP_OWNER_EMAIL` with the email address of the person who should administer the instance: `wrangler secret put BOOTSTRAP_OWNER_EMAIL --name <your-api-worker-name>` (the worker is named `<resource-prefix>-api-<stack>`), or in the Cloudflare dashboard under the API worker's **Settings → Variables and Secrets**. Deploys leave a secret they don't set in place (`scripts/deploy/configure-secrets.sh` skips an empty value). That person then signs in with that address as a **verified** email. While no superadmin exists, the owner path (`bootstrapSessionAllowed`, `apps/api/src/services/bootstrap-owner.ts`) promotes them. It does not depend on the first-superadmin marker. Until the owner has signed in, every other sign-in is refused. After that, normal sign-in resumes and the secret can stay or be removed. This option does not work on an installer-bound instance whose owner was already established (the `setup.bootstrapOwnerEstablished` row exists): the owner path runs only until that row is written, so use option 2 there.
 2. **Edit D1 directly.** Promote a specific account: `UPDATE users SET role = 'superadmin', status = 'active' WHERE id = '<id>';` (`wrangler d1 execute <database> --remote --command "..."`). Role checks read the database on every request, so a page refresh is enough.
+
+If the only superadmin exists but has lost every second factor and recovery code, see [Two-factor authentication: when the locked-out account is the only superadmin](/docs/guides/two-factor-authentication/#when-the-locked-out-account-is-the-only-superadmin).
 
 Deleting the `setup.firstSuperadminEstablished` row does not choose an account. It only lets the election run again, and the election still promotes nobody unless exactly one real account exists.
 
@@ -1094,7 +1123,7 @@ observability ingestion and storage allowances, and traces are usually most of t
 raising trace sampling to 100% can generate substantial volume on busy installations. Review [Cloudflare tracing](https://developers.cloudflare.com/workers/observability/traces/)
 and [observability pricing](https://developers.cloudflare.com/observability/pricing/) before
 choosing ongoing sampling. The generated configuration redacts query strings from observability URLs because callback
-and terminal URLs can contain credentials. Traces can still include URL paths and database
+and workspace-connection URLs can contain credentials. Traces can still include URL paths and database
 statement metadata; restrict access to observability data as you would for production logs.
 
 ## Application deployment builds

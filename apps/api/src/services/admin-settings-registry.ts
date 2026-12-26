@@ -1,6 +1,7 @@
 import type { AdminSettingDefinition } from './admin-setting-definitions';
 import { ACCOUNT_LINKING_SETTINGS } from './admin-settings-account-linking-definitions';
 import { APP_ROUTE_DNS_SETTINGS } from './admin-settings-app-route-dns-definitions';
+import { APPROVED_COMMAND_SETTINGS } from './admin-settings-approved-commands-definitions';
 import { CORE_SETTINGS } from './admin-settings-core-definitions';
 import { CREDENTIAL_SETUP_SETTINGS } from './admin-settings-credential-setup-definitions';
 import { DEPLOYMENT_NODE_EXISTENCE_SETTINGS } from './admin-settings-deployment-node-existence-definitions';
@@ -9,7 +10,8 @@ import { FEATURE_SETTINGS } from './admin-settings-features-definitions';
 import { GCP_CATALOG_SETTINGS } from './admin-settings-gcp-catalog-definitions';
 import { INFOMANIAK_SETTINGS } from './admin-settings-infomaniak-definitions';
 import { INSTRUCTION_BUDGET_SETTINGS } from './admin-settings-instructions-definitions';
-import { LIBRARY_MULTIPART_SETTINGS } from './admin-settings-library-definitions';
+import { KEPT_SAVE_SETTINGS } from './admin-settings-kept-save-definitions';
+import { LIBRARY_SETTINGS } from './admin-settings-library-definitions';
 import { LIFECYCLE_LATENCY_SETTINGS } from './admin-settings-lifecycle-latency-definitions';
 import { MESSAGE_MERGE_SETTINGS } from './admin-settings-message-merge-definitions';
 import { NODE_TUNNEL_SETTINGS } from './admin-settings-node-tunnel-definitions';
@@ -20,6 +22,8 @@ import { OUTBOUND_SETTINGS } from './admin-settings-outbound-definitions';
 import { OVERVIEW_BRIEF_SETTINGS } from './admin-settings-overview-brief-definitions';
 import { PROJECT_EVENT_SETTINGS } from './admin-settings-project-event-definitions';
 import { STALL_WATCH_SETTINGS } from './admin-settings-stall-watch-definitions';
+import { SESSION_SNAPSHOT_SETTINGS } from './admin-settings-session-snapshot-definitions';
+import { TWO_FACTOR_SETTINGS } from './admin-settings-two-factor-definitions';
 import { AI_PROXY_SETTINGS } from './ai-proxy-settings';
 import { REPOSITORY_SETTINGS } from './artifacts/settings';
 import { llmEndpointSettingDefinitions } from './llm-endpoint-settings';
@@ -40,8 +44,10 @@ export {
 } from './admin-setting-definitions';
 const definitions = [
   ...REPOSITORY_SETTINGS,
-  ...LIBRARY_MULTIPART_SETTINGS,
+  ...APPROVED_COMMAND_SETTINGS,
+  ...LIBRARY_SETTINGS,
   ...ACCOUNT_LINKING_SETTINGS,
+  ...TWO_FACTOR_SETTINGS,
   ...llmEndpointSettingDefinitions(),
   ...AI_PROXY_SETTINGS,
   ...MESSAGE_MERGE_SETTINGS,
@@ -50,6 +56,7 @@ const definitions = [
   ...CORE_SETTINGS,
   ...CREDENTIAL_SETUP_SETTINGS,
   ...NODE_TUNNEL_SETTINGS,
+  ...SESSION_SNAPSHOT_SETTINGS,
   ...APP_ROUTE_DNS_SETTINGS,
   ...DEPLOYMENT_NODE_EXISTENCE_SETTINGS,
   ...FEATURE_SETTINGS,
@@ -58,6 +65,7 @@ const definitions = [
   ...OPERATOR_SETTINGS,
   ...ORCHESTRATOR_SETTINGS,
   ...STALL_WATCH_SETTINGS,
+  ...KEPT_SAVE_SETTINGS,
   ...LIFECYCLE_LATENCY_SETTINGS,
   ...OPERATIONS_TELEMETRY_SETTINGS,
   ...OUTBOUND_SETTINGS,
