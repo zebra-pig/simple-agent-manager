@@ -1234,13 +1234,14 @@ describe('ProjectData terminal archive sharding bridge', () => {
     { name: 'a late prompting report', activity: 'prompting', work: null },
   ])('archives a long-ended session with $name, but refuses a recent one', async (state) => {
     const source = makeSql();
-    const graceMs = 1_000_000; // inside the fixture clock (NOW)
+    const graceMs = 7 * 24 * 60 * 60 * 1000;
+    const now = NOW + 30 * 24 * 60 * 60 * 1000;
     try {
       const prepare = async (sessionId: string, touchedAt: number) => {
         seedTerminalSession(source.sql, sessionId);
         source.sql.exec(
           'UPDATE chat_sessions SET ended_at = ? WHERE id = ?',
-          NOW - graceMs - 1,
+          now - graceMs - 1,
           sessionId
         );
         source.sql.exec(
@@ -1260,14 +1261,14 @@ describe('ProjectData terminal archive sharding bridge', () => {
           targetOwnerName: 'project-archive:archive:g1:s3',
           targetGeneration: 1,
           sourceIntentToken: `intent-${sessionId}`,
-          now: NOW,
+          now,
           minTerminalAgeMs: graceMs,
         });
       };
-      await expect(prepare('session-stale-busy', NOW - graceMs - 1)).resolves.toMatchObject({
+      await expect(prepare('session-stale-busy', now - graceMs - 1)).resolves.toMatchObject({
         idempotent: false,
       });
-      await expect(prepare('session-fresh-busy', NOW - 60_000)).resolves.toMatchObject({
+      await expect(prepare('session-fresh-busy', now - 60_000)).resolves.toMatchObject({
         refused: true,
         reason: 'active_session_state',
       });
