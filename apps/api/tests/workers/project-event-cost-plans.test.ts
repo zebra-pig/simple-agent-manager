@@ -256,6 +256,105 @@ describe('project event physical storage cost', () => {
     }
   );
 
+  // Production 2026-12-26: one pass read 500M rows (~95 s of CPU) and starved every other call,
+  // because old batches were joined to, and cascade-checked against, the whole project.
+  it('keeps a retention pass over old delivery batches linear in retained history', async () => {
+    const DAY = 86_400_000;
+    const drain = (retained: number) => {
+      const projectId = `cost-batch-retention-${retained}`;
+      return runInDurableObject(stubFor(projectId), (_instance, state) => {
+        const sql = state.storage.sql;
+        const now = Date.now();
+        sql.exec(
+          `INSERT INTO project_event_subscriptions
+          (id,project_id,owner_type,owner_id,idempotency_key,idempotency_fingerprint,filter_version,filter_json,filter_fingerprint,match_key_count,requested_delivery,resolved_delivery,lifecycle_state,created_at,updated_at)
+          VALUES ('live',?,'agent','agent','key','fp',1,'{}','fp',0,'record_only','record_only','active',?,?)`,
+          projectId,
+          now,
+          now
+        );
+        const seed = (prefix: string, count: number, at: number) => {
+          const rows = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${count})`;
+          sql.exec(
+            `${rows} INSERT INTO project_events(id,project_id,source,event_type,subject_type,subject_id,severity,delivery_key,payload_fingerprint,metadata_json,metadata_bytes,display_json,display_bytes,occurred_at,received_at,updated_at,state)
+            SELECT ?||i,?,'github','push','commit','sha','info',?||i,'fp','{}',2,'{}',2,?,?,?,'recorded' FROM n`,
+            prefix,
+            projectId,
+            prefix,
+            at,
+            at,
+            at
+          );
+          sql.exec(
+            `${rows} INSERT INTO project_event_delivery_batches(id,project_id,subscription_id,idempotency_key,idempotency_fingerprint,state,requested_delivery,resolved_delivery,match_ids_json,event_count,created_at,updated_at)
+            SELECT ?||i,?,'live',?||i,'fp','delivered','record_only','record_only','[]',1,?,? FROM n`,
+            prefix,
+            projectId,
+            prefix,
+            at,
+            at
+          );
+          sql.exec(
+            `${rows} INSERT INTO project_event_matches(id,project_id,event_id,subscription_id,state,matched_at,lifecycle_checked_at,batch_id)
+            SELECT ?||i,?,?||i,'live','batch_created',?,?,?||i FROM n`,
+            prefix,
+            projectId,
+            prefix,
+            at,
+            at,
+            prefix
+          );
+          sql.exec(
+            `${rows} INSERT INTO project_event_delivery_attempts(id,project_id,batch_id,idempotency_key,idempotency_fingerprint,attempt_number,state,started_at,completed_at,created_at)
+            SELECT ?||i,?,?||i,?||i,'fp',1,'accepted',?,?,? FROM n`,
+            prefix,
+            projectId,
+            prefix,
+            prefix,
+            at,
+            at,
+            at
+          );
+        };
+        seed('old-', 600, now - 40 * DAY);
+        seed('fresh-', retained, now);
+        const deleted = { batches: 0, matches: 0, attempts: 0, events: 0 };
+        let worstPass = 0;
+        for (let pass = 0, hasMore = true; hasMore && pass < 50; pass++) {
+          const observed = observe(sql);
+          try {
+            const result = runProjectEventRetention(sql, testEnv, projectId, {
+              projectId,
+              refreshAccounting: false,
+            });
+            deleted.batches += result.deletedBatches;
+            deleted.matches += result.deletedMatches;
+            deleted.attempts += result.deletedAttempts;
+            deleted.events += result.deletedEvents;
+            hasMore = result.hasMore;
+          } finally {
+            observed.restore();
+          }
+          worstPass = Math.max(worstPass, observed.usage().read);
+        }
+        const kept = sql.exec('SELECT COUNT(*) AS n FROM project_event_matches').one().n;
+        return { deleted, kept, worstPass };
+      });
+    };
+    const small = await drain(1000);
+    const large = await drain(4000);
+    for (const [run, retained] of [
+      [small, 1000],
+      [large, 4000],
+    ] as const) {
+      expect(run.deleted).toEqual({ batches: 600, matches: 600, attempts: 600, events: 600 });
+      expect(run.kept).toBe(retained);
+      expect(run.worstPass).toBeLessThan(20_000);
+    }
+    // Retained history must not multiply the cost of deleting the same 600 batches.
+    expect(large.worstPass).toBeLessThan(small.worstPass * 1.5);
+  });
+
   it('replaces multiplicative FK scans with indexed deletes and drains equal-time events across batches', async () => {
     const measurements = [];
     for (const legacy of [true, false]) {

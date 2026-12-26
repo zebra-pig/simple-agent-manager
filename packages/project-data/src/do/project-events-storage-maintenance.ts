@@ -15,6 +15,14 @@ type ProjectEventTable =
   | 'project_event_delivery_attempts';
 type ProjectEventTimestampColumn = 'created_at' | 'matched_at' | 'received_at' | 'updated_at';
 
+/** Retention deletes from these by id; each declares `id TEXT PRIMARY KEY` as its first key. */
+const IDENTITY_INDEXED_TABLES: ReadonlySet<ProjectEventTable> = new Set([
+  'project_events',
+  'project_event_matches',
+  'project_event_delivery_batches',
+  'project_event_delivery_attempts',
+]);
+
 type IdRow = { id: string };
 type AccountingAggregateRow = {
   record_count: number;
@@ -207,11 +215,12 @@ function deleteOldRowsSelectSql(
 }
 
 function deleteRowsByIdsSql(table: ProjectEventTable, placeholders: string): string {
-  // Without an identity hint SQLite may scan every project event for each
-  // ID chunk via the received-time index. The id TEXT PRIMARY KEY is frozen
+  // Without an identity hint SQLite may scan every row of the project for each
+  // ID chunk via a project_id-leading index. The id TEXT PRIMARY KEY is frozen
   // by the append-only schema (migration 038), including this autoindex name.
-  const identityIndex =
-    table === 'project_events' ? ' INDEXED BY sqlite_autoindex_project_events_1' : '';
+  const identityIndex = IDENTITY_INDEXED_TABLES.has(table)
+    ? ` INDEXED BY sqlite_autoindex_${table}_1`
+    : '';
   return `DELETE FROM ${table}${identityIndex}
      WHERE project_id = ? AND id IN (${placeholders})`;
 }

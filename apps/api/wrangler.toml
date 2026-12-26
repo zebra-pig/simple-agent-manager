@@ -9,12 +9,13 @@ port = 8787
 # Cloudflare's 60 MiB upload limit. Runtime logging and traces remain enabled.
 upload_source_maps = false
 
-# Paid Workers and sub-hour Cron Triggers default to 30s CPU. Declaring that
-# budget explicitly prevents an accidental dashboard increase from turning a
-# runaway loop into unbounded CPU spend. Network I/O wait is not charged as CPU,
-# so this leaves generous headroom for the five-minute I/O-heavy sweep.
+# Fork setting, raised from 30000 on 2026-12-26: a ProjectData alarm that needed more than
+# 30s CPU was reset before it could commit and retried from the start in an endless loop.
+# At this budget such a step finishes, but a runaway one also blocks its Durable Object for up
+# to five minutes: watch `project_data.alarm.completed` rowsRead. Declared here because a deploy
+# replaces a dashboard change. Network I/O wait is not charged as CPU.
 [limits]
-cpu_ms = 30000
+cpu_ms = 300000
 
 # Fork observability budget: generated deploy environments inherit these overrides.
 # Keep every application log/exception; avoid automatic events for routine RPCs,

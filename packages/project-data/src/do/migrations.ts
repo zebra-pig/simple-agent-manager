@@ -2828,6 +2828,16 @@ export const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    name: '084-project-event-attempt-batch-fk-index',
+    run(sql) {
+      // Same defect as migration 077, one table over: deleting a delivery batch makes SQLite
+      // look up its attempts by batch_id alone (ON DELETE CASCADE). Every existing index leads
+      // with project_id, so each deleted batch scanned the whole attempts table.
+      sql.exec(`CREATE INDEX IF NOT EXISTS idx_project_event_attempts_batch_id
+        ON project_event_delivery_attempts(batch_id)`);
+    },
+  },
 ];
 
 /**

@@ -98,6 +98,12 @@ export const PROJECT_DATA_ARCHIVE_DEFAULT_CHUNK_ROWS = 500;
 export const PROJECT_DATA_ARCHIVE_DEFAULT_SHARD_COUNT = 128;
 export const PROJECT_DATA_ARCHIVE_DEFAULT_SESSION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 /**
+ * Least age at which a busy `session_state` row on an ended session stops counting as live work.
+ * A safety floor, not a tunable: a shorter session grace (even 0) must not archive a session
+ * whose agent reported work a moment ago.
+ */
+export const PROJECT_DATA_ARCHIVE_BUSY_STATE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+/**
  * How long a session the root object refused at prepare (a pre-copy eligibility invariant such
  * as `active_session_state`) stays out of sweep candidate selection before a sweep may try it
  * again. The refusal is recorded as a `frozen` journal with

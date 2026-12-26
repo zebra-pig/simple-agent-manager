@@ -3539,7 +3539,14 @@ export class ProjectData extends DurableObject<Env> {
   /** Update heartbeats for all active ACP sessions on a node. Called from node heartbeat handler. */
   async updateNodeHeartbeats(nodeId: string): Promise<number> {
     const updated = acpSessions.updateNodeHeartbeats(this.sql, nodeId, this.getProjectId());
-    if (updated > 0) await this.scheduleHeartbeatAlarm();
+    // A heartbeat only moves the runtime-timeout deadline later, and `observe` keeps the earlier
+    // remembered time, so once that section is armed a recalculation changes nothing. It would
+    // still read every section's schedule and rewrite the alarm, on the object's most frequent
+    // call. The alarm recomputes the deadline when it fires.
+    const armed =
+      this.alarmSections.nextDueAt('runtime_heartbeat_timeouts') !== null &&
+      !this.alarmSchedulingFailed;
+    if (updated > 0 && !armed) await this.scheduleHeartbeatAlarm();
     return updated;
   }
 
