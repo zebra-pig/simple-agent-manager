@@ -355,21 +355,15 @@ func TestGenerateVibeConfig_EscapesHeaderValues(t *testing.T) {
 // "mcpServers.1.HttpMcpServer.headers: Input should be a valid list".
 func TestBuildAcpMcpServers_HeaderlessServerSerializesEmptyList(t *testing.T) {
 	entries := []McpServerEntry{{URL: "https://mcp.example.com/mcp", Name: "awaiting-auth"}}
-	for _, agentType := range []string{"mistral-vibe", "claude-code", "amp"} {
-		raw, err := json.Marshal(buildAcpMcpServers(entries, agentType))
-		if err != nil {
-			t.Fatalf("%s: marshal: %v", agentType, err)
-		}
-		body := string(raw)
-		if strings.Contains(body, "null") {
-			t.Fatalf("%s: MCP server params contain null: %s", agentType, body)
-		}
-		want := `"headers":[]`
-		if agentType == "amp" {
-			want = `"env":[]`
-		}
-		if !strings.Contains(body, want) {
-			t.Fatalf("%s: want %s in %s", agentType, want, body)
-		}
+	raw, err := json.Marshal(buildAcpMcpServers(entries))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	body := string(raw)
+	if strings.Contains(body, "null") {
+		t.Fatalf("MCP server params contain null: %s", body)
+	}
+	if !strings.Contains(body, `"headers":[]`) {
+		t.Fatalf(`want "headers":[] in %s`, body)
 	}
 }
