@@ -60,6 +60,7 @@ import {
 import { computeBackoffMs, isTransientError, parseEnvInt } from './helpers';
 import { handleNodeAgentReady, handleNodeProvisioning, handleNodeSelection } from './node-steps';
 import { recordRunnerPhase } from './phase-timings';
+import { recordTaskRunnerPlacementProbe } from './placement-probe';
 import { holdTaskForProviderLimit } from './provider-limit-admission';
 import {
   assertCurrentRecoveryAttempt,
@@ -186,6 +187,8 @@ export class TaskRunner extends DurableObject<Env> {
     // Shadow only: reached once per dispatched task, after its state and alarm are committed. It
     // reads `input`, never `state`, and never throws.
     this.ctx.waitUntil(recordShadowMemoryPredictions(this.env, input));
+    // Diagnostic only: where this object runs and what a D1 round trip costs from here.
+    this.ctx.waitUntil(recordTaskRunnerPlacementProbe(this.env, input));
   }
 
   /**
@@ -243,6 +246,7 @@ export class TaskRunner extends DurableObject<Env> {
         admissionScopeKey: null,
         admissionLeaseToken: null,
         agentReadyStartedAt: null,
+        machineUpdateWaitStartedAt: undefined,
         workspaceDispatchStartedAt: null,
         workspaceDispatchAttempts: 0,
         workspaceDispatchLastAttemptAt: null,
@@ -271,6 +275,7 @@ export class TaskRunner extends DurableObject<Env> {
         taskId: input.taskId,
         projectId: input.projectId,
       });
+      this.ctx.waitUntil(recordTaskRunnerPlacementProbe(this.env, input));
     }
   }
 
@@ -306,7 +311,8 @@ export class TaskRunner extends DurableObject<Env> {
   }
 
   /**
-   * Called when the VM agent dequeues a workspace build and actual provisioning starts. The
+   * Called when the VM agent starts provisioning a workspace: when it dequeues a full build, or
+   * at once for a lightweight setup, which skips the build slot. The
    * callback route has already recorded the durable `workspaces.build_started_at`; the
    * workspace_ready step measures its deadline from that row (`workspace-creating-deadline.ts`),
    * so this only wakes the step to re-read it. It writes no clock of its own: a duplicate or a

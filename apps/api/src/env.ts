@@ -1147,7 +1147,7 @@ export interface Env
   TTS_RETRY_ATTEMPTS?: string;
   TTS_RETRY_BASE_DELAY_MS?: string;
   // Managed VM transport (new nodes only; legacy nodes and instant containers keep their transport)
-  VM_AGENT_TRANSPORT?: string; // "vm-public-dns" (default) or "cloudflare-tunnel"
+  VM_AGENT_TRANSPORT?: string; // unset = Cloudflare Tunnel default (see node-transport-default.ts), "cloudflare-tunnel", or deprecated "vm-public-dns"
   VM_AGENT_TUNNEL_PORT?: string; // Dedicated loopback tunnel ingress port (default: 8444)
   CLOUDFLARED_VERSION?: string; // Pinned connector release supported by cloud-init (default: 2026.10.7)
   VM_AGENT_TUNNEL_LISTENER_WAIT_SECONDS?: string; // Default: 120. Elapsed connector startup wait for the loopback agent listener (1-3600 seconds).
@@ -1166,17 +1166,7 @@ export interface Env
   HEARTBEAT_DOCKER_STATS_TIMEOUT?: string; // VM-agent heartbeat Docker stats timeout (default: 5s)
   HEARTBEAT_WORKSPACE_METRICS_MAX_CONTAINERS?: string; // Max workspace containers measured per heartbeat (default: 8)
   // Devcontainer image caching
-  DEVCONTAINER_CACHE_ENABLED?: string; // "true" to enable managed registry caching (default: disabled)
-  DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID?: string; // Cloudflare account for managed registry credentials
-  DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN?: string; // Token allowed to mint managed registry credentials
-  DEVCONTAINER_CACHE_REGISTRY_HOST?: string; // Registry host (default: registry.cloudflare.com)
-  DEVCONTAINER_CACHE_REPOSITORY_PREFIX?: string; // Optional cache repository name prefix
-  DEVCONTAINER_CACHE_CREDENTIAL_EXPIRATION_MINUTES?: string; // Temporary registry credential TTL
-  // Deployment registry credentials (pivot option 1: server-minted short-lived credentials)
-  REGISTRY_CREDENTIAL_EXPIRATION_MINUTES?: string; // TTL for minted registry credentials (default: 60)
-  REGISTRY_HOST?: string; // Registry host override (default: registry.cloudflare.com)
-  REGISTRY_CREDENTIAL_RATE_LIMIT?: string; // Max credential mints per project per window (default: 10)
-  REGISTRY_CREDENTIAL_RATE_WINDOW_SECONDS?: string; // Rate limit window in seconds (default: 300)
+  DEVCONTAINER_CACHE_ENABLED?: string; // "true" stores devcontainer build caches in R2 (default: disabled)
   // Workspace tool proxy configuration (unified from workspace-mcp)
   WORKSPACE_TOOL_TIMEOUT_MS?: string; // Timeout for VM agent proxy calls (default: 15000)
   BUILD_PUBLISH_TOOL_TIMEOUT_MS?: string; // Legacy timeout for synchronous build_and_publish VM agent proxy (default: 1260000)

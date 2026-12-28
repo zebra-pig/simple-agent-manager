@@ -1,4 +1,3 @@
-import type { Task } from '@simple-agent-manager/shared';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
@@ -162,7 +161,7 @@ export function useProjectChatState() {
             const titleMap = new Map<string, string>();
             for (const t of tasksResult.tasks) titleMap.set(t.id, t.title);
             setTaskTitleMap(titleMap);
-            replaceTaskInfoMap(tasksResult.tasks as Task[]);
+            replaceTaskInfoMap(tasksResult.tasks);
           })
           .catch(() => {
             /* task titles are cosmetic */
@@ -312,7 +311,9 @@ export function useProjectChatState() {
     }
     newChatIntentRef.current = false;
     navigate(`/projects/${projectId}/chat/${start.sessionId}`, { replace: true });
-    void loadSessions().catch(() => undefined);
+    // The index does not have this chat yet: its answer would take the chat off the page again,
+    // and in a project without other chats the page would go back to "What do you want to build?".
+    void loadSessions({ fresh: true }).catch(() => undefined);
   };
 
   const handleNewChat = useCallback(() => {

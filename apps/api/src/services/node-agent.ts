@@ -439,15 +439,10 @@ export async function createWorkspaceOnNode(
     lightweight?: boolean;
     /** Devcontainer config name (subdirectory under .devcontainer/). Undefined = auto-discover. */
     devcontainerConfigName?: string;
-    /** Optional explicit devcontainer cache credentials minted by the control plane. */
-    devcontainerCache?: {
-      registry: string;
-      username: string;
-      password: string;
-      ref: string;
-    } | null;
     projectId?: string;
     taskId?: string;
+    /** The workspace this chat slept in. A person's own machine may still have its files. */
+    continuesWorkspaceId?: string;
   },
   options?: {
     /**
@@ -750,6 +745,8 @@ export async function sendPromptToAgentOnNode(
     requestTimeoutMs?: number;
     protocolVersion?: number;
     deliveryId?: string;
+    /** SAM's own question, not work on the task: however its turn ends, the task is not failed. */
+    housekeeping?: boolean;
     sourceTaskGuard?: VmAgentContainerRequestGuard;
     beforeExternalMutation?: () => Promise<void>;
   }
@@ -759,10 +756,12 @@ export async function sendPromptToAgentOnNode(
     messageId?: string;
     protocolVersion?: number;
     deliveryId?: string;
+    housekeeping?: boolean;
   } = { prompt };
   if (messageId) body.messageId = messageId;
   if (options?.protocolVersion !== undefined) body.protocolVersion = options.protocolVersion;
   if (options?.deliveryId) body.deliveryId = options.deliveryId;
+  if (options?.housekeeping) body.housekeeping = true;
 
   await markVmAgentContainerActiveWorkStarted(env, nodeId, {
     workspaceId,

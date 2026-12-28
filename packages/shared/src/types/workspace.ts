@@ -53,8 +53,9 @@ export type NodeClass = 'managed' | 'user-owned';
 
 /**
  * Node transport — how the control plane and browser reach the node's vm-agent.
- * - 'vm-public-dns' (default for managed cloud VMs): proxied A record → public IP, Origin CA TLS.
- * - 'cloudflare-tunnel': proxied CNAME → {tunnelUUID}.cfargotunnel.com; cloudflared is the sole
+ * - 'vm-public-dns' (deprecated; legacy managed VMs, `VM_AGENT_TRANSPORT=vm-public-dns`, and
+ *   installations whose token cannot create tunnels): proxied A record → public IP, Origin CA TLS.
+ * - 'cloudflare-tunnel' (default for new managed cloud VMs): proxied CNAME → {tunnelUUID}.cfargotunnel.com; cloudflared is the sole
  *   ingress and vm-agent serves plain HTTP on loopback. Tunnel presence ⇒ skip A-record backfill.
  * Null for nodes (e.g. cf-container) where transport is implicit.
  */
@@ -143,6 +144,9 @@ export interface NodeMetrics {
   cpuLoadAvg1?: number;
   memoryPercent?: number;
   diskPercent?: number;
+  /** A person's own machine: how many sleeping chats left their files on it, and their size. */
+  keptChats?: number;
+  keptBytes?: number;
   /** Live per-workspace memory; refreshed by each heartbeat, no history kept. */
   workspaceMemory?: NodeWorkspaceMemoryMetric[];
 }
@@ -200,6 +204,12 @@ export interface NodeResponse {
 
 /** Full system info from on-demand VM Agent endpoint */
 export interface NodeSystemInfo {
+  /** Management-only Unix-second timestamps; absent on older agents, never default to zero. */
+  callbackCredential?: {
+    issuedAt?: number;
+    expiresAt?: number;
+    persistedIssuedAt?: number;
+  };
   /** Uncached process-local publish command attempts; absent on older agents. */
   publishExecution?: {
     processIncarnation: string;
@@ -252,6 +262,10 @@ export interface NodeSystemInfo {
     goRuntime: string;
     goroutines: number;
     heapBytes: number;
+    /** VM agent's total CPU time since it started; absent from agents released before it. */
+    cpuSeconds?: number;
+    /** VM agent's resident memory now; absent from agents released before it. */
+    rssBytes?: number;
   };
 }
 
@@ -305,6 +319,7 @@ export interface WorkspaceResponse {
   hardware?: Pick<
     NodeResponse,
     | 'cloudProvider'
+    | 'nodeClass'
     | 'vmSize'
     | 'providerInstanceType'
     | 'providerInstanceVcpuCount'

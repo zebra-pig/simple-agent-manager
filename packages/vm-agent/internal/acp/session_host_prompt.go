@@ -99,6 +99,10 @@ func (h *SessionHost) AcceptPrompt(
 	}, true
 }
 
+// MarkHousekeeping says that the prompt is SAM's own question about the session, not work on the
+// task. Call it before Run.
+func (p *AcceptedPrompt) MarkHousekeeping() { p.attempt.housekeeping.Store(true) }
+
 // Abort releases an accepted prompt before ACP invocation. It is used only
 // when the durable receipt claim fails closed.
 func (p *AcceptedPrompt) Abort(err error) {
@@ -484,6 +488,7 @@ func (h *SessionHost) markPromptDone() {
 	// Must run before the report below so the settling downgrade rides along on
 	// the same activity callback instead of waiting for the next edge.
 	h.reconcileHarnessWorkAtPromptTurnEnd()
+	h.agentActivity.endTurn()
 	h.reportActivity("idle")
 }
 

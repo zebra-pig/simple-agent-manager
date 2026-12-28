@@ -20,7 +20,8 @@
  *
  * A failed check either REVOKES the token (deletes it from KV: no later state can make it
  * valid, and rotation cannot recover a deleted token) or only REJECTS the call (the token
- * works again once the state recovers). Checks run in this order; the first failure wins.
+ * works again once the state recovers, or, for a retired generation, can still be exchanged
+ * by its own VM agent). Checks run in this order; the first failure wins.
  * Every revoking check runs before every rejecting one, so a reversible state (a suspension,
  * a pending approval, a stopped workspace) can never hide a permanent one and let the token
  * come back when the reversible state clears:
@@ -30,10 +31,10 @@
  * | workspace row missing                                 | revoke  | `workspace_missing`        |
  * | workspace user or project differs from the token's    | revoke  | `identity_mismatch`        |
  * | workspace `deleted`                                   | revoke  | `workspace_deleted`        |
- * | credential generation retired                         | revoke  | `generation_retired`       |
  * | `users` row missing (account deleted)                 | revoke  | `user_missing`             |
  * | no `project_members` row for (project, user)          | revoke  | `membership_missing`       |
  * | membership `removed` (offboarded)                     | revoke  | `membership_removed`       |
+ * | credential generation retired (kept for the exchange) | reject  | `generation_retired`       |
  * | user `suspended` (an admin can unsuspend)             | reject  | `user_suspended`           |
  * | user status not `active`/`pending` (unrecognised)     | reject  | `user_status_unrecognized` |
  * | user `pending` while signup approval is required      | reject  | `user_pending_approval`    |
@@ -66,7 +67,7 @@ import {
 } from './signup-approval';
 import { WORKSPACE_CALLBACK_ACTIVE_STATUSES } from './workspace-callback-identity';
 
-interface McpTokenWorkspaceRow {
+export interface McpTokenWorkspaceRow {
   userId: string;
   projectId: string | null;
   /** `users.id` from the LEFT JOIN: NULL exactly when the owner's account row is gone. */
@@ -85,7 +86,7 @@ interface McpTokenWorkspaceRow {
 }
 
 /** Why a token's workspace no longer authorizes it, or null when it does. */
-type McpTokenWorkspaceVerdict = { reason: string; revoke: boolean } | null;
+export type McpTokenWorkspaceVerdict = { reason: string; revoke: boolean } | null;
 
 /** Account states that may act through an MCP token (see the module comment for `pending`). */
 const MCP_ACCEPTED_USER_STATUSES: ReadonlySet<string> = new Set(['active', 'pending']);
@@ -123,14 +124,21 @@ function workspaceVerdict(
     return { reason: 'identity_mismatch', revoke: true };
   }
   if (row.status === 'deleted') return { reason: 'workspace_deleted', revoke: true };
-  // Issued to a runtime the workspace has since replaced: no later state can make it valid.
-  if ((data.callbackGeneration ?? null) !== row.callbackGeneration) {
-    return { reason: 'generation_retired', revoke: true };
-  }
   const actor = actorVerdict(
     row,
     signupApprovalRequiredFromStoredValue(env, row.signupApprovalSetting)
   );
+  // Permanent actor failures first, so the refusal below cannot hide them.
+  if (actor?.revoke) return actor;
+  // Issued to a runtime the workspace has since replaced. Refused, never valid again for a
+  // tool call, but kept: its own VM agent still has to exchange it for the new runtime's
+  // token (`mcp-token-rotation.ts`), and the old agent process can call a tool after the
+  // generation rotated and before that exchange. Deleting it there would strand the session.
+  // The exchange needs the new runtime's workspace token, so a copy alone gains nothing, and
+  // the record still idles out on its TTL.
+  if ((data.callbackGeneration ?? null) !== row.callbackGeneration) {
+    return { reason: 'generation_retired', revoke: false };
+  }
   if (actor) return actor;
   if (!WORKSPACE_CALLBACK_ACTIVE_STATUSES.has(row.status)) {
     return { reason: 'workspace_inactive', revoke: false };
@@ -151,18 +159,13 @@ function joinedStatus(
 }
 
 /**
- * Validate a workspace MCP token and require its workspace and actor to still authorize it.
- * Returns the token data, or null when the token is unknown, expired, or no longer
- * authorized (see the verdict table in the module comment).
+ * Reads the workspace, actor and node an MCP token was issued for, and the verdict on
+ * whether they still authorize it (null: they do). One D1 read.
  */
-export async function validateActiveWorkspaceMcpToken(
+export async function readMcpTokenWorkspaceAuthority(
   env: Env,
-  token: string
-): Promise<McpTokenData | null> {
-  const read = await readMcpToken(env.KV, token, env);
-  if (!read) return null;
-  const { data } = read;
-
+  data: McpTokenData
+): Promise<{ row: McpTokenWorkspaceRow | null; verdict: McpTokenWorkspaceVerdict | null }> {
   const row = data.workspaceId
     ? await env.DATABASE.prepare(
         `SELECT w.user_id AS userId,
@@ -190,8 +193,23 @@ export async function validateActiveWorkspaceMcpToken(
         .bind(SIGNUP_APPROVAL_SETTING_KEY, data.workspaceId)
         .first<McpTokenWorkspaceRow>()
     : null;
+  return { row, verdict: workspaceVerdict(env, data, row) };
+}
 
-  const verdict = workspaceVerdict(env, data, row);
+/**
+ * Validate a workspace MCP token and require its workspace and actor to still authorize it.
+ * Returns the token data, or null when the token is unknown, expired, or no longer
+ * authorized (see the verdict table in the module comment).
+ */
+export async function validateActiveWorkspaceMcpToken(
+  env: Env,
+  token: string
+): Promise<McpTokenData | null> {
+  const read = await readMcpToken(env.KV, token, env);
+  if (!read) return null;
+  const { data } = read;
+
+  const { row, verdict } = await readMcpTokenWorkspaceAuthority(env, data);
   // Only an accepted token slides its idle TTL: a token rejected while its user is
   // suspended or its workspace is stopped must still expire on the normal idle schedule.
   if (!verdict) return read.refreshIfDue();
@@ -212,7 +230,7 @@ export async function validateActiveWorkspaceMcpToken(
   });
   if (verdict.revoke) {
     // Best-effort: a KV failure must not turn a rejection into a 500.
-    await revokeMcpToken(env.KV, token).catch(() => {});
+    await revokeMcpToken(env.KV, token, env).catch(() => {});
   }
   return null;
 }

@@ -69,41 +69,6 @@ func assertStandaloneCallbackClone(t *testing.T, cloneURL, username, wantUsernam
 	}
 }
 
-func TestStandaloneCloneWarnings(t *testing.T) {
-	cases := []struct {
-		name   string
-		output string
-		want   string
-	}{
-		{name: "no warnings", output: "Cloning into '/workspaces/repo'...\ndone.", want: ""},
-		{
-			name:   "filter ignored warning surfaces",
-			output: "Cloning into '/workspaces/repo'...\nwarning: filtering not recognized by server, ignoring\ndone.",
-			want:   "warning: filtering not recognized by server, ignoring",
-		},
-		{
-			name:   "multiple warnings joined",
-			output: "warning: one\nprogress line\nWarning: two",
-			want:   "warning: one; Warning: two",
-		},
-		{name: "empty output", output: "", want: ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := standaloneCloneWarnings(tc.output); got != tc.want {
-				t.Fatalf("standaloneCloneWarnings(%q) = %q, want %q", tc.output, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestStandaloneCloneWarningsBounded(t *testing.T) {
-	long := "warning: " + string(make([]byte, 4096))
-	if got := standaloneCloneWarnings(long); len(got) > 1024 {
-		t.Fatalf("warnings length = %d, want <= 1024", len(got))
-	}
-}
-
 func TestStandaloneCloneBaseAndOutputBranches(t *testing.T) {
 	repo, remote := initSnapshotRemoteRepo(t)
 	runGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
@@ -192,5 +157,36 @@ func TestStandaloneCheckoutKeepsCredentialsAndRedactsFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(helper); !os.IsNotExist(err) {
 		t.Fatalf("temporary credential helper remains: %v", err)
+	}
+}
+
+func TestStandaloneCommitsCarryTheUsersName(t *testing.T) {
+	for name, tc := range map[string]struct{ user, email, want string }{
+		"known user":   {"Test Person", "person@example.test", "Test Person <person@example.test>"},
+		"without name": {"", "person@example.test", "person <person@example.test>"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, remote := initSnapshotRemoteRepo(t)
+			home, workDir := t.TempDir(), filepath.Join(t.TempDir(), "work")
+			for _, inherited := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_CONFIG_GLOBAL"} {
+				t.Setenv(inherited, "")
+				_ = os.Unsetenv(inherited)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", home)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			runGit(t, home, "config", "--global", "url."+remote+".insteadOf", "https://git.example.test/owner/repo.git")
+			runtime := &WorkspaceRuntime{ID: "ws", Repository: "https://git.example.test/owner/repo.git", Branch: "main",
+				WorkspaceDir: workDir, GitUserName: tc.user, GitUserEmail: tc.email}
+			s := &Server{config: &config.Config{Role: config.RoleStandalone}, workspaces: map[string]*WorkspaceRuntime{"ws": runtime}}
+			if err := s.prepareStandaloneWorkspaceRuntime(t.Context(), runtime); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, workDir, "commit", "--allow-empty", "-m", "by the agent")
+			author, err := runStandaloneGitCommand(t.Context(), workDir, nil, "log", "-1", "--format=%an <%ae>")
+			if err != nil || author != tc.want {
+				t.Fatalf("author %q (%v), want %q", author, err, tc.want)
+			}
+		})
 	}
 }

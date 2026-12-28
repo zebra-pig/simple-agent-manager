@@ -42,7 +42,7 @@ func (s *Server) startAcpHeartbeatReporter() {
 				return
 			case <-ticker.C:
 				if s.controlPlaneCallbacksStopped() {
-					return
+					continue
 				}
 				s.sendAcpHeartbeats()
 			}
@@ -105,7 +105,7 @@ func (s *Server) sendAcpHeartbeatForProject(projectID, nodeID, token string) {
 		return
 	}
 
-	url := strings.TrimRight(s.config.ControlPlaneURL, "/") +
+	url := s.nodeControlPlaneURL() +
 		"/api/projects/" + projectID + "/node-acp-heartbeat"
 
 	body, err := json.Marshal(map[string]string{"nodeId": nodeID})

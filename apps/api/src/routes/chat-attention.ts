@@ -44,6 +44,7 @@ import {
 import * as projectDataService from '../services/project-data';
 import { type AuthorizedSendChat, sendChat } from '../services/send-chat';
 import { recordSharedSessionAnswer, requireSessionWriter } from '../services/session-access';
+import { cancelScheduledSessionSleep } from '../services/session-snapshots';
 import { preparePromptForLiveAgent, sendPreparedPromptToLiveAgent } from './chat-prompt-forward';
 import { isNoLiveAgentError } from './chat-workspace-resolver';
 
@@ -330,6 +331,8 @@ export async function answerAttention(
       userId: writer.ownerUserId,
       content: answer,
     });
+    // A person wrote, as in the chat (`sendChat`): an open question about going to sleep is settled.
+    await cancelScheduledSessionSleep(db, sessionId);
   } catch (cause) {
     // An agent usually asks and then ends its turn, so by the time the person answers the
     // conversation may have slept or its node stopped. A typed reply wakes it through durable

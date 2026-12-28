@@ -88,9 +88,9 @@ export interface CloudInitVariables {
   vmAgentRequiredVersion?: string;
   /** Timeout in seconds for fetching Cloudflare IP ranges at boot (default: 10) */
   cfIpFetchTimeout?: string;
-  /** Enable opportunistic devcontainer image caching via GHCR (default: false) */
+  /** Reuse built devcontainer images through R2 (default: false) */
   devcontainerCacheEnabled?: string;
-  /** Concurrent devcontainer build slots on a workspace VM (default: 1). */
+  /** Concurrent devcontainer build slots on a workspace VM (default: 1). Lightweight setups skip the slot. */
   workspaceBuildQueueDepth?: string;
   /** Swap file size in MB (default: 2048). Set to "0" to disable swap. */
   swapSizeMb?: string;

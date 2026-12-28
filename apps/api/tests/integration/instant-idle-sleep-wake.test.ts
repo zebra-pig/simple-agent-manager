@@ -48,11 +48,16 @@ import { agentSessionSuspendResumeRoutes } from '../../src/routes/workspaces/age
 import { agentSessionRoutes } from '../../src/routes/workspaces/agent-sessions';
 import { emptyResult, resolveCleanupConfig } from '../../src/scheduled/node-cleanup/shared';
 import { sweepStaleStoppedWorkspaces } from '../../src/scheduled/node-cleanup/workspace-phases';
+import { runSessionSleepLifecycleRepair } from '../../src/scheduled/session-sleep-lifecycle-repair';
+import { assertCallbackCredentialGenerationCurrent } from '../../src/services/callback-token-generation';
 import { storeMcpToken, validateMcpToken } from '../../src/services/mcp-token';
 import { validateActiveWorkspaceMcpToken } from '../../src/services/mcp-token-lifecycle';
 import { resolveSessionRuntimeContract } from '../../src/services/session-runtime-contract';
 import { sleepWorkspaceSession } from '../../src/services/session-sleep-execution';
-import { endSessionSleepEpisodeBlocked } from '../../src/services/session-sleep-fallback';
+import {
+  endSessionSleepEpisodeBlocked,
+  runSessionSleepFallback,
+} from '../../src/services/session-sleep-fallback';
 import {
   completeSessionSnapshot,
   prepareSessionSnapshot,
@@ -77,6 +82,31 @@ function projectDataSql(): SqlStorage {
 vi.mock('../../src/services/project-data', () => ({
   getSession: async (_env: unknown, _projectId: string, sessionId: string) =>
     getSession(projectDataSql(), sessionId),
+  acceptPromptDelivery: async (
+    _env: unknown,
+    _projectId: string,
+    input: Parameters<typeof acceptPromptDelivery>[2]
+  ) => acceptPromptDelivery(projectDataSql(), {}, input),
+  persistMessage: async (
+    _env: unknown,
+    _projectId: string,
+    sessionId: string,
+    role: string,
+    content: string,
+    _metadata: unknown,
+    messageId: string
+  ) => {
+    projectDataSql().exec(
+      `INSERT OR IGNORE INTO chat_messages (id, session_id, role, content, created_at, sequence)
+       VALUES (?, ?, ?, ?, ?, 0)`,
+      messageId,
+      sessionId,
+      role,
+      content,
+      Date.now()
+    );
+    return messageId;
+  },
   // Session-writer checks resolve against the real grant rows, as the ProjectData RPC does.
   getSessionAccess: async (
     _env: unknown,
@@ -205,6 +235,10 @@ class ContainerVmAgent {
     projectId: string;
     mcpServers: { name: string; url: string; token: string }[];
   }[] = [];
+  /** The bodies of `/start`: an agent that begins again instead of resuming. */
+  readonly freshStarts: { initialPrompt: string; deliveryId: string }[] = [];
+  /** What the agent answers to a restore. */
+  restoreAnswer: Record<string, unknown> = { status: 'restored', degradation: 'none', skipped: [] };
   createStatus = 201;
   workspaceStatus = 201;
   readonly hydratedWorkspaces: {
@@ -275,7 +309,11 @@ class ContainerVmAgent {
     if (pathname === `${AGENT_PATH}/restore`) {
       this.notifyRestoreStarted?.();
       await this.restoreGate;
-      return Response.json({ status: 'restored', degradation: 'none', skipped: [] });
+      return Response.json(this.restoreAnswer);
+    }
+    if (pathname === `${AGENT_PATH}/start`) {
+      this.freshStarts.push((await request.json()) as ContainerVmAgent['freshStarts'][number]);
+      return Response.json({ status: 'started' });
     }
     if (pathname === `${AGENT_PATH}/hibernate`) {
       await this.captureSnapshot();
@@ -313,6 +351,8 @@ describe('Instant session wake after idle sleep', () => {
   let deliveries = 0;
   let background: Promise<unknown>[] = [];
   let kvValues: Map<string, { value: string; expiresAt: number | null }>;
+  /** What the next checkpoints leave out, and how a degraded one looks. */
+  let checkpoint: Partial<SessionSnapshotManifest> = {};
 
   /** What the vm-agent does to capture a snapshot: prepare, upload HOME, complete. */
   async function captureSnapshot(): Promise<void> {
@@ -336,6 +376,7 @@ describe('Instant session wake after idle sleep', () => {
       skipped: [],
       artifacts: { home: { sizeBytes: HOME_BYTES, sha256: HOME_SHA256 } },
       createdAt: new Date().toISOString(),
+      ...checkpoint,
     };
     await completeSessionSnapshot(db, env, {
       workspaceId: WORKSPACE_ID,
@@ -705,6 +746,12 @@ describe('Instant session wake after idle sleep', () => {
       delete: async (key: string) => {
         kvValues.delete(key);
       },
+      list: async ({ prefix }: { prefix: string }) => ({
+        keys: [...kvValues.keys()]
+          .filter((key) => key.startsWith(prefix))
+          .map((name) => ({ name })),
+        list_complete: true,
+      }),
     };
     env = {
       KV: kv,
@@ -762,6 +809,7 @@ describe('Instant session wake after idle sleep', () => {
       VM_AGENT_CONTAINER: { idFromName: (name: string) => name, get: () => container },
     });
     deliveries = 0;
+    checkpoint = {};
     seedLiveInstantSession();
     // The turn-end checkpoint the agent captured after answering its first prompt.
     await captureSnapshot();
@@ -777,7 +825,8 @@ describe('Instant session wake after idle sleep', () => {
 
   // The third sleep writer, `persistRuntimeSleepingAfterRevokedWake`, leaves the same rows;
   // its round trip into the resumer runs on real D1 in
-  // `tests/workers/instant-runtime-recovery-persistence.test.ts`.
+  // `tests/workers/instant-runtime-recovery-persistence.test.ts`, and its credential
+  // retirement in `tests/unit/services/instant-sleep-credential-retirement-real-sql.test.ts`.
   describe.each([
     ['the container idle timeout', sleepOnContainerIdleTimeout],
     ['the session sleep', sleepThroughSessionSleep],
@@ -835,6 +884,74 @@ describe('Instant session wake after idle sleep', () => {
       expect(getSession(projectDataSql(), CHAT_SESSION_ID)).toMatchObject({
         status: 'active',
       });
+    });
+
+    // While asleep, no credential an earlier runtime holds may be accepted for this node or
+    // workspace: the sleep commit retires both generations, and the wake mints its own. The
+    // real-JWT cases per route and per runtime are in
+    // `tests/unit/services/instant-sleep-credential-retirement-real-sql.test.ts`.
+    it('retires the runtime credentials while asleep and wakes with working ones, twice', async () => {
+      const current = () =>
+        d1
+          .prepare(
+            `SELECT n.callback_generation AS node, w.callback_generation AS workspace
+               FROM workspaces w JOIN nodes n ON n.id = w.node_id WHERE w.id = ?`
+          )
+          .get(WORKSPACE_ID) as { node: string | null; workspace: string | null };
+      const accepted = async (scope: 'node' | 'workspace', generation: string | null) =>
+        assertCallbackCredentialGenerationCurrent(
+          env,
+          scope,
+          scope === 'node' ? NODE_ID : WORKSPACE_ID,
+          generation
+        ).then(
+          () => true,
+          (err: unknown) => {
+            if (err instanceof AppError && err.statusCode === 401) return false;
+            throw err;
+          }
+        );
+      const retired = new Set<string | null>();
+
+      for (const prompt of ['First follow-up.', 'Second follow-up.']) {
+        const beforeSleep = current();
+        expect(await accepted('node', beforeSleep.node)).toBe(true);
+        expect(await accepted('workspace', beforeSleep.workspace)).toBe(true);
+
+        await sleep();
+        expect(runtimeRows()).toEqual(SLEPT_ROWS);
+        const asleep = current();
+        expect(asleep.node).toEqual(expect.any(String));
+        expect(asleep.node).not.toBe(beforeSleep.node);
+        expect(asleep.workspace).not.toBe(beforeSleep.workspace);
+        expect(await accepted('node', beforeSleep.node)).toBe(false);
+        expect(await accepted('workspace', beforeSleep.workspace)).toBe(false);
+        retired.add(beforeSleep.node);
+
+        mintedGenerations.node.length = 0;
+        mintedGenerations.workspace.length = 0;
+        const deliveryId = await sendFollowUp(prompt);
+        expect(mailbox.getMessage(projectDataSql(), deliveryId)).toMatchObject({
+          deliveryState: 'acked',
+        });
+        expect(runtimeRows()).toEqual(AWAKE_ROWS);
+        const woken = current();
+        expect(retired.has(woken.node)).toBe(false);
+        expect(woken.node).not.toBe(asleep.node);
+        // The woken container is handed credentials for the generation it runs under.
+        expect(mintedGenerations.node).toEqual([woken.node]);
+        expect(mintedGenerations.workspace).toEqual([woken.workspace]);
+        expect(await accepted('node', woken.node)).toBe(true);
+        for (const old of retired) expect(await accepted('node', old)).toBe(false);
+        // The woken turn ends with a checkpoint, which releases its keepalive.
+        await captureSnapshot();
+        await markVmAgentContainerActiveWorkEndedBestEffort(
+          env,
+          NODE_ID,
+          'session_snapshot_complete'
+        );
+      }
+      expect(vmAgent.prompts).toEqual(['First follow-up.', 'Second follow-up.']);
     });
 
     // Staging 2026-11-03..08: the stale-workspace safety net queued slept Instant workspaces
@@ -969,9 +1086,148 @@ describe('Instant session wake after idle sleep', () => {
       agentSessionId: AGENT_SESSION_ID,
       callbackGeneration: woken.incarnation,
     });
-    // ... and the slept runtime's token is refused and revoked although the workspace runs.
+    // ... and the slept runtime's token is refused although the workspace runs. It is kept, not
+    // deleted (a VM restart's agent still has to exchange such a token), so it simply idles out;
+    // only the new runtime's workspace token could exchange it, for the same workspace.
     expect(await validateActiveWorkspaceMcpToken(env, 'mcp-token-of-slept-runtime')).toBeNull();
-    expect(await validateMcpToken(env.KV, 'mcp-token-of-slept-runtime')).toBeNull();
+    expect(kvValues.has('mcp:mcp-token-of-slept-runtime')).toBe(true);
+  });
+
+  // The container idle timeout must leave a running container its credentials until its
+  // sleep commits, and must retire them whenever it sleeps the runtime. Each case starts from
+  // known generations so an unchanged pair is evidence, not two NULLs.
+  describe('callback credentials at the container idle timeout', () => {
+    const LIVE = { node: 'gen-live-node', workspace: 'gen-live-workspace' };
+    const generations = () =>
+      d1
+        .prepare(
+          `SELECT n.callback_generation AS node, w.callback_generation AS workspace
+             FROM workspaces w JOIN nodes n ON n.id = w.node_id WHERE w.id = ?`
+        )
+        .get(WORKSPACE_ID) as { node: string | null; workspace: string | null };
+    const sleepStatus = () =>
+      d1
+        .prepare(`SELECT sleep_status FROM session_snapshots WHERE chat_session_id = ?`)
+        .pluck()
+        .get(CHAT_SESSION_ID);
+    const accepted = async (scope: 'node' | 'workspace', generation: string | null) =>
+      assertCallbackCredentialGenerationCurrent(
+        env,
+        scope,
+        scope === 'node' ? NODE_ID : WORKSPACE_ID,
+        generation
+      ).then(
+        () => true,
+        (err: unknown) => {
+          if (err instanceof AppError && err.statusCode === 401) return false;
+          throw err;
+        }
+      );
+
+    beforeEach(() => {
+      d1.prepare(`UPDATE nodes SET callback_generation = ? WHERE id = ?`).run(LIVE.node, NODE_ID);
+      d1.prepare(`UPDATE workspaces SET callback_generation = ? WHERE id = ?`).run(
+        LIVE.workspace,
+        WORKSPACE_ID
+      );
+    });
+
+    it('keeps the running container credentials while a checkpoint is still being captured', async () => {
+      await prepareSessionSnapshot(drizzle(env.DATABASE, { schema }), env, {
+        workspaceId: WORKSPACE_ID,
+        nodeId: NODE_ID,
+        projectId: PROJECT_ID,
+        userId: USER_ID,
+        chatSessionId: CHAT_SESSION_ID,
+        agentSessionId: AGENT_SESSION_ID,
+        runtime: 'cf-container',
+      });
+      await sleepOnContainerIdleTimeout();
+      expect(vmAgent.running).toBe(true);
+      expect(runtimeRows().workspace).toEqual({ status: 'running' });
+      expect(generations()).toEqual(LIVE);
+      expect(await accepted('node', LIVE.node)).toBe(true);
+    });
+
+    it('keeps the running container credentials when the checkpoint is not durable', async () => {
+      const r2 = env.R2;
+      Object.assign(env, { R2: { ...r2, head: async () => null } });
+      await sleepOnContainerIdleTimeout();
+      expect(vmAgent.running).toBe(true);
+      expect(sleepStatus()).not.toBe('sleeping');
+      expect(generations()).toEqual(LIVE);
+      expect(await accepted('workspace', LIVE.workspace)).toBe(true);
+    });
+
+    // The grant and the retirement are one transaction: when the commit fails after the
+    // point of no return, neither applies, and the roll-forward retires them together.
+    it('retires nothing when the sleep commit fails, and retires both when it rolls forward', async () => {
+      // The commit itself fails (the grant writes `sleeping_at`), after teardown has begun.
+      d1.exec(`CREATE TRIGGER refuse_sleep_commit BEFORE UPDATE OF sleeping_at ON session_snapshots
+               WHEN NEW.sleeping_at IS NOT NULL
+               BEGIN SELECT RAISE(ABORT, 'injected D1 failure'); END`);
+      await sleepOnContainerIdleTimeout();
+      expect(sleepStatus()).toBe('stopping');
+      expect(generations()).toEqual(LIVE);
+
+      d1.exec('DROP TRIGGER refuse_sleep_commit');
+      const stats = await runSessionSleepLifecycleRepair(env, new Date(Date.now() + 60 * 60_000));
+      expect(stats.repaired).toBe(1);
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+      const asleep = generations();
+      expect(asleep.node).toEqual(expect.any(String));
+      expect(asleep.node).not.toBe(LIVE.node);
+      expect(asleep.workspace).not.toBe(LIVE.workspace);
+      expect(await accepted('node', LIVE.node)).toBe(false);
+      expect(await accepted('workspace', LIVE.workspace)).toBe(false);
+    });
+
+    // A wake whose commit failed leaves the snapshot's sleep markers in place, so the next idle
+    // timeout reaches the already-committed branch, where no grant runs. It must still retire
+    // what the wake minted.
+    it('retires the woken runtime credentials when the wake never committed', async () => {
+      await sleepOnContainerIdleTimeout();
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+
+      const database = env.DATABASE;
+      const prepare = database.prepare.bind(database);
+      let refusedCommits = 0;
+      Object.assign(database, {
+        prepare: (query: string) => {
+          if (query.includes('update "session_snapshots"') && query.includes('"restored_at" =')) {
+            refusedCommits += 1;
+            throw new Error('injected D1 failure');
+          }
+          return prepare(query);
+        },
+      });
+      try {
+        expect((await postWorkspaceAgentResume()).status).toBe(200);
+      } finally {
+        Object.assign(database, { prepare });
+      }
+      expect(refusedCommits).toBeGreaterThan(0);
+      expect(runtimeRows().node).toEqual({ status: 'running', health_status: 'healthy' });
+      expect(runtimeRows().snapshot).toEqual(SLEPT_ROWS.snapshot);
+      const woken = generations();
+      expect(woken.node).not.toBe(LIVE.node);
+      expect(await accepted('node', woken.node)).toBe(true);
+
+      await markVmAgentContainerActiveWorkEndedBestEffort(
+        env,
+        NODE_ID,
+        'session_snapshot_complete'
+      );
+      await sleepOnContainerIdleTimeout();
+      expect(vmAgent.running).toBe(false);
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+      const asleep = generations();
+      expect(asleep.node).toEqual(expect.any(String));
+      expect(asleep.node).not.toBe(woken.node);
+      expect(asleep.workspace).not.toBe(woken.workspace);
+      expect(await accepted('node', woken.node)).toBe(false);
+      expect(await accepted('workspace', woken.workspace)).toBe(false);
+    });
   });
 
   it('preserves snapshot and creates no session or MCP token if workspace hydration is refused', async () => {
@@ -984,7 +1240,8 @@ describe('Instant session wake after idle sleep', () => {
     expect(vmAgent.requests.filter((request) => request.path === `${AGENT_PATH}/restore`)).toEqual(
       []
     );
-    expect(kvValues.size).toBe(0);
+    // Only the chain's revocation marker remains; no token record does.
+    expect([...kvValues.keys()].filter((key) => key.startsWith('mcp:'))).toEqual([]);
     expect(vmAgent.running).toBe(false);
     expect(restorableGeneration()).toBe(generation);
     expect(runtimeRows().snapshot).toEqual(SLEPT_ROWS.snapshot);
@@ -1039,7 +1296,8 @@ describe('Instant session wake after idle sleep', () => {
     expect(vmAgent.creations).toHaveLength(1);
     const token = vmAgent.creations[0]!.mcpServers[0]!.token;
     expect(await validateMcpToken(env.KV, token, env)).toBeNull();
-    expect(kvValues.size).toBe(0);
+    // Only the chain's revocation marker remains; no token record does.
+    expect([...kvValues.keys()].filter((key) => key.startsWith('mcp:'))).toEqual([]);
     expect(vmAgent.requests.filter((request) => request.path === `${AGENT_PATH}/restore`)).toEqual(
       []
     );
@@ -1151,6 +1409,159 @@ describe('Instant session wake after idle sleep', () => {
       expect(vmAgent.running).toBe(false);
       expect(runtimeRows()).toEqual(SLEPT_ROWS);
       expect(episode()).toEqual({ sleep_status: 'sleeping', asleep: 1, outcome: null });
+    });
+  });
+
+  describe('when an important file does not fit in the checkpoint', () => {
+    const QUESTION = /^This chat is idle and SAM is about to put it to sleep\./;
+
+    beforeEach(async () => {
+      checkpoint = {
+        leftOut: [
+          {
+            path: '/workspaces/repo/model.bin',
+            reason: 'did not fit in the save',
+            sizeBytes: 300 * 1024 * 1024,
+            files: 1,
+            important: true,
+          },
+        ],
+      };
+      Object.assign(container, { renewActivityTimeout: vi.fn(async () => {}) });
+      await captureSnapshot();
+    });
+
+    it('asks the awake agent at the idle timeout, and sleeps at the next one', async () => {
+      await sleepOnContainerIdleTimeout();
+      expect(vmAgent.running).toBe(true);
+      expect(runtimeRows().workspace).toEqual({ status: 'running' });
+
+      await runDeliveryAlarm();
+      expect(vmAgent.prompts).toEqual([expect.stringMatching(QUESTION)]);
+      expect(vmAgent.starts).toBe(0);
+
+      // The agent does nothing about it, and its turn ends.
+      await captureSnapshot();
+      await markVmAgentContainerActiveWorkEndedBestEffort(
+        env,
+        NODE_ID,
+        'session_snapshot_complete'
+      );
+      await sleepOnContainerIdleTimeout();
+      expect(vmAgent.running).toBe(false);
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+      await runDeliveryAlarm();
+      expect(vmAgent.prompts).toHaveLength(1);
+    });
+
+    it('never wakes a chat to ask, and does not hold up the next message', async () => {
+      await sleepOnContainerIdleTimeout();
+      // The question is still queued when a person presses Sleep.
+      await sleepThroughSessionSleep();
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+
+      await runDeliveryAlarm();
+
+      expect(vmAgent.starts).toBe(0);
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+      expect(vmAgent.prompts).toEqual([]);
+      expect(wakeFailures()).toEqual({ markers: [], messages: [] });
+
+      await sendFollowUp('Pick up where you left off.');
+      expect(vmAgent.starts).toBe(1);
+      expect(vmAgent.prompts).toEqual(['Pick up where you left off.']);
+    });
+  });
+
+  describe('after a sleep that saved the repository but not the conversation', () => {
+    const COMMIT = 'a'.repeat(40);
+
+    beforeEach(async () => {
+      const db = drizzle(env.DATABASE, { schema });
+      const prepared = await prepareSessionSnapshot(db, env, {
+        workspaceId: WORKSPACE_ID,
+        nodeId: NODE_ID,
+        projectId: PROJECT_ID,
+        userId: USER_ID,
+        chatSessionId: CHAT_SESSION_ID,
+        agentSessionId: AGENT_SESSION_ID,
+        runtime: 'cf-container',
+      });
+      await env.R2.put(prepared.keys.wip, 'work');
+      await completeSessionSnapshot(db, env, {
+        workspaceId: WORKSPACE_ID,
+        chatSessionId: CHAT_SESSION_ID,
+        agentSessionId: AGENT_SESSION_ID,
+        runtime: 'cf-container',
+        baseCommit: COMMIT,
+        status: 'degraded',
+        degradation: 'home-skipped',
+        captureGeneration: prepared.generation,
+        artifactSha256: { wipSha256: HOME_SHA256 },
+        manifest: {
+          version: 1,
+          chatSessionId: CHAT_SESSION_ID,
+          workspaceId: WORKSPACE_ID,
+          status: 'degraded',
+          degradation: 'home-skipped',
+          baseCommit: COMMIT,
+          git: { branch: 'main', upstream: null, remote: null, detached: false },
+          skipped: [{ path: '~/.claude/projects/-w/a.jsonl', reason: 'snapshot budget exhausted' }],
+          artifacts: { wip: { sizeBytes: 4, sha256: HOME_SHA256 } },
+          createdAt: new Date().toISOString(),
+        },
+        artifactSizes: { wipBytes: 4 },
+      });
+      // Three complete saves have failed, so the next sweep ends the bounded episode.
+      d1.prepare(
+        `UPDATE session_snapshots SET sleep_status = 'failed', sleep_episode_failures = 3,
+                sleep_episode_started_at = ?, sleep_after = ? WHERE chat_session_id = ?`
+      ).run(new Date().toISOString(), new Date().toISOString(), CHAT_SESSION_ID);
+      await expect(
+        runSessionSleepFallback(env, {
+          workspaceId: WORKSPACE_ID,
+          userId: USER_ID,
+          chatSessionId: CHAT_SESSION_ID,
+          claimId: 'fallback-claim',
+          trigger: 'attempt_budget',
+          lastError: null,
+        })
+      ).resolves.toBe('slept');
+      expect(runtimeRows()).toEqual(SLEPT_ROWS);
+    });
+
+    it('restores the repository and starts a fresh agent that knows what is missing', async () => {
+      // The VM agent restored every saved file, but there is no agent session to resume.
+      vmAgent.restoreAnswer = {
+        status: 'degraded',
+        restoredParts: { home: true, repository: true },
+      };
+
+      await sendFollowUp('Pick up where you left off.');
+
+      expect(vmAgent.requests.filter(({ path }) => path === `${AGENT_PATH}/restore`)).toHaveLength(
+        1
+      );
+      expect(vmAgent.freshStarts).toHaveLength(1);
+      expect(vmAgent.freshStarts[0]?.initialPrompt).toContain(
+        `SAM restored commit ${COMMIT} on branch main with the uncommitted changes`
+      );
+      expect(vmAgent.prompts).toEqual(['Pick up where you left off.']);
+      expect(wakeFailures()).toEqual({ markers: [], messages: [] });
+      expect(runtimeRows()).toEqual(AWAKE_ROWS);
+    });
+
+    it('does not claim a restored repository when the restore lost it', async () => {
+      vmAgent.restoreAnswer = {
+        status: 'degraded',
+        restoredParts: { home: true, repository: false },
+      };
+
+      await sendFollowUp('Pick up where you left off.');
+
+      // An ordinary failed restore: it is tried again before anything starts fresh.
+      expect(vmAgent.requests.some(({ path }) => path === `${AGENT_PATH}/restore`)).toBe(true);
+      expect(vmAgent.freshStarts).toEqual([]);
     });
   });
 

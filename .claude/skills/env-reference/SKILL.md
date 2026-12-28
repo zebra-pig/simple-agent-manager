@@ -26,11 +26,9 @@ Uses `GH_*` prefix because GitHub Actions secret names cannot start with `GITHUB
 | Variable | `D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_PERCENT` | No (default: `50`; range: 0–100)                                                                                                                                                                                                                                                                                                                                        |
 | Variable | `D1_MIGRATION_READ_ATTEMPTS`                       | No (default: `3`; range: 1–5; verification reads only)                                                                                                                                                                                                                                                                                                                  |
 | Variable | `D1_MIGRATION_READ_RETRY_DELAY_MS`                 | No (default: `10000`; range: 0–60000)                                                                                                                                                                                                                                                                                                                                   |
-| Secret   | `CF_API_TOKEN`                                     | Yes (requires Account → SSL and Certificates → Edit for Origin CA; optional Account Analytics → Read for Admin Analytics and the Cloudflare cost snapshot)                                                                                                                                                                                                              |
+| Secret   | `CF_API_TOKEN`                                     | Yes (requires Account → Cloudflare One Connector: cloudflared → Edit for VM tunnels, the default transport; Account → SSL and Certificates → Edit for Origin CA on public-IP nodes; optional Account Analytics → Read for Admin Analytics and the Cloudflare cost snapshot)                                                                                             |
 | Secret   | `CF_ACCOUNT_ID`                                    | Yes                                                                                                                                                                                                                                                                                                                                                                     |
 | Secret   | `CF_ZONE_ID`                                       | Yes                                                                                                                                                                                                                                                                                                                                                                     |
-| Secret   | `DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN`          | No (falls back to `CF_API_TOKEN`)                                                                                                                                                                                                                                                                                                                                       |
-| Secret   | `DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID`         | No (falls back to `CF_ACCOUNT_ID`)                                                                                                                                                                                                                                                                                                                                      |
 | Secret   | `R2_ACCESS_KEY_ID`                                 | Yes                                                                                                                                                                                                                                                                                                                                                                     |
 | Secret   | `R2_SECRET_ACCESS_KEY`                             | Yes                                                                                                                                                                                                                                                                                                                                                                     |
 | Secret   | `PULUMI_CONFIG_PASSPHRASE`                         | Yes                                                                                                                                                                                                                                                                                                                                                                     |
@@ -525,10 +523,7 @@ by the read-only cron-liveness check.
 
 ### Devcontainer Cache
 
-- `DEVCONTAINER_CACHE_ENABLED` — Enables opportunistic devcontainer image caching
-- `DEVCONTAINER_CACHE_REGISTRY_HOST` — Managed registry host (default: `registry.cloudflare.com`)
-- `DEVCONTAINER_CACHE_REPOSITORY_PREFIX` — Prefix for generated cache repository names (default: empty, shipped: `sam-`; changing it orphans existing cache images)
-- `DEVCONTAINER_CACHE_CREDENTIAL_EXPIRATION_MINUTES` — TTL for short-lived registry credentials minted by the API
+- `DEVCONTAINER_CACHE_ENABLED` — `true` keeps built devcontainer images in the installation's R2 bucket so a fresh node can reuse them (code default: off; shipped: `true`; self-host sets `false`). The admin setting `devcontainerCache.enabled` wins over it. Size and link lifetime are admin settings: `devcontainerCache.maxArchiveMb`, `devcontainerCache.urlMinutes`. VM-agent tunables: `DEVCONTAINER_CACHE_DIR`, `DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT`, `DEVCONTAINER_CACHE_PUSH_TIMEOUT`, `DEVCONTAINER_CACHE_MIN_FREE_BYTES` (`packages/vm-agent/.env.example`)
 
 ### Google OAuth and GCP
 
@@ -662,7 +657,7 @@ by the read-only cron-liveness check.
 - `TASK_RUNNER_WORKSPACE_DISPATCH_TIMEOUT_MS` — Max wait for VM-agent workspace dispatch acknowledgement (default: 600000)
 - `TASK_RUNNER_WORKSPACE_DISPATCH_BASE_DELAY_MS` — Base delay for workspace dispatch retry backoff (default: 30000)
 - `TASK_RUNNER_WORKSPACE_DISPATCH_MAX_DELAY_MS` — Maximum delay for workspace dispatch retry backoff (default: 120000)
-- `TASK_RUNNER_WORKSPACE_READY_TIMEOUT_MS` — Max time from a workspace's build start (the VM agent taking the node's build slot) to its ready callback (default: 1800000). Time queued for the slot is governed by the `operations.workspaceBuildQueueTimeoutMinutes` admin setting
+- `TASK_RUNNER_WORKSPACE_READY_TIMEOUT_MS` — Max time from a workspace's build start (the VM agent taking the node's build slot, or starting a lightweight setup, which skips it) to its ready callback (default: 1800000). Time queued for the slot is governed by the `operations.workspaceBuildQueueTimeoutMinutes` admin setting
 - `TASK_RUNNER_WORKSPACE_READY_POLL_INTERVAL_MS` — D1 poll interval during the TaskRunner workspace-ready step (default: 30000)
 - `TASK_RUNNER_PROVISION_POLL_INTERVAL_MS` — TaskRunner provision status poll interval (default: 10000)
 - `TASK_RUNNER_PROVISION_TIMEOUT_MS` — Max time for TaskRunner node provisioning before permanent failure (default: 900000)
@@ -796,7 +791,7 @@ configurable.
 
 - `DEPLOY_PUBLISH_HEARTBEAT_INTERVAL` — VM publish-job heartbeat interval (default `1m`), independent of slow Docker build/save/upload progress. Each callback is bounded by `HTTP_CALLBACK_TIMEOUT`; API stall recovery starts only after a heartbeat has been recorded. Keep the API stall setting above interval plus callback/network grace. The API default deadline is `30m`, above the VM `DEPLOY_BUILD_PUBLISH_TIMEOUT` default `20m`; operators increasing the VM timeout must also raise the API deadline.
 
-- `WORKSPACE_BUILD_QUEUE_DEPTH` — Concurrent devcontainer build slots per workspace VM (default: `1`, supported range: `1` through `16`). Generated cloud-init passes this from the Worker env to newly provisioned VM Agent systemd services. Invalid values do not enable additional build slots and fall back to the default one-slot behavior.
+- `WORKSPACE_BUILD_QUEUE_DEPTH` — Concurrent devcontainer build slots per workspace VM (default: `1`, supported range: `1` through `16`). Only full-profile setups take a slot; lightweight setups skip it, and standalone agents never take it. Generated cloud-init passes this from the Worker env to newly provisioned VM Agent systemd services. Invalid values do not enable additional build slots and fall back to the default one-slot behavior.
 
 ### Physical Workspace Deletion and Image-transfer Scratch
 
@@ -821,6 +816,7 @@ Scratch variables are read by the VM agent process; malformed values disable its
 - `GIT_TOKEN_RETRY_DELAY` — initial exponential retry delay (default: `500ms`), capped by the total budget. Transport failures, interrupted bodies, HTTP 408/429/5xx retry; other 4xx and invalid responses fail immediately. Telemetry reports category/status/attempt counts without remote bodies or credential-bearing URLs.
 - `GIT_CREDENTIAL_TIMEOUT` — Go duration for credential-helper callbacks to the local VM agent, such as `30s` or `1750ms` (default: `30s`). Validation requires `GIT_TOKEN_ATTEMPT_TIMEOUT <= GIT_TOKEN_TIMEOUT < GIT_CREDENTIAL_TIMEOUT`, the attempt budget no greater than the shared 10s header deadline, and `GIT_TOKEN_RETRY_DELAY < GIT_TOKEN_TIMEOUT`. Inverted configurations fail startup with the relevant variable names; lower overrides must adjust all dependent budgets. Existing devcontainer helpers retain their rendered deadline until reinstalled/recreated; verify the installed script during rollout, not just the agent version.
 - `GIT_EXEC_TIMEOUT` — Timeout for git commands via docker exec (default: 30s)
+- `GH_CLI_INSTALL_TIMEOUT` — Go duration SAM waits for one background GitHub CLI install in a workspace container before recording it as failed; setup does not wait for the install. The install inside the container is stopped at the same deadline when the image has a usable `timeout` (`internal/bootstrap/github_cli.go`). Nonpositive or unparseable values use the default (default: `5m`; `internal/server/github_cli_install.go`)
 - `GIT_WORKTREE_TIMEOUT` — Timeout for git worktree create/remove (default: 30s)
 - `WORKTREE_CACHE_TTL` — Cache duration for parsed `git worktree list` results (default: 5s)
 - `MAX_WORKTREES_PER_WORKSPACE` — Max worktrees allowed per workspace (default: 5)
@@ -847,6 +843,16 @@ The agent renews each workspace callback token after a successful node heartbeat
 - `MCP_TOKEN_ROTATION_MAX_ATTEMPTS` — Attempts per SAM MCP token on transient failures (default: `3`, capped at `10`)
 - `MCP_TOKEN_ROTATION_RETRY_DELAY` — First backoff between exchange attempts, doubling per attempt (default: `1s`)
 - `MCP_TOKEN_ROTATION_BUDGET` — Total time the exchange pass may delay provisioning (default: `1m`)
+- `MCP_TOKEN_RENEWAL_TIMEOUT` — Timeout for one SAM MCP token renewal request, made after a successful heartbeat (default: `10s`)
+- `MCP_TOKEN_RENEWAL_RETRY_DELAY` — First delay before retrying a failed renewal; doubles per failure (default: `1m`)
+- `MCP_TOKEN_RENEWAL_MAX_RETRY_DELAY` — Longest delay between renewal checks or retries (default: `1h`)
+- `MCP_TOKEN_RENEWAL_SETTLING_WINDOW` — How long after the last harness background work or agent output a session still counts as busy, so a renewal restart waits; agents on the local SAM tools address (rented VMs) are never restarted for renewal (default: `5m`)
+- `SAM_TOOLS_PROXY_ENABLED` — Give devcontainer agents (rented VMs) a local SAM tools address with no token; the VM agent adds the chat's token and forwards. `false` restores the direct configuration (default: `true`)
+- `SAM_TOOLS_PROXY_RESPONSE_HEADER_TIMEOUT` — How long the SAM tools proxy waits for the control plane's response headers; streamed bodies are not limited (default: `10m`)
+- `SAM_TOOLS_PROXY_READ_HEADER_TIMEOUT` — How long the SAM tools proxy waits for an agent's request headers (default: `30s`)
+- `SAM_TOOLS_PROXY_MAX_IDLE_CONNS_PER_HOST` — Idle connections the SAM tools proxy keeps open to the control plane (default: `16`)
+- `SAM_TOOLS_PROXY_INSPECT_TIMEOUT` — How long an agent start may spend finding the devcontainer's network namespace and confirming it after the listener opened (default: `15s`)
+- `SAM_TOOLS_PROXY_IDLE_TIMEOUT` — How long the SAM tools proxy keeps an agent's idle keep-alive connection open; requests in flight are not limited (default: `2m`)
 - `MSG_AUTH_RENEWAL_WAIT` — How long chat-message delivery may stay paused on a rejected (401) workspace token before the pause is reported as an error (default: `15m`). Held messages are kept either way.
 
 ### File Operations

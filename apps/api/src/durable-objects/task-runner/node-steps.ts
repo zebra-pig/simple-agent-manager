@@ -16,13 +16,20 @@ import {
   type CapacityAwareNodePlacementRow,
   capacityPoolNoCandidatesError,
   hasNoCapacityPoolCandidates,
+  needsRegisteredMachine,
   resolveReusableNodeCapacitySnapshot,
 } from '../../services/placement-resolver';
 import { filterReusableNodesByCurrentAuthority } from '../../services/reusable-node-authority';
 import { trustedWorkspaceNodeCapacityColumnsSql } from '../../services/workspace-admission-sql';
 import { shouldProvisionSpreadNode } from './capacity-pool-node-limit';
+import { isMachineUpdating, noAvailableMachineError } from './machine-pool-error';
 import {
-  findNodeWithCapacity,
+  findMachineWithFiles,
+  findUsableRunningNode,
+  machineAnswers,
+  waitForMachineUpdate,
+} from './machine-selection';
+import {
   getTaskReservation,
   hasReusableNodeReservationCapacity,
   nodeSatisfiesTaskResources,
@@ -211,7 +218,11 @@ export async function handleNodeSelection(
     }
 
     // Verify the VM agent is actually reachable before reusing
-    if (await verifyNodeAgentHealthy(node.id, rc)) {
+    const answers =
+      capacityPlacementSnapshot?.nodeClass === 'user-owned'
+        ? await machineAnswers(node.id, rc)
+        : await verifyNodeAgentHealthy(node.id, rc);
+    if (answers) {
       // An explicit pin has no alternative node, so it carries no backlog guard.
       adoptReusableNodeSelection(state, { nodeId: node.id, capacityPlacementSnapshot });
       await persistPlacementDiagnostics(state, rc, { queue: {} });
@@ -223,6 +234,36 @@ export async function handleNodeSelection(
       nodeId: node.id,
     });
     throw Object.assign(new Error('Specified node is not reachable'), { permanent: true });
+  }
+
+  // Only a registered machine can take this run: use one that can do so now, or fail with the
+  // reason. No cloud VM is rented and no other runtime is tried. The one thing worth waiting for is a
+  // machine that is on and updating itself, as each one does after an update of SAM.
+  if (selection && needsRegisteredMachine(selection)) {
+    const { node: machine, silentMachine } = await findUsableRunningNode(state, rc);
+    if (machine) {
+      adoptReusableNodeSelection(state, machine);
+      await persistPlacementDiagnostics(state, rc, { queue: {} });
+      await rc.advanceToStep(state, 'workspace_creation');
+      return;
+    }
+    await persistPlacementDiagnostics(state, rc);
+    // Once it waits, it looks until the time is over: a machine that restarts with its new version
+    // is away for a moment, and then no look shows that it was updating.
+    const waits = isMachineUpdating(state) || state.machineUpdateWaitStartedAt !== undefined;
+    if (waits && (await waitForMachineUpdate(state, rc))) return;
+    // With a cloud account in the pool, the missing offering is the thing to fix.
+    throw selection.hasCloudAccount && !isMachineUpdating(state)
+      ? capacityPoolNoCandidatesError(selection)
+      : noAvailableMachineError(state, silentMachine);
+  }
+
+  const machineWithFiles = await findMachineWithFiles(state, rc);
+  if (machineWithFiles) {
+    adoptReusableNodeSelection(state, machineWithFiles);
+    await persistPlacementDiagnostics(state, rc, { queue: {} });
+    await rc.advanceToStep(state, 'workspace_creation');
+    return;
   }
 
   // Spread deliberately grows the selected pool until its explicit limit. Once
@@ -252,9 +293,10 @@ export async function handleNodeSelection(
   }
 
   // Try existing running nodes with capacity. A node busy building another workspace is
-  // still a candidate: this start queues behind its build slot, and ranking prefers the
+  // still a candidate: a full start queues behind its build slot (a lightweight start skips
+  // it), and ranking prefers the
   // shortest queue. Nothing here provisions because a build queue is long.
-  const existingNode = await findNodeWithCapacity(state, rc);
+  const { node: existingNode } = await findUsableRunningNode(state, rc);
   if (existingNode) {
     if (await verifyNodeAgentHealthy(existingNode.nodeId, rc)) {
       adoptReusableNodeSelection(state, existingNode);

@@ -10,8 +10,10 @@ import { log } from '../../lib/logger';
 import { getUserId } from '../../middleware/auth';
 import { errors } from '../../middleware/error';
 import { requireNodeOwnership } from '../../middleware/node-auth';
+import { pruneEmptyMachinePool } from '../../services/capacity-pool-machines';
 import { collectEnvironmentRouteHostnames } from '../../services/deployment-routing';
 import { cleanupAppRouteDNSRecords } from '../../services/dns';
+import { endOpenToolUpdates } from '../../services/machine-tool-updates';
 import { finalizeDeletion as finalizeNodeLifecycleDeletion } from '../../services/node-lifecycle';
 import type { DeleteNodeResourcesResult } from '../../services/node-resource-deletion';
 import {
@@ -134,9 +136,13 @@ async function removeDeletedNodeRecords(input: {
           workspaceHasNoSnapshotContext()
         )
       );
-    await input.db
+    await endOpenToolUpdates(input.env, input.nodeId);
+    // The pool it is in now: its owner may have moved it since this removal began.
+    const [removed] = await input.db
       .delete(schema.nodes)
-      .where(and(eq(schema.nodes.id, input.nodeId), eq(schema.nodes.userId, input.userId)));
+      .where(and(eq(schema.nodes.id, input.nodeId), eq(schema.nodes.userId, input.userId)))
+      .returning({ poolId: schema.nodes.capacityPoolId });
+    await pruneEmptyMachinePool(input.env, removed?.poolId ?? null);
     return;
   }
   await removeManagedNodeRecords(input.db, input.nodeId, input.userId, input.cleanup);

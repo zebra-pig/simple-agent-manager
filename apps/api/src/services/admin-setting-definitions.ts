@@ -12,15 +12,18 @@ import type { Env } from '../env';
 import type { AppRouteDnsSettingName } from './admin-settings-app-route-dns-definitions';
 import type { ApprovedCommandSettingName } from './admin-settings-approved-commands-definitions';
 import type { DeploymentNodeExistenceSettingName } from './admin-settings-deployment-node-existence-definitions';
+import type { DevcontainerCacheSettingName } from './admin-settings-devcontainer-cache-definitions';
 import { type GcpCatalogSettingName } from './admin-settings-gcp-catalog-definitions';
 import { type InfomaniakSettingName } from './admin-settings-infomaniak-definitions';
 import { type InstructionBudgetSettingName } from './admin-settings-instructions-definitions';
 import type { LibrarySettingName } from './admin-settings-library-definitions';
+import type { MachineSettingName } from './admin-settings-machine-definitions';
 import type { NodeTunnelSettingName } from './admin-settings-node-tunnel-definitions';
 import type { OrchestratorSettingName } from './admin-settings-orchestrator-definitions';
 import { type OutboundSettingName } from './admin-settings-outbound-definitions';
 import type { SessionSnapshotSettingName } from './admin-settings-session-snapshot-definitions';
 import type { StallWatchSettingName } from './admin-settings-stall-watch-definitions';
+import type { TaskRunnerPlacementSettingName } from './admin-settings-task-runner-placement-definitions';
 import type { TwoFactorSettingName } from './admin-settings-two-factor-definitions';
 import { type AgentEmailSettingName } from './agent-email/setting-definitions';
 import { type AgentModelSettingKey } from './agent-models/settings-definition';
@@ -83,11 +86,14 @@ export type AdminSettingName =
   | AgentEmailSettingName
   | FleetOpsSettingName
   | NodeTunnelSettingName
+  | MachineSettingName
   | SessionSnapshotSettingName
+  | DevcontainerCacheSettingName
   | AppRouteDnsSettingName
   | DeploymentNodeExistenceSettingName
   | OrchestratorSettingName
   | StallWatchSettingName
+  | TaskRunnerPlacementSettingName
   | GcpCatalogSettingName
   | InfomaniakSettingName
   | InstructionBudgetSettingName
@@ -134,6 +140,10 @@ export type AdminSettingName =
   | 'operations.runtimeCeilingRecentWorkWindowMinutes'
   | 'operations.runtimeCeilingActiveWorkMaxHours'
   | 'operations.vmProvisioningConcurrency'
+  | 'operations.mcpTokenExchangeReplayWindowSeconds'
+  | 'operations.mcpTokenRenewalLeadSeconds'
+  | 'operations.mcpTokenRenewalLimitPerHour'
+  | 'operations.mcpTokenRenewalMinAgeSeconds'
   | 'operations.sessionStaleTurnNoWorkMinutes'
   | 'operations.projectDataArchiveMinStorageUsagePercent'
   | 'operations.projectDataArchiveStorageTelemetryMaxAgeHours'

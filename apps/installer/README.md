@@ -13,6 +13,8 @@ Public user instructions: [Installer guide](https://www.simple-agent-manager.org
 Requires Git, Node 22.23.4+ (or 24+), pnpm 9.15.9, a Cloudflare account with Workers Paid (SQLite Durable Objects), and an API token with three account permissions: Workers Scripts Edit, Account Settings Read and OAuth Client Edit (Cloudflare's API catalog calls Edit "Write", which is the name error messages also give). Serving the installer on your own domain (`BASE_DOMAIN`) also needs the zone permissions for Workers Custom Domains and Workers Routes. An already configured Worker with both OAuth secret bindings and unchanged scopes can redeploy without OAuth client-management access.
 
 ```sh
+git clone --single-branch https://github.com/raphaeltm/simple-agent-manager.git   # main only: 75 MB instead of 1.6 GB
+cd simple-agent-manager
 git checkout <full commit ID>   # one fixed upstream commit, never a branch; the public guide shows the current one
 pnpm install --frozen-lockfile
 # Supply credentials through your shell's secret manager; do not commit them.
@@ -104,6 +106,8 @@ Builds reuse verified outputs (`scripts/deploy/installer-build-cache.mjs`). The 
 - The approved source bundle is shared across installations of the same account and domain. Its manifest only locates bytes: the restore checks the bundle's size and SHA-256, then accepts only a repository whose approved commit hash yields the expected tree and that carries no extra refs.
 
 Every hit is also checked against its recorded size and SHA-256 before use. A miss, a storage error, an invalid MAC, a mismatch or a modified input tree builds normally instead, so the cache can only save time, never fail an install. Storage credentials exist on disk only for the duration of one request.
+
+Container images have a reuse step of their own (`scripts/deploy/installer-engine-container-images.ts`). It uses an image again, or adds new SAM binaries to it, only while the package versions the image installs are current. Deploys requested in staging mode have one exception: they may ignore newer packages for less than 24 hours after the image's last full build started (`scripts/deploy/container-image-staging.ts`). The engine turns it on from `stagingMode` in the job's config and nothing else does. The job's timings then show `staging-recent-image` or `staging-recent-base` with the image's age.
 
 ### Prebuilt artifacts
 

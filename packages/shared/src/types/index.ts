@@ -326,6 +326,7 @@ export type {
   GitPushResult,
   ListTaskEventsResponse,
   ListTasksResponse,
+  ListTaskSummariesResponse,
   RequestAttachmentUploadRequest,
   RequestAttachmentUploadResponse,
   RunTaskRequest,
@@ -343,6 +344,7 @@ export type {
   TaskSortOrder,
   TaskStatus,
   TaskStatusEvent,
+  TaskSummary,
   TaskTerminalStatus,
   TaskTerminalTransitionEvent,
   TaskTriggerExecutionInfo,
@@ -489,6 +491,24 @@ export {
 
 // Activity
 export type { ActivityActorType, ActivityEvent, ActivityEventType } from './activity';
+
+// Machines
+export type {
+  Machine,
+  MachineJoinCode,
+  MachineLock,
+  MachineLockAnswer,
+  MachinePool,
+  MachineSignature,
+  MachinesResponse,
+  MachineTool,
+  MachineToolUpdate,
+  MachineToolUpdateStatus,
+  RequestMachineToolUpdate,
+  UpdatableMachineTool,
+  UpdateMachineRequest,
+} from './machine';
+export { UPDATABLE_MACHINE_TOOLS } from './machine';
 
 // Notification
 export type {
@@ -1242,6 +1262,7 @@ export type {
 export {
   buildSamNotice,
   CHAT_CONTEXT_SUMMARY_SOURCE,
+  CHAT_ENDED_SOURCE,
   parseSamNotice,
   SAM_NOTICE_LIMITS,
   SAM_NOTICE_METADATA_KEY,

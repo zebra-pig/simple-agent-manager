@@ -68,10 +68,16 @@ const defaultEvents = [
 
 describe('FailureCard', () => {
   it('shows the Instant bootstrap reason in the collapsed task failure summary', () => {
-    renderWithQuery(<FailureCard projectId="proj-1" taskEmbed={makeTaskEmbed({
-      errorMessage: 'Instant container bootstrap failed: baked_artifact_missing (vm-agent is not executable or version metadata is unreadable). Retry after the update completes.',
-      executionStep: null,
-    })} />);
+    renderWithQuery(
+      <FailureCard
+        projectId="proj-1"
+        taskEmbed={makeTaskEmbed({
+          errorMessage:
+            'Instant container bootstrap failed: baked_artifact_missing (vm-agent is not executable or version metadata is unreadable). Retry after the update completes.',
+          executionStep: null,
+        })}
+      />
+    );
     expect(screen.getByText('Instant startup failed')).toBeInTheDocument();
     expect(screen.getByText(/startup files \(baked_artifact_missing\)/)).toBeInTheDocument();
     expect(screen.queryByText(/could not automatically classify/)).not.toBeInTheDocument();
@@ -178,6 +184,28 @@ describe('FailureCard', () => {
     );
 
     expect(screen.getByText('Cloud capacity')).toBeInTheDocument();
+  });
+
+  it('says why a machine of your own did not take the chat, once and in plain words', async () => {
+    const errorMessage =
+      'The machine in your compute pool did not answer. Check that it is on and connected, then try again.';
+    renderWithQuery(
+      <FailureCard
+        projectId="proj-1"
+        taskEmbed={makeTaskEmbed({ errorMessage, executionStep: 'node_selection' })}
+        recoverable={false}
+        isSessionCreator
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Your machine is not available/i }));
+
+    expect(await screen.findByRole('link', { name: 'Open your machines' })).toHaveAttribute(
+      'href',
+      '/nodes'
+    );
+    expect(screen.getAllByText(errorMessage)).toHaveLength(1);
+    expect(screen.queryByText('node selection')).not.toBeInTheDocument();
+    expect(screen.queryByText('Next step')).not.toBeInTheDocument();
   });
 
   it('renders classification for cancelled tasks', () => {

@@ -18,7 +18,21 @@ type Config struct {
 
 	// Control plane settings
 	ControlPlaneURL string
-	JWKSEndpoint    string
+	// NodeControlPlaneURL receives the calls that present the node's own callback token
+	// (ready, heartbeats, errors, workspace token renewal). It is ControlPlaneURL except in a
+	// workspace slot on a registered machine, where it is the machine supervisor's broker:
+	// the slot then never holds the node token (internal/machine/broker.go).
+	NodeControlPlaneURL string
+	// ResumeSessionsOnStart keeps what a chat needs on disk and resumes it when the agent starts.
+	// Set where a workspace's disk outlives its agent: a slot on someone's own machine.
+	ResumeSessionsOnStart bool
+	// WorkspaceFilesKept is set when this workspace took over the files of the chat's last one. They
+	// are newer and more complete than the backup, so a wake must not unpack that over them.
+	WorkspaceFilesKept bool
+	JWKSEndpoint       string
+	// GitCredentialHelperPath is where standalone mode installs its git credential helper.
+	// Several slots share one machine, so each has its own.
+	GitCredentialHelperPath string
 
 	// JWT settings
 	JWTAudience string
@@ -34,6 +48,9 @@ type Config struct {
 	NodeID                              string
 	WorkspaceID                         string
 	CallbackToken                       string
+	CallbackTokenFile                   string
+	NodeCallbackRepairBodyBytes         int
+	NodeCallbackRepairMinInterval       time.Duration
 	BootstrapToken                      string
 	Repository                          string
 	Branch                              string
@@ -57,7 +74,8 @@ type Config struct {
 	JWKSFetchTimeout          time.Duration // Timeout for startup JWKS fetches (env: JWKS_FETCH_TIMEOUT, default: 10s)
 
 	// StandaloneCloneFilter is the resolved git partial-clone filter for
-	// standalone (container) workspace clones. Empty means "full clone".
+	// workspace clones; VM workspaces use it only for the hosts in
+	// gitrepo.CloneFilterSpeedsUp. Empty means "full clone".
 	// See DefaultStandaloneCloneFilter and env STANDALONE_CLONE_FILTER.
 	StandaloneCloneFilter string
 
@@ -68,12 +86,15 @@ type Config struct {
 	SessionSnapshotOperationTimeout            time.Duration // Overall background/final snapshot deadline (env: SESSION_SNAPSHOT_OPERATION_TIMEOUT, default: 15m)
 	SessionSnapshotProgressReportInterval      time.Duration // Min interval between snapshot progress callbacks (env: SESSION_SNAPSHOT_PROGRESS_REPORT_INTERVAL, default: 15s)
 	SessionSnapshotProgressReportTimeout       time.Duration // Timeout for each snapshot progress callback (env: SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT, default: 5s)
-	SessionSnapshotUploadResponseHeaderTimeout time.Duration // Wait for response headers after a snapshot artifact PUT body (env: SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT, default: 2m)
+	SessionSnapshotUploadResponseHeaderTimeout time.Duration // Wait for response headers after a snapshot artifact PUT body or a devcontainer image transfer (env: SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT, default: 2m)
 	CookieName                                 string
 	CookieSecure                               bool
 
 	// Node health reporter interval
-	HeartbeatInterval time.Duration
+	HeartbeatInterval     time.Duration
+	NodeCallbackRetryMax  time.Duration
+	NodeReadyRetryInitial time.Duration
+	NodeReadyMaxAttempts  int
 
 	// HTTP server timeouts
 	HTTPReadTimeout     time.Duration
@@ -87,6 +108,7 @@ type Config struct {
 
 	// ACP settings - configurable per constitution principle XI
 	CodexRuntimeInstallTimeout        time.Duration // CODEX_RUNTIME_INSTALL_TIMEOUT, default 5m
+	GitHubCLIInstallTimeout           time.Duration // GH_CLI_INSTALL_TIMEOUT, default 5m: one background GitHub CLI install attempt
 	CodexRuntimeInstallKillGrace      time.Duration // CODEX_RUNTIME_INSTALL_KILL_GRACE, default 5s
 	ACPInitTimeoutMs                  int           // Fallback timeout for all ACP init phases (default: 30000ms)
 	ACPInitializeTimeoutMs            int           // Per-phase timeout for Initialize RPC; 0 = use ACPInitTimeoutMs (default: 0)
@@ -156,17 +178,17 @@ type Config struct {
 	DevcontainerBuildTimeout time.Duration // Max time for a single devcontainer up call (env: DEVCONTAINER_BUILD_TIMEOUT, default: 15m)
 
 	// WorkspaceBuildQueueDepth limits concurrent devcontainer builds on this VM.
+	// Lightweight setups build no image and do not take a slot.
 	// Configurable per constitution principle XI.
 	WorkspaceBuildQueueDepth int // Concurrent build slots (env: WORKSPACE_BUILD_QUEUE_DEPTH, default: 1)
 
-	// Devcontainer cache settings — opportunistic image caching via container registry.
+	// Devcontainer cache settings — built devcontainer images kept in the control plane's R2 bucket.
 	// Configurable per constitution principle XI.
-	DevcontainerCacheEnabled     bool          // Enable devcontainer image caching (env: DEVCONTAINER_CACHE_ENABLED, default: false)
-	DevcontainerCacheRegistry    string        // Container registry for cache images (env: DEVCONTAINER_CACHE_REGISTRY, default: ghcr.io)
-	DevcontainerCacheUsername    string        // Optional registry username (env: DEVCONTAINER_CACHE_USERNAME)
-	DevcontainerCachePassword    string        // Optional registry password/token (env: DEVCONTAINER_CACHE_PASSWORD)
-	DevcontainerCacheRef         string        // Optional full cache image ref (env: DEVCONTAINER_CACHE_REF)
-	DevcontainerCachePushTimeout time.Duration // Timeout for best-effort cache image push (env: DEVCONTAINER_CACHE_PUSH_TIMEOUT, default: 10m)
+	DevcontainerCacheEnabled         bool          // Reuse built devcontainer images (env: DEVCONTAINER_CACHE_ENABLED, default: false)
+	DevcontainerCacheDir             string        // Scratch directory for image archives (env: DEVCONTAINER_CACHE_DIR, default: /var/lib/vm-agent/devcontainer-cache)
+	DevcontainerCacheDownloadTimeout time.Duration // Max time to fetch a stored image before building without it (env: DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT, default: 3m)
+	DevcontainerCachePushTimeout     time.Duration // Max time to export and store an image in the background (env: DEVCONTAINER_CACHE_PUSH_TIMEOUT, default: 10m)
+	DevcontainerCacheMinFreeBytes    int64         // Disk space the cache leaves free (env: DEVCONTAINER_CACHE_MIN_FREE_BYTES, default: 2 GiB)
 
 	// Cloud provider — used for provider-specific optimizations (apt mirrors, etc.)
 	Provider string // Cloud provider name (env: PROVIDER, e.g. "hetzner", "scaleway", "gcp")
@@ -201,6 +223,7 @@ type Config struct {
 	ResourceHistorySampleInterval    time.Duration        // Retained per-workspace resource sampling cadence (env: RESOURCE_HISTORY_SAMPLE_INTERVAL, default: 5s)
 	ResourceHistoryChunkInterval     time.Duration        // Retained resource chunk duration (env: RESOURCE_HISTORY_CHUNK_INTERVAL, default: 15m)
 	ResourceHistorySpoolDir          string               // Node-local retry spool directory (env: RESOURCE_HISTORY_SPOOL_DIR)
+	ResourceUsageURL                 string               // Where a workspace on a person's own machine asks what it uses; empty elsewhere (env: RESOURCE_USAGE_URL)
 	ResourceHistorySpoolMaxBytes     int64                // Node-local retry spool size (env: RESOURCE_HISTORY_SPOOL_MAX_BYTES, default: 20MiB)
 	ResourceHistoryUploadTimeout     time.Duration        // Upload request timeout (env: RESOURCE_HISTORY_UPLOAD_TIMEOUT, default: 10s)
 	ResourceHistoryMaxSamples        int                  // Max samples per chunk (env: RESOURCE_HISTORY_MAX_SAMPLES, default: 4096)
@@ -251,6 +274,18 @@ type Config struct {
 	McpTokenRotationMaxAttempts int
 	McpTokenRotationRetryDelay  time.Duration
 	McpTokenRotationBudget      time.Duration
+	// SAM MCP token renewal before the hard lifetime (mcp_token_renewal.go).
+	McpTokenRenewalTimeout        time.Duration
+	McpTokenRenewalRetryDelay     time.Duration
+	McpTokenRenewalMaxRetryDelay  time.Duration
+	McpTokenRenewalSettlingWindow time.Duration
+	// Local SAM tools proxy (sam_tools_proxy.go).
+	SamToolsProxyEnabled               bool
+	SamToolsProxyResponseHeaderTimeout time.Duration
+	SamToolsProxyReadHeaderTimeout     time.Duration
+	SamToolsProxyMaxIdleConnsPerHost   int
+	SamToolsProxyInspectTimeout        time.Duration
+	SamToolsProxyIdleTimeout           time.Duration
 
 	// Error reporting settings - configurable per constitution principle XI
 	ErrorReportFlushInterval  time.Duration // Background flush interval (default: 30s)

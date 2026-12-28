@@ -408,14 +408,14 @@ sleep, including a repeat after sleep has completed, returns `200` with `status:
 The chat route translates expected outcomes in `registerChatSessionControlRoutes`
 (`apps/api/src/routes/chat-session-controls.ts`):
 
-| Status                    | Condition                                                      | Message                                                                                                        |
-| ------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `409 CONFLICT`            | Another sleep owns the claim                                   | Sleep is already in progress. Wait a moment and try again.                                                     |
-| `409 CONFLICT`            | No resumable agent session                                     | This workspace has no agent session to save. Start an agent before trying to sleep.                            |
-| `409 CONFLICT`            | Snapshot acceptance or progress window elapsed                 | The workspace snapshot is still being saved. Wait a moment and try again.                                      |
-| `409 CONFLICT`            | Hibernate acknowledgement timed out                            | The workspace took too long to acknowledge sleep. It may still be saving; wait a moment and try again.         |
-| `409 CONFLICT`            | Final snapshot incomplete                                      | Sleep could not save a complete snapshot. The required sleep will retry automatically; try again shortly.      |
-| `422 SNAPSHOT_SIZE_LIMIT` | Manifest reports a file threshold or total size budget refusal | Sleep could not save all files because the snapshot size limit was exceeded. Reduce large files and try again. |
+| Status                    | Condition                                                 | Message                                                                                                        |
+| ------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `409 CONFLICT`            | Another sleep owns the claim                              | Sleep is already in progress. Wait a moment and try again.                                                     |
+| `409 CONFLICT`            | No resumable agent session                                | This workspace has no agent session to save. Start an agent before trying to sleep.                            |
+| `409 CONFLICT`            | Snapshot acceptance or progress window elapsed            | The workspace snapshot is still being saved. Wait a moment and try again.                                      |
+| `409 CONFLICT`            | Hibernate acknowledgement timed out                       | The workspace took too long to acknowledge sleep. It may still be saving; wait a moment and try again.         |
+| `409 CONFLICT`            | Final snapshot incomplete                                 | Sleep could not save a complete snapshot. The required sleep will retry automatically; try again shortly.      |
+| `422 SNAPSHOT_SIZE_LIMIT` | Session state or repository changes exceed the size limit | Sleep could not save all files because the snapshot size limit was exceeded. Reduce large files and try again. |
 
 These responses retain the existing required-sleep retries and eventual compute release;
 a refusal does not cancel the required sleep or promise that files were saved. The web chat
@@ -505,7 +505,7 @@ Each context groups linked resources into capped lists with `items`, `total`, `t
 
 ## Resource history
 
-Retained CPU, memory, I/O, and out-of-memory observations for VM-backed workspaces. Requires project access. See [Session Resource History](/docs/guides/session-resources/) for how to read the values.
+Retained CPU, memory, I/O, and out-of-memory observations for VM-backed workspaces and chats on people's own machines. Requires project access. See [Session Resource History](/docs/guides/session-resources/) for how to read the values.
 
 | Method | Endpoint                                                     | Purpose                            |
 | ------ | ------------------------------------------------------------ | ---------------------------------- |
@@ -515,7 +515,7 @@ Retained CPU, memory, I/O, and out-of-memory observations for VM-backed workspac
 
 All three return `{ summary, chunks }`, where `summary` carries the session's peaks, sample and gap counts, I/O totals, OOM count, and nullable `agentProfileId`, `skillId`, and `agentType` attribution. SAM resolves those attribution fields from server-owned records scoped to the same project and workspace; upload values cannot override them. `memoryWorkingSetMeanBytes` and `memoryWorkingSetPeakBytes` exclude reclaimable inactive file cache and are the sizing figures; they are `null` for history uploaded by older VM agents. `memoryMeanBytes`, `memoryPeakBytes`, and `memoryKernelPeakBytes` remain cache-inclusive for comparison. `chunks` is the index of retained time slices, newest first and capped at `WORKSPACE_RESOURCE_LIST_LIMIT` (24) with no cursor or offset — `?chunkId=` still resolves a chunk outside that window, but nothing enumerates the older IDs. Add `?chunkId=` to include a `detail` object with that chunk's samples and tool-correlation spans, downsampled to `WORKSPACE_RESOURCE_DETAIL_MAX_POINTS` (720) with spikes preserved. Each sample can include `memoryWorkingSetBytes`; when it is absent, that sample's working set is unknown rather than zero. Each `detail.toolSpans` entry may include an ACP `kind` and metadata-provided `toolName`; either can be absent in history from older VM agents. Tool names are capped by `WORKSPACE_RESOURCE_TOOL_NAME_MAX_BYTES` (256 by default).
 
-Samples are workspace-cgroup observations, not per-process attribution. Stored payloads deliberately exclude prompts, tool-call titles, commands, tool inputs and arguments, tool output, file paths, environment values, and secrets; tool-call IDs are hashed. A tool name identifies the tool implementation, such as `Bash`, without exposing what it ran. Instant (Cloudflare Container) sessions have no resource history: the response is `200` with `summary: null` and an empty `chunks` array.
+Samples cover a whole workspace (its cgroup, or all processes of the chat on a person's own Mac), not single processes. A Mac reports no disk I/O and no out-of-memory kills: those fields are `0` there, which means unknown. Stored payloads deliberately exclude prompts, tool-call titles, commands, tool inputs and arguments, tool output, file paths, environment values, and secrets; tool-call IDs are hashed. A tool name identifies the tool implementation, such as `Bash`, without exposing what it ran. Instant (Cloudflare Container) sessions have no resource history: the response is `200` with `summary: null` and an empty `chunks` array.
 
 ### Session timeline
 
@@ -832,6 +832,19 @@ raise the limit in Infrastructure, then retry. A rejected request does not creat
 a node or schedule provisioning (`apps/api/src/services/nodes.ts:createNodeRecord`,
 `apps/api/src/routes/nodes.ts`, `apps/api/src/middleware/app-error-handler.ts:handleAppError`).
 
+### Machines you add yourself
+
+A Linux machine or a Mac you already have can join one of your compute pools (`apps/api/src/routes/machines.ts`). The app does the same under **Infrastructure**: see [Your Own Machines](/docs/guides/own-machines/).
+
+- `POST /api/machines` with `{ "name": "...", "pool": { "scope": "user" } }`, or `{ "scope": "project", "projectId": "..." }` as a project owner or admin, returns `201` with a one-time `code`, its `expiresAt`, and the `command` to run on the machine. If the pool does not exist yet, it is created when the machine joins. Returns `403` when an administrator turned machines off, `409` at the machine limit, and `429` when one person asks for codes too fast. An agent sign-in session gets `403`: the machine would stay joined after the session ends.
+- `GET /api/machines` returns `{ machines, poolProjects, registrationEnabled, maxMachines, toolUpdates }`: your machines and your unused codes, the projects whose pool you may add to, and what the administrator allows. An entry's `nodeId` is the machine, and `null` until the code is used.
+- `PATCH /api/machines/:nodeId` with `{ "name": "..." }`, `{ "pool": { ... } }` or both renames a machine or moves it to another pool. Moving needs the same rights as adding. Open chats keep running, and new ones follow the new pool. Returns `404` for a machine that is not yours, and `409` when the machine or its pool changed at the same moment.
+- `POST /api/machines/:nodeId/tool-updates` with `{ "tool": "docker" }` asks the machine to update Docker and returns `202` with the update's `id`. It works only in the app: it needs the app's own origin and a second factor used in the last two minutes by default, one for each update. `403` has the error `SECOND_FACTOR_SETUP_REQUIRED` when the account has no second factor, `SECOND_FACTOR_STEP_UP_REQUIRED` when it was used too long ago or for another update, and `SECOND_FACTOR_TOO_NEW` when a method or the recovery codes changed in the last 24 hours, or longer if the administrator set that. An agent sign-in session gets `403`, and so does everyone while an administrator has updates turned off. Returns `429` when one person asks too often. Returns `404` for a machine that is not yours, and `409` when the machine cannot update this tool or another update waits or runs there. In `GET /api/machines`, a machine's `tools` are the versions it reported and `toolUpdate` is its last update; the answer's `toolUpdates` says whether you can ask for one (`enabled`, `secondFactor`, `waitHours`, and `waitUntil` while a change of your second factor is too recent). A machine with a [lock](/docs/guides/own-machines/#lock-updates-with-a-passkey-that-the-machine-checks) also needs `signature`, made by one of its passkeys: without it, or while the machine cannot read its lock, the answer is `409`, and with a wrong one the machine refuses the update (`problem: "locked"`). A machine's `lock` in `GET /api/machines` is what the machine last said about it, or `null`. `lockSetupHash` is set while a machine waits for a new passkey, and `null` as soon as one was sent, the code ran out, or an administrator turned updates off. So `null` does not mean that the machine took the passkey: `lock.passkeys` says that.
+- `POST /api/machines/:nodeId/lock-setup/answer` sends a new passkey to a machine that runs `machine lock`. It works only in the app: the app makes the passkey and signs it with the code from the machine's terminal. The body is `{ setupId, passkeyId, publicKey, algorithm, name, mac }`. `409` when the code is wrong, was used or ran out, or the machine is not yours. An agent sign-in session gets `403`, and `429` means that one person sent too many.
+- `DELETE /api/nodes/:id` removes a machine from SAM, and its pool if that never had a cloud account and is empty now. Chats that are open on it end at once, each with a message that says why; sleeping chats keep their backup. Its tunnel and DNS record are deleted by the next cleanup sweep. The machine stops the chats on it the next time it reaches SAM, usually within two minutes if it is online. Their files stay. `POST /api/nodes/:id/stop` answers `409`: SAM cannot power off your machine.
+
+The command installs a background service. It needs Docker on a Linux machine, and Xcode or Apple's command line tools on a Mac with Apple silicon. If the installation stops halfway, run the same command again. To take SAM off the machine, run `sudo /opt/sam/bin/vm-agent machine uninstall`.
+
 ### `GET /api/nodes`
 
 List all nodes for the authenticated user.
@@ -850,7 +863,7 @@ Stop a running node. All workspaces on the node must be stopped first.
 
 ### `DELETE /api/nodes/:id`
 
-Delete a node and clean up DNS records and Hetzner resources.
+Delete a node, its DNS records and its server at the cloud provider. A [machine you added yourself](#machines-you-add-yourself) is only removed from SAM.
 
 ### `POST /api/nodes/:id/manual-deletion`
 
@@ -954,6 +967,8 @@ Add or update a credential (cloud provider token or agent API key).
   "token": "your-api-token"
 }
 ```
+
+A provider authentication or permission rejection (HTTP 401/403 during validation) returns `400` before changing the stored credential or its compute attachment. Provider timeouts, network failures, throttling and 5xx responses still allow saving; the response includes the failed `validation` outcome. The same policy applies to `PUT /api/projects/:id/cloud-credentials` (`prepareCloudCredential` in `apps/api/src/services/credential-request.ts`). DigitalOcean’s account-probe 403 remains a warning: a token can lack `account:read` while retaining permission to manage droplets.
 
 ### `GET /api/credentials`
 
@@ -1373,6 +1388,19 @@ Connector lists; sam-mcp tool `project_insights`, `apps/api/src/routes/mcp/proje
   Every sam-mcp call also pays the token, storage-activation and HTTP rate-limit checks that all
   sam-mcp tools share.
 
+### `GET /api/projects/:id/tasks`
+
+List the project's tasks, newest first. Optional query parameters: `status`, `minPriority`, `sort`
+(`createdAtDesc`, `updatedAtDesc` or `priorityDesc`), `limit` and `cursor`. The response is
+`{ tasks, nextCursor }`. Page with `cursor` only in the default order: it continues by task ID, so with
+another `sort` later pages can miss tasks.
+
+Full tasks include descriptions, results and placement data, so a long page can be several
+megabytes. Add `fields=summary` when you only need to label, group or show the state of tasks: each
+task then has only `id`, `title`, `parentTaskId`, `status`, `terminalReason`, `errorMessage`,
+`executionStep`, `blocked`, `triggeredBy`, `connectorClientName`, `dispatchDepth` and `taskMode`.
+Any other `fields` value returns `400`.
+
 ### `POST /api/projects/:id/tasks`
 
 Create a task record.
@@ -1593,7 +1621,7 @@ Because the launch is asynchronous, the response does **not** carry `agentSessio
 
 Optional `sourceIdeaId` behaves as it does on `POST /api/projects/:id/tasks/submit`, with the link recorded as `discusses`. Optional `model`, `effort` and `agentConfigurationId` behave as they do there too.
 
-This endpoint is Instant-only. It returns `409` (`Selected profile resolves to VM runtime; use task submission instead.`) whenever the runtime resolves to VM — because the profile pins `vm`, because the caller has their own or a project cloud credential, or because `CF_CONTAINER_ENABLED` is not `true` for the deployment. Use `POST /api/projects/:id/tasks/submit` for VM work.
+This endpoint is Instant-only. It returns `409` (`Selected profile resolves to VM runtime; use task submission instead.`) whenever the runtime resolves to VM — because the profile pins `vm`, because the caller has their own or a project cloud credential, or their own machine in the pool that decides, or because `CF_CONTAINER_ENABLED` is not `true` for the deployment. Use `POST /api/projects/:id/tasks/submit` for VM work.
 
 ## Issue Reports
 

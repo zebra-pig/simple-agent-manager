@@ -6,6 +6,7 @@ import { CORE_SETTINGS } from './admin-settings-core-definitions';
 import { CREDENTIAL_SETUP_SETTINGS } from './admin-settings-credential-setup-definitions';
 import { DEPLOYMENT_NODE_EXISTENCE_SETTINGS } from './admin-settings-deployment-node-existence-definitions';
 import { DEPLOYMENT_PUBLISH_SETTINGS } from './admin-settings-deployment-publish-definitions';
+import { DEVCONTAINER_CACHE_SETTINGS } from './admin-settings-devcontainer-cache-definitions';
 import { FEATURE_SETTINGS } from './admin-settings-features-definitions';
 import { GCP_CATALOG_SETTINGS } from './admin-settings-gcp-catalog-definitions';
 import { INFOMANIAK_SETTINGS } from './admin-settings-infomaniak-definitions';
@@ -13,6 +14,7 @@ import { INSTRUCTION_BUDGET_SETTINGS } from './admin-settings-instructions-defin
 import { KEPT_SAVE_SETTINGS } from './admin-settings-kept-save-definitions';
 import { LIBRARY_SETTINGS } from './admin-settings-library-definitions';
 import { LIFECYCLE_LATENCY_SETTINGS } from './admin-settings-lifecycle-latency-definitions';
+import { MACHINE_SETTINGS } from './admin-settings-machine-definitions';
 import { MESSAGE_MERGE_SETTINGS } from './admin-settings-message-merge-definitions';
 import { NODE_TUNNEL_SETTINGS } from './admin-settings-node-tunnel-definitions';
 import { OPERATIONS_TELEMETRY_SETTINGS } from './admin-settings-operations-telemetry-definitions';
@@ -23,6 +25,7 @@ import { OVERVIEW_BRIEF_SETTINGS } from './admin-settings-overview-brief-definit
 import { PROJECT_EVENT_SETTINGS } from './admin-settings-project-event-definitions';
 import { SESSION_SNAPSHOT_SETTINGS } from './admin-settings-session-snapshot-definitions';
 import { STALL_WATCH_SETTINGS } from './admin-settings-stall-watch-definitions';
+import { TASK_RUNNER_PLACEMENT_SETTINGS } from './admin-settings-task-runner-placement-definitions';
 import { TWO_FACTOR_SETTINGS } from './admin-settings-two-factor-definitions';
 import { AI_PROXY_SETTINGS } from './ai-proxy-settings';
 import { REPOSITORY_SETTINGS } from './artifacts/settings';
@@ -56,7 +59,9 @@ const definitions = [
   ...CORE_SETTINGS,
   ...CREDENTIAL_SETUP_SETTINGS,
   ...NODE_TUNNEL_SETTINGS,
+  ...MACHINE_SETTINGS,
   ...SESSION_SNAPSHOT_SETTINGS,
+  ...DEVCONTAINER_CACHE_SETTINGS,
   ...APP_ROUTE_DNS_SETTINGS,
   ...DEPLOYMENT_NODE_EXISTENCE_SETTINGS,
   ...FEATURE_SETTINGS,
@@ -65,6 +70,7 @@ const definitions = [
   ...OPERATOR_SETTINGS,
   ...ORCHESTRATOR_SETTINGS,
   ...STALL_WATCH_SETTINGS,
+  ...TASK_RUNNER_PLACEMENT_SETTINGS,
   ...KEPT_SAVE_SETTINGS,
   ...LIFECYCLE_LATENCY_SETTINGS,
   ...OPERATIONS_TELEMETRY_SETTINGS,

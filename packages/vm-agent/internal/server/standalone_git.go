@@ -13,9 +13,6 @@ import (
 	"github.com/workspace/vm-agent/internal/bootstrap"
 )
 
-// standaloneGitCredentialHelperPath is where the standalone git credential
-// helper script is installed inside the Cloudflare Container.
-const standaloneGitCredentialHelperPath = "/usr/local/bin/git-credential-sam"
 const standaloneGitBinaryPath = "/usr/bin/git"
 
 // standaloneGitCredentialHelperScript is a git credential helper for standalone
@@ -71,9 +68,9 @@ if [ -n "$path" ]; then
 fi
 
 exchange_token={{ git_credential_exchange_token }}
-curl -fsS --max-time {{ credential_timeout_seconds }} \
-  -H "Authorization: Bearer ${exchange_token}" \
-  "${endpoint}?${credential_query}" 2>/dev/null || true
+# Through a pipe, not as an argument: on a Mac every user can read the arguments of every program.
+printf 'header = "Authorization: Bearer %s"\n' "$exchange_token" |
+  curl -K - -fsS --max-time {{ credential_timeout_seconds }} "${endpoint}?${credential_query}" 2>/dev/null || true
 `
 
 func renderStandaloneGitCredentialHelperScript(timeout time.Duration, exchangeToken string) (string, error) {
@@ -105,8 +102,8 @@ func renderStandaloneGitCredentialHelperScript(timeout time.Duration, exchangeTo
 // (newPTYManagerForWorkspace and isKnownWorkspaceGitCredentialRequest refuse
 // other IDs). An in-container agent restart reuses the existing helper's bearer
 // while it validates, so a git command in flight keeps authenticating.
-func ConfigureStandaloneGitCredentialHelper(workspaceID string, timeout time.Duration) {
-	if err := installStandaloneGitCredentialExchange(standaloneGitCredentialHelperPath, workspaceID, timeout); err != nil {
+func ConfigureStandaloneGitCredentialHelper(helperPath, workspaceID string, timeout time.Duration) {
+	if err := installStandaloneGitCredentialExchange(helperPath, workspaceID, timeout); err != nil {
 		// Fail closed and visibly: without an installed bearer the local
 		// exchange refuses every request, so git auth is unavailable.
 		slog.Error("standalone git: credential exchange not installed; agent git auth unavailable",
@@ -114,12 +111,17 @@ func ConfigureStandaloneGitCredentialHelper(workspaceID string, timeout time.Dur
 		return
 	}
 
-	// Prefer system config so the helper applies regardless of HOME/user. Fall
-	// back to global if the system gitconfig is not writable.
-	if out, err := exec.Command(standaloneGitBinaryPath, "config", "--system", "credential.helper", standaloneGitCredentialHelperPath).CombinedOutput(); err != nil {
+	useStandaloneGitCredentialHelper(helperPath)
+}
+
+// useStandaloneGitCredentialHelper points Git at the helper. It prefers system config so the helper
+// applies regardless of HOME/user, and falls back to global if the system gitconfig is not writable.
+// That one is in the home folder, which a restored backup replaces, so a restore calls this again.
+func useStandaloneGitCredentialHelper(helperPath string) {
+	if out, err := exec.Command(standaloneGitBinaryPath, "config", "--system", "credential.helper", helperPath).CombinedOutput(); err != nil {
 		slog.Warn("standalone git: system credential.helper config failed, trying global",
 			"error", err, "output", strings.TrimSpace(string(out)))
-		if out2, err2 := exec.Command(standaloneGitBinaryPath, "config", "--global", "credential.helper", standaloneGitCredentialHelperPath).CombinedOutput(); err2 != nil {
+		if out2, err2 := exec.Command(standaloneGitBinaryPath, "config", "--global", "--replace-all", "credential.helper", helperPath).CombinedOutput(); err2 != nil {
 			slog.Warn("standalone git: global credential.helper config failed; agent git auth unavailable",
 				"error", err2, "output", strings.TrimSpace(string(out2)))
 			return
@@ -128,13 +130,13 @@ func ConfigureStandaloneGitCredentialHelper(workspaceID string, timeout time.Dur
 	if out, err := exec.Command(standaloneGitBinaryPath, "config", "--system", "credential.useHttpPath", "true").CombinedOutput(); err != nil {
 		slog.Warn("standalone git: system credential.useHttpPath config failed, trying global",
 			"error", err, "output", strings.TrimSpace(string(out)))
-		if out2, err2 := exec.Command(standaloneGitBinaryPath, "config", "--global", "credential.useHttpPath", "true").CombinedOutput(); err2 != nil {
+		if out2, err2 := exec.Command(standaloneGitBinaryPath, "config", "--global", "--replace-all", "credential.useHttpPath", "true").CombinedOutput(); err2 != nil {
 			slog.Warn("standalone git: global credential.useHttpPath config failed; GitLab git auth may be unavailable",
 				"error", err2, "output", strings.TrimSpace(string(out2)))
 		}
 	}
 
-	slog.Info("standalone git: credential helper configured", "path", standaloneGitCredentialHelperPath)
+	slog.Info("standalone git: credential helper configured", "path", helperPath)
 }
 
 // installStandaloneGitCredentialExchange writes the helper at path with the

@@ -70,7 +70,7 @@ your work is safe and what to do next. Everything here applies to both
 - **"SAM could not restore this conversation's workspace: its last sleep saved no snapshot or Git
   recovery point."** (VM). The chat is back in a fresh workspace, without the earlier files.
   → [Continue from the transcript](#sam-could-not-save-a-complete-snapshot)
-- **"SAM is putting this session to sleep without saving all of its files."** (VM). Snapshots kept failing,
+- **"SAM is putting this session to sleep without saving all of its files."** Snapshots kept failing,
   so SAM slept the chat on a Git recovery point. → [See what was kept](#sam-could-not-save-a-complete-snapshot)
 - **“SAM is terminating this idle workspace after repeated snapshot failures.”** The transcript and
   successful backups remain; exact recovery was not verified. → [Continue from the transcript](#sam-could-not-save-a-complete-snapshot)
@@ -519,14 +519,16 @@ in the chat. Unpublished files, uncommitted work, installed tools and saved agen
 Send a message to continue in a fresh workspace; the agent uses the transcript to reconstruct
 missing work. It cannot promise an exact restore. On a VM, the chat then says SAM **could not
 restore this conversation's workspace** and that the agent is starting fresh in a new checkout.
-Check GitHub for anything the agent already pushed before asking it to redo work. Instant sessions
-also use this fresh continuation after repeated snapshot failures.
+Check GitHub for anything the agent already pushed before asking it to redo work. An Instant chat
+continues the same way, but doesn't show that extra message.
 
 **What counts as a failed snapshot.** A snapshot fails when it cannot save a whole artifact (the
-repository or the HOME archive) or has to leave out part of the agent's own session state or of the
-repository, for example because it is over the size limit. Other files in HOME, `~/keep` and files
-attached to the chat do not fail it: SAM saves what fits, lists the rest under `leftOut` in the
-manifest, and tells the agent after the wake. If attached files were saved but cannot be put back,
+repository or the HOME archive) or has to leave out part of the agent's session state (the current conversation and its harness files)
+or of the repository's commits and tracked files, for example because it is over the size limit. New repository
+files that are too large, other files in HOME, `~/keep` and files attached to the chat do not fail
+it: SAM saves what fits, lists the rest under `leftOut` in the manifest, and tells the agent after
+the wake. Before an automatic sleep it also asks the agent once about the files that matter
+([What gets restored](/docs/guides/instant-sessions/#what-gets-restored)). If attached files were saved but cannot be put back,
 the wake goes on and the agent is told to ask for them again (`snapshotLeftOutNote`). Sockets, FIFOs and device files in HOME are different, and so are symbolic links that point
 inside HOME or into a runtime or system directory such as `/tmp`, `/run` or `/usr`. Restore never recreates them and
 no data is lost without them, so the snapshot lists them under `omitted` in its manifest and they
@@ -552,19 +554,20 @@ storage URLs are not kept.
 
 When you select **Sleep** (the moon button above the message box) and the chat can't sleep right
 now, a line above the message box says why. Your conversation is safe in every case, and an idle
-chat still goes to sleep on its own later: a refusal doesn't cancel that. Files are at risk only
-when snapshots keep failing, as with the size limit or a repeated **could not save a complete
+chat still goes to sleep on its own later: a refusal doesn't cancel that. A sleep can leave
+out files that are too large ([what gets restored](/docs/guides/instant-sessions/#what-gets-restored)).
+Other files are at risk only when snapshots keep failing, as with the size limit or a repeated **could not save a complete
 snapshot**: after a few failed tries SAM sleeps the chat anyway, keeping the conversation and
 what it could save ([what is kept](#sam-could-not-save-a-complete-snapshot)).
 
-| What it says                                                                                                       | What to do                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Sleep is already in progress. Wait a moment and try again.**                                                     | Nothing. Another sleep of this chat is running, for example an automatic one.                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| **The workspace snapshot is still being saved. Wait a moment and try again.**                                      | Wait. A large workspace takes a while to save, and SAM keeps going.                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| **The workspace took too long to acknowledge sleep. It may still be saving; wait a moment and try again.**         | Wait, then select **Sleep** again if the chat still shows as awake.                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| **Sleep could not save a complete snapshot. The required sleep will retry automatically; try again shortly.**      | Usually nothing: SAM retries. If it keeps happening, ask the agent to push the work you want to keep, then see [SAM could not save a complete snapshot](#sam-could-not-save-a-complete-snapshot).                                                                                                                                                                                                                                                                                                |
-| **This workspace has no agent session to save. Start an agent before trying to sleep.**                            | There is nothing to save yet. Send a message to start the agent, or leave the chat.                                                                                                                                                                                                                                                                                                                                                                                                              |
-| **Sleep could not save all files because the snapshot size limit was exceeded. Reduce large files and try again.** | Act before the chat goes idle. The agent's own session state or the unpushed work in the repository is larger than a snapshot can hold (256 MiB by default). Other files in the home folder cannot cause this. Ask the agent to push its work and to remove large files Git doesn't ignore from the repository, then select **Sleep** again. If the files still don't fit when the chat sleeps on its own, SAM sleeps it without them ([what is kept](#sam-could-not-save-a-complete-snapshot)). |
+| What it says                                                                                                       | What to do                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Sleep is already in progress. Wait a moment and try again.**                                                     | Nothing. Another sleep of this chat is running, for example an automatic one.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| **The workspace snapshot is still being saved. Wait a moment and try again.**                                      | Wait. A large workspace takes a while to save, and SAM keeps going.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **The workspace took too long to acknowledge sleep. It may still be saving; wait a moment and try again.**         | Wait, then select **Sleep** again if the chat still shows as awake.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Sleep could not save a complete snapshot. The required sleep will retry automatically; try again shortly.**      | Usually nothing: SAM retries. If it keeps happening, ask the agent to push the work you want to keep, then see [SAM could not save a complete snapshot](#sam-could-not-save-a-complete-snapshot).                                                                                                                                                                                                                                                                                  |
+| **This workspace has no agent session to save. Start an agent before trying to sleep.**                            | There is nothing to save yet. Send a message to start the agent, or leave the chat.                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Sleep could not save all files because the snapshot size limit was exceeded. Reduce large files and try again.** | Act before the chat goes idle. The agent's session state, or the unpushed commits and changes to tracked files in the repository, are larger than a snapshot can hold (256 MiB by default). Large new files and other files in the home folder cannot cause this. Ask the agent to push its work, then select **Sleep** again. If the files still don't fit when the chat sleeps on its own, SAM sleeps it without them ([what is kept](#sam-could-not-save-a-complete-snapshot)). |
 
 ## SAM could not finish putting the session to sleep
 
@@ -575,6 +578,7 @@ older sleep attempt. If cleanup remains stuck, [report it](/docs/guides/reportin
 your administrator.
 
 After a VM session saves a verified complete snapshot, SAM queues physical cleanup immediately.
+On your own machine this ends the chat's processes and keeps its files.
 A new message waits for confirmed removal of the old workspace before starting its replacement.
 Failed or incomplete snapshots do not authorize physical deletion.
 
@@ -674,6 +678,10 @@ whether the cause is something you can fix first:
   message again.
 - **SAM could not start the replacement runtime: …** SAM itself failed to start the wake. Send your
   message again. If the same error comes back, report it.
+- **Your own machine could not take this chat. …** The machine this chat runs on is off or full, or still
+  updates itself after an update of SAM, and its pool has nothing else. See [below](#your-own-machine-is-not-available), then send your message again;
+  it is tried at once (`ownMachineWakeFailedAt` in
+  `apps/api/src/services/session-snapshot-recovery-budget.ts`).
 - **SAM spent the wake retry budget for this sleep snapshot.** Several wake attempts failed in a
   row, so SAM paused. The chat doesn't say why they failed. If the session runs on your own cloud
   account, check that its credential still works and that the account hasn't hit a server or quota
@@ -764,6 +772,25 @@ A task that fails while its workspace is still starting, or on a machine SAM los
 (below), is not saved this way. A kept chat stays wakeable for
 seven days, like any sleeping chat.
 
+### Your own machine is not available
+
+Chats in a pool that has only [your own machines](/docs/guides/own-machines/) stop at once when none
+of them can take the work (`noAvailableMachineError` in
+`apps/api/src/durable-objects/task-runner/machine-pool-error.ts`). Only a machine that still updates
+itself after an update of SAM is waited for, up to 5 minutes by default. The failure card says what to do:
+
+- **The machine in … did not answer**, or **No machine in … is online**: turn the machine on and check
+  its connection.
+- **No machine in … has enough free CPU, memory or disk space**: stop a chat that is open there, or
+  free up its disk.
+- **The disk of the machine in … is nearly full**: SAM deletes what sleeping chats there can spare
+  within a few minutes. If the message stays, delete files of your own, or add another machine.
+- **The machine in … is still updating itself**: try again in a few minutes. If this stays, open the
+  machine to see its state, or restart it.
+- **No machine in … can take this run now**: open the machine under **Infrastructure** to see its state.
+
+Then use **Retry**.
+
 ### SAM ended a stalled turn
 
 If expanding the failure card shows **SAM detected a stalled agent turn after N minutes** under
@@ -801,7 +828,10 @@ instead, assume anything the agent had not pushed is gone. Check GitHub, then us
 **Fork**.
 
 If you delete a node yourself from the **Nodes** page, the tasks still running on it are marked
-**cancelled**, not failed — deleting it was your decision, not a malfunction.
+**cancelled**, not failed — deleting it was your decision, not a malfunction. Chats that were open on
+it end, with a message saying that the machine was removed. You can still read them, and continue the
+work in a new chat. A chat that was already **Sleeping** still wakes from its backup if another machine is
+available, for up to seven days.
 
 ## A node won't go away
 
@@ -861,7 +891,7 @@ anything at your provider (`recordManualNodeDeletion` in
 `apps/api/src/services/node-manual-deletion.ts`). For a deployment node this affects every
 environment it hosts.
 
-**I already deleted this server** isn't offered for machines you enrolled yourself (use **Delete** for those). On a machine that runs on SAM's own cloud account, SAM refuses
+**I already deleted this server** isn't offered for machines you added yourself (use **Remove** for those). On a machine that runs on SAM's own cloud account, SAM refuses
 with **This server runs on SAM-managed capacity; contact an operator**, so ask your administrator.
 An administrator removes those from **Admin → Infrastructure → Stuck nodes**; see
 [Stuck nodes on SAM's capacity](/docs/guides/admin-settings/#stuck-nodes-on-sams-capacity).

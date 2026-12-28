@@ -78,7 +78,9 @@ function makeDb(selectResults: unknown[][] = []) {
       insert: vi.fn(() => ({
         values: vi.fn((value: unknown) => {
           inserts.push(value);
-          return Promise.resolve();
+          return Object.assign(Promise.resolve(), {
+            onConflictDoUpdate: vi.fn().mockResolvedValue(undefined),
+          });
         }),
       })),
       update: vi.fn(() => ({
@@ -435,8 +437,9 @@ describe('launchInstantSession', () => {
         urlsEnabled: false,
       })
     );
-    const persistedContractUpdate = updates.find((update) =>
-      Boolean((update as { runtimeContractJson?: string }).runtimeContractJson)
+    // The runtime contract is written by the agent-session row's upsert.
+    const persistedContractUpdate = inserts.find((row) =>
+      Boolean((row as { runtimeContractJson?: string }).runtimeContractJson)
     ) as { runtimeContractJson: string };
     const persistedContract = JSON.parse(persistedContractUpdate.runtimeContractJson);
     expect(mocks.nodeAgent.startAgentSessionOnNode.mock.calls[0][8]).toEqual(persistedContract);
@@ -481,7 +484,7 @@ describe('launchInstantSession', () => {
   });
 
   it('passes task mode through to task prompt and MCP token context exactly once', async () => {
-    const { db, updates } = makeDb();
+    const { db, inserts } = makeDb();
 
     await launchInstantSession(db as never, env, {
       ...baseLaunchInput(),
@@ -528,8 +531,9 @@ describe('launchInstantSession', () => {
       undefined,
       expect.objectContaining({ formsEnabled: false, urlsEnabled: false, protocolVersion: 1 })
     );
-    const persistedContractUpdate = updates.find((update) =>
-      Boolean((update as { runtimeContractJson?: string }).runtimeContractJson)
+    // The runtime contract is written by the agent-session row's upsert.
+    const persistedContractUpdate = inserts.find((row) =>
+      Boolean((row as { runtimeContractJson?: string }).runtimeContractJson)
     ) as { runtimeContractJson: string };
     const persistedContract = JSON.parse(persistedContractUpdate.runtimeContractJson);
     expect(persistedContract).toMatchObject({

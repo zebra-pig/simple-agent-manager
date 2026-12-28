@@ -256,6 +256,8 @@ type SessionHost struct {
 	// created (SetMcpServers), for example after a workspace callback generation
 	// rotation re-minted the sam-mcp token. Read through mcpServers().
 	replacedMcpServers atomic.Pointer[[]McpServerEntry]
+	// samTools is this host's local SAM tools listener (session_host_sam_tools.go).
+	samTools samToolsState
 
 	// Credential injection metadata (set during startAgent, read during stop).
 	// These track whether the agent used file-based credential injection so
@@ -312,14 +314,21 @@ type SessionHost struct {
 	// Stop only latches teardown under reportMu, then releases it before callbacks.
 	// Prompt lifecycle state.
 	// promptMu guards promptInFlight (serialization gate only).
-	evictionDecisionMu    sync.Mutex // orders process-exit handling before a new eviction fence
-	evictionReportMu      sync.Mutex // orders parked-exit publication before final teardown
-	evictionTeardown      bool       // evictionReportMu: teardown has consumed late callbacks
-	promptMu              sync.Mutex
-	promptInFlight        bool
-	guardedCancelAttempt  *promptAttempt // promptMu: owns any pending guarded stop
-	guardedCancelProcess  agentProcess   // promptMu: fence survives detach until this process exits
-	guardedCancelPending  bool           // promptMu: a matched process stop still owns admission
+	evictionDecisionMu   sync.Mutex // orders process-exit handling before a new eviction fence
+	evictionReportMu     sync.Mutex // orders parked-exit publication before final teardown
+	evictionTeardown     bool       // evictionReportMu: teardown has consumed late callbacks
+	promptMu             sync.Mutex
+	promptInFlight       bool
+	guardedCancelAttempt *promptAttempt // promptMu: owns any pending guarded stop
+	guardedCancelProcess agentProcess   // promptMu: fence survives detach until this process exits
+	guardedCancelPending bool           // promptMu: a matched process stop still owns admission
+	// credentialRestartProcess: promptMu; an idle restart for a renewed SAM MCP token
+	// stopped this process (RestartIdleAgentProcessForCredentialRenewal). New prompts are
+	// rejected until handleProcessExit has handled its exit.
+	credentialRestartProcess agentProcess
+	// agentActivity: its own leaf mutex; recent agent output and open tool calls,
+	// which an idle restart for a renewed SAM MCP token waits out.
+	agentActivity         agentActivityTracker
 	evictionEpoch         uint64         // promptMu: identifies the current admission fence
 	evictionReplayPending int            // promptMu: detached exit replay still owns admission
 	evictionPending       bool           // promptMu: durable eviction owns this runtime; reject new work
@@ -649,6 +658,7 @@ func (h *SessionHost) Stop() {
 	h.setStatusLocked(HostStopped)
 	h.statusErr = ""
 	h.stopCurrentAgentLocked()
+	h.samTools.close()
 	// Snapshot credential metadata while still holding the lock.
 	snap := credSyncSnapshot{
 		injectionMode: h.credInjectionMode,

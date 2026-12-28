@@ -46,6 +46,7 @@ import type { Env } from './env';
 import { applyCacheHeaders } from './lib/cache-headers';
 import { withRequestScopedD1Bindings } from './lib/d1-session';
 import { resolvePagesProxyTarget } from './lib/pages-proxy';
+import { runWithRequestColo } from './lib/request-colo';
 import { analyticsMiddleware } from './middleware/analytics';
 import { apiCors } from './middleware/api-cors';
 import { handleAppError } from './middleware/app-error-handler';
@@ -114,6 +115,7 @@ import { deploymentReleaseEventsCallbackRoute } from './routes/deployment-releas
 import { deploymentReleaseRoutes } from './routes/deployment-releases';
 import { deploymentSecretRoutes } from './routes/deployment-secrets';
 import { deploymentVolumeRoutes } from './routes/deployment-volumes';
+import { devcontainerCacheCallbackRoute } from './routes/devcontainer-cache-callback';
 import { deviceFlowRoutes } from './routes/device-flow';
 import { gcpRoutes } from './routes/gcp';
 import { githubRoutes } from './routes/github';
@@ -130,6 +132,7 @@ import {
 import { knowledgeRoutes } from './routes/knowledge';
 import { libraryRoutes } from './routes/library';
 import { libraryCommentRoutes } from './routes/library-comments';
+import { machinesRoutes } from './routes/machines';
 import { mailboxRoutes } from './routes/mailbox';
 import { mcpRoutes } from './routes/mcp';
 import { projectMcpConnectionRoutes, userMcpConnectionRoutes } from './routes/mcp-connections';
@@ -166,7 +169,6 @@ import { composeImageArtifactsCallbackRoute } from './routes/projects/compose-im
 import { composePublishReleaseCallbackRoute } from './routes/projects/compose-publish-release-callback';
 import { deploymentPublishJobCallbackRoute } from './routes/projects/deployment-publish-job-callback';
 import { nodeAcpHeartbeatRoute } from './routes/projects/node-acp-heartbeat';
-import { registryPushCredentialsCallbackRoute } from './routes/projects/registry-push-credentials-callback';
 import { workspaceEvictionCallbackRoute } from './routes/projects/workspace-eviction-callback';
 import { workspaceResourceHistoryCallbackRoute } from './routes/projects/workspace-resource-history-callback';
 import { providersRoutes } from './routes/providers';
@@ -402,6 +404,7 @@ app.route('/api/gitlab', gitlabRoutes);
 // Callback JWT routes — MUST be before session-auth node routes.
 app.route('/api/nodes', deployReleaseCallbackRoute); // Deploy node fetches signed release payload.
 app.route('/api/nodes', deploymentReleaseEventsCallbackRoute); // Deploy node reports apply events.
+app.route('/api/nodes', devcontainerCacheCallbackRoute); // Node fetches devcontainer cache links.
 // Node boot callbacks authenticate with node JWTs, before session-auth middleware.
 app.route('/api/nodes', nodeBootFailureRoutes);
 app.route('/api/nodes', nodesRoutes);
@@ -415,6 +418,8 @@ app.route('/api/acp/codex-runtime', codexRuntimeRoutes);
 app.route('/api/agents', agentsCatalogRoutes);
 app.route('/api/model-catalog', modelCatalogRoutes);
 app.route('/api/bootstrap', bootstrapRoutes);
+// People's own machines. Session auth is per route: enroll/token authenticate the machine itself.
+app.route('/api/machines', machinesRoutes);
 app.route('/api/ui-governance', uiGovernanceRoutes);
 app.route('/api/transcribe', transcribeRoutes);
 app.route('/api/tts', ttsRoutes);
@@ -439,7 +444,6 @@ app.route('/api/projects', agentActivityCallbackRoute); // Must be before projec
 app.route('/api/projects', agentUsageCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', buildStartedCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', taskCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
-app.route('/api/projects', registryPushCredentialsCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', composeImageArtifactsCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', composePublishReleaseCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', deploymentPublishJobCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
@@ -579,8 +583,10 @@ app.notFound((c) => {
 // (`.claude/rules/53`, `/58`, `/66`). Durable Objects are constructed by the runtime with
 // the real env and are likewise unaffected.
 export default {
+  // `runWithRequestColo` records the request's colo for placement diagnostics only
+  // (`lib/request-colo.ts`); it never affects routing or authorization.
   fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
-    app.fetch(request, withRequestScopedD1Bindings(env), ctx),
+    runWithRequestColo(request, () => app.fetch(request, withRequestScopedD1Bindings(env), ctx)),
   scheduled,
   // Email Routing deliveries for agent email triggers (preview). Raw bindings, like
   // `scheduled`: it is not a browser request.

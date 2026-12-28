@@ -49,8 +49,8 @@ import {
 export { resolveHetznerBaseImageOverride } from './node-provisioning-image';
 import { prepareNodeTunnelIngress } from './node-provisioning-ingress';
 import { recordRejectedAllocationAbsence } from './node-rejection-proof';
+import { resolveNewManagedNodeTransport } from './node-transport-default';
 import { nodeTransportExtension } from './node-transport-extension';
-import { resolveManagedNodeTransport, type TunnelEnv } from './node-tunnel-config';
 import type { NodeTunnelProvisioningPhase } from './node-tunnel-provisioning';
 import {
   createProviderForUser,
@@ -126,7 +126,6 @@ export async function provisionNode(
     : undefined;
   throwIfProviderRequestAborted(providerContext);
   const db = drizzle(env.DATABASE, { schema });
-  const tunnelEnv: TunnelEnv = env;
 
   const nodes = await db.select().from(schema.nodes).where(eq(schema.nodes.id, nodeId)).limit(1);
 
@@ -184,11 +183,9 @@ export async function provisionNode(
     // booted with; only a new incarnation reads the installation's current choice.
     let transport = node.transport === 'vm-public-dns' ? null : node.transport;
     if (!resuming) {
-      transport = resolveManagedNodeTransport(tunnelEnv, {
-        runtime: node.runtime,
-        nodeClass: node.nodeClass,
-        nodeRole: node.nodeRole,
-      });
+      const { id, userId, runtime, nodeClass, nodeRole } = node;
+      const newNode = { id, userId, runtime, nodeClass, nodeRole };
+      transport = await resolveNewManagedNodeTransport(env, newNode, options?.signal);
     }
     if (!resuming)
       await assertNodeAllocationPlanCurrent(
@@ -279,7 +276,7 @@ export async function provisionNode(
     const tunnelIngress = !!tunnel || !!ingress.renderCloudInit;
     tunnelPhase = null;
 
-    const cloudInit = buildNodeCloudInit({
+    const cloudInit = await buildNodeCloudInit({
       env,
       node,
       runtimeIncarnationId: provisioningRuntimeIncarnationId,
@@ -370,10 +367,11 @@ export async function provisionNode(
       // transport failure has no HTTP status and cannot prove absence. Keep
       // this at the create boundary: later failures and multi-step providers
       // can occur after allocation even when no VM identity reached the caller.
-      providerCreateRejected = isProviderCreateRejectedBeforeVmIdentity(
-        providerResult.providerName,
-        err
-      );
+      // A recovery GET may fail authentication after an earlier create succeeded.
+      // Its rejection cannot establish absence of that earlier allocation.
+      providerCreateRejected =
+        !recoverExisting &&
+        isProviderCreateRejectedBeforeVmIdentity(providerResult.providerName, err);
       if (providerCreateRejected) {
         const proof = await recordRejectedAllocationAbsence(
           db,

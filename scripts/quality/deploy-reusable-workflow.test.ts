@@ -378,6 +378,7 @@ function runVmAgentArtifactPublication(
   mkdirSync(sourceDir, { recursive: true });
   writeFileSync(join(sourceDir, 'vm-agent-linux-amd64'), 'amd64-release');
   writeFileSync(join(sourceDir, 'vm-agent-linux-arm64'), 'arm64-release');
+  writeFileSync(join(sourceDir, 'vm-agent-darwin-arm64'), 'mac-release');
 
   const pnpmPath = join(fakeBin, 'pnpm');
   writeFileSync(
@@ -387,14 +388,13 @@ set -euo pipefail
 operation="\${7:?}"
 object_path="\${8:?}"
 file_path="\${10:?}"
-architecture="\${object_path##*-}"
 if [ "$operation" = "get" ]; then
   mode="$SAM_FAKE_R2_MODE"
   if [[ "$object_path" != */agents/releases/* ]]; then
     mode="$SAM_FAKE_R2_LEGACY_MODE"
   fi
   case "$mode" in
-    identical) cp "$SAM_FAKE_SOURCE_DIR/vm-agent-linux-$architecture" "$file_path" ;;
+    identical) cp "$SAM_FAKE_SOURCE_DIR/\${object_path##*/}" "$file_path" ;;
     mismatch) printf 'different-bytes' > "$file_path" ;;
     missing) echo 'The specified key does not exist.' >&2; exit 1 ;;
     error) echo 'R2 request failed before receiving a response' >&2; exit 1 ;;
@@ -760,6 +760,8 @@ describe('deploy reusable workflow', () => {
         'internal/acp/antigravity.go://go:embed antigravity_install.sh',
         'internal/acp/codex_runtime_distribution.go://go:embed codex_runtime_installer.sh',
         'internal/acp/opencode_install.go://go:embed opencode_install.sh',
+        'internal/acp/uv_install.go://go:embed patch-acp-amp.py',
+        'internal/acp/uv_install.go://go:embed uv_install.sh',
       ]);
       withAgentReleaseRepo((repo) => {
         const seen = [releaseOf(repo.directory, repo.workerOnlyCommit).release];
@@ -767,6 +769,8 @@ describe('deploy reusable workflow', () => {
           'codex_runtime_installer.sh',
           'opencode_install.sh',
           'antigravity_install.sh',
+          'uv_install.sh',
+          'patch-acp-amp.py',
         ]) {
           const path = join(repo.directory, 'packages/vm-agent/internal/acp', installer);
           writeFileSync(path, '#!/bin/bash\necho installer-v2\n');
@@ -1038,12 +1042,6 @@ describe('deploy reusable workflow', () => {
     const block = stepBlock('Configure Worker Secrets');
 
     expect(block).toContain('CF_AIG_TOKEN: ${{ secrets.CF_AIG_TOKEN }}');
-    expect(block).toContain(
-      'DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN: ${{ secrets.DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN }}'
-    );
-    expect(block).toContain(
-      'DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID }}'
-    );
   });
 
   it('allows only the intentionally gated Artifacts non-inheritance warning', () => {
@@ -1099,10 +1097,11 @@ describe('deploy reusable workflow', () => {
     expect(uploadIndex).toBeLessThan(deployIndex);
     expect(upload).toContain('bash ../scripts/deploy/publish-vm-agent-artifacts.sh');
     expect(publishVmAgentArtifacts).toContain(
-      'local object_path="$R2_BUCKET/agents/releases/$VM_AGENT_RELEASE/vm-agent-linux-$architecture"'
+      'local object_path="$R2_BUCKET/agents/releases/$VM_AGENT_RELEASE/vm-agent-$target"'
     );
-    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact amd64');
-    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact arm64');
+    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact linux-amd64');
+    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact linux-arm64');
+    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact darwin-arm64');
     expect(upload).toContain('VM_AGENT_RELEASE: ${{ steps.deploy-sha.outputs.release }}');
     expect(upload).not.toContain('$R2_BUCKET/agents/vm-agent-linux-amd64');
   });
@@ -1324,8 +1323,10 @@ describe('deploy reusable workflow', () => {
       expect(block).toContain('BUILD_DATE="$VM_AGENT_BUILD_DATE"');
       expect(block).not.toContain('$DEPLOY_SHA');
     }
-    // Linux only: publish-vm-agent-artifacts.sh uploads linux amd64/arm64.
-    expect(build).toContain('make -C packages/vm-agent build-linux-amd64 build-linux-arm64');
+    // Exactly the targets publish-vm-agent-artifacts.sh uploads.
+    expect(build).toContain(
+      'make -C packages/vm-agent build-linux-amd64 build-linux-arm64 build-darwin-arm64 VERSION'
+    );
     expect(build).not.toContain('build-all');
     expect(build).toContain('VERSION="$VM_AGENT_RELEASE"');
   });
@@ -1389,7 +1390,7 @@ describe('deploy reusable workflow', () => {
 
     expect(result.status).toBe(0);
     expect(result.puts).toEqual([]);
-    expect(result.output.match(/Reusing identical immutable VM-agent artifact/g)).toHaveLength(2);
+    expect(result.output.match(/Reusing identical immutable VM-agent artifact/g)).toHaveLength(3);
   });
 
   it('behaviorally rejects a digest mismatch without overwriting R2', () => {
@@ -1408,13 +1409,14 @@ describe('deploy reusable workflow', () => {
     expect(result.output).toContain('Could not verify whether immutable VM-agent artifact exists');
   });
 
-  it('behaviorally uploads both architectures only after confirmed absence', () => {
+  it('behaviorally uploads every target only after confirmed absence', () => {
     const result = runVmAgentArtifactPublication('missing');
 
     expect(result.status).toBe(0);
     expect(result.puts).toEqual([
       `test-assets/agents/releases/${'a'.repeat(40)}/vm-agent-linux-amd64`,
       `test-assets/agents/releases/${'a'.repeat(40)}/vm-agent-linux-arm64`,
+      `test-assets/agents/releases/${'a'.repeat(40)}/vm-agent-darwin-arm64`,
       'test-assets/agents/vm-agent-linux-amd64',
       'test-assets/agents/vm-agent-linux-arm64',
     ]);

@@ -204,12 +204,14 @@ Each node gets one `NodeLifecycle` Durable Object, accessed via `env.NODE_LIFECY
 stateDiagram-v2
     [*] --> active
     active --> warm : Task complete / idle
-    warm --> active : Claimed by new task
+    warm --> active : Claimed by new task, or a workspace placed on it
     warm --> destroying : Warm timeout elapsed
 ```
 
-- `markIdle(nodeId, userId)` — transitions to warm, schedules cleanup alarm
+- `markIdle(nodeId, userId)` — transitions to warm and schedules the cleanup alarm, but only while no workspace or live placement claim holds the node; the warm mark is written to D1 with the same emptiness check, so a placement that lands after the occupancy read keeps the node active
+- `markActive()` — ends a warm window because a workspace was placed on the node by a path other than `tryClaim`
 - `tryClaim(taskId)` — atomically claims a warm node for reuse (single-threaded, no races)
+- `releaseClaim(taskId)` — drops an unused claim, then decides like `markIdle`: the node goes warm again only if nothing holds it
 - `scheduleWorkspaceDeletion(...)` — retains the exact workspace/node/user/project/session/runtime incarnation and the next bounded retry time
 - `claimWorkspaceDeletionAttempt(...)` — atomically records the point of no return before VM network I/O; restart/rebuild cancellation is refused afterward
 - `confirmWorkspaceDeletion(...)` — removes queue state only after VM-confirmed absence/success or strict provider/container termination proof
@@ -222,6 +224,36 @@ reach), session sleep, archive or delete (`cleanupWorkspaceForDeletion()`), and 
 Stop route. It keys on the node the workspace ran on, never on the task that provisioned it, and
 it skips user-owned, deployment, Instant and occupied nodes, nodes that are already warm, and
 nodes the cleanup sweep could not later destroy. A failed handoff destroys nothing.
+
+Any workspace placed on a warm node ends its warm window, whichever path placed it. A warm claim
+(`tryClaim()`) does so itself. The other placement writes (`reserveWorkspacePlacement()`,
+`attachPrecreatedWorkspacePlacement()` and `reserveWorkspaceRestart()` in
+`apps/api/src/services/workspace-placement.ts`) clear `nodes.warm_since` in the same D1 batch and
+then call `markActive()` (`runPlacementEndingWarmWindow()` in
+`apps/api/src/services/node-warm-placement.ts`). So "already warm" means no workspace was placed
+since the window started, and the window restarts when the reused node's last workspace leaves.
+`markActive()` (`markActiveSerialized()` in
+`apps/api/src/durable-objects/node-lifecycle-warm-pool.ts`) only acts on a warm node that has an
+active workspace in D1; it never takes a claim or touches a destroying node. The call is best
+effort: if it fails, the alarm's D1 occupancy fence (`handoffIdleNode()`) still keeps the occupied
+node, and the cleared D1 mark lets the handoff restart the window.
+
+Every refused warm claim is recorded as a `claim_refused` row in `node_lifecycle_decisions`, with a
+reason naming the refusing check. NodeLifecycle records its own refusals (`refuseClaim()` in
+`node-lifecycle-warm-pool.ts`, with `explainWarmNodeClaimRefusal()` in
+`node-lifecycle-warm-claims.ts` naming a refused D1 claim write): `node_active`,
+`node_destroying`, `claimed_by_other_task`, `source_task_revoked`, `task_missing`,
+`task_terminal`, `node_not_running`, `incumbent_claim`, `recovery_guard_unmet` or
+`claim_write_refused`. The TaskRunner records the rest (`noteWarmClaimRefused()` in
+`apps/api/src/durable-objects/task-runner/warm-claim-refusals.ts`): warm nodes it drops before
+asking NodeLifecycle (`past_lifetime_cutoff`, `not_authoritative`, `agent_version_incompatible`,
+`insufficient_resources`, `selection_unresolved`, `startup_backlog`), a claim persisted by an
+earlier attempt that can no longer be used (`persisted_claim_node_gone`, `past_lifetime_cutoff`,
+`selection_unresolved`), `node_no_longer_warm`, `no_capacity_after_claim`, `claim_threw`, and
+`no_lifecycle_state` (NodeLifecycle held no state, so it had no node id to record against).
+`claim_refused_unnamed` is a fallback for a refusal that arrives without a reason. TaskRunner rows
+are deduplicated per node and reason within the operations telemetry window, because a waiting
+task re-runs selection on every admission retry. Recording is best effort and never blocks a start.
 
 The cron cleanup sweep backstops every path that still misses the handoff
 (`sweepEmptyNodeWarmHandoff()` in `apps/api/src/scheduled/node-cleanup/empty-node-warm-handoff.ts`).
@@ -294,20 +326,26 @@ TaskRunner replans through node selection; after `operations.workspacePlacementM
 consecutive refusals (3 by default), an owned provisioned node gets one fallback to normal placement.
 The rejected host retains cleanup/lifetime provenance; an empty host enters warm retention and an
 occupied host stays active. Exhausting the refusal budget again fails the run with the refusal reasons (`handleWorkspacePlacementRefused()` in
-`durable-objects/task-runner/workspace-placement-rejection.ts`). Disk pressure remains a live overload veto. CPU saturation is one only for a node that already holds a workspace reservation: an empty node, warm ones included, is admitted on declared reservations alone, because bootstrap work can saturate a fresh host's CPU before any workspace exists. Exclusive requests require an empty
+`durable-objects/task-runner/workspace-placement-rejection.ts`). Disk pressure remains a live overload veto. CPU saturation is one only for a node that already holds a workspace reservation: an empty node, warm ones included, is admitted on declared reservations alone, because bootstrap work can saturate a fresh host's CPU before any workspace exists. A person's own machine (`node_class = 'user-owned'`) has no CPU ceiling at all. When only such machines can take a run and one still runs the previous agent version after an update of SAM, the run stays in `node_selection` and looks again on each alarm, for up to `machines.updateWaitMinutes` (`waitForMachineUpdate` in `durable-objects/task-runner/machine-selection.ts`). Exclusive requests require an empty
 node, and an active exclusive workspace prevents any additional placement. Legacy workspace-count
 and co-tenant settings remain compatible audit data but do not block placement.
 
-A node that is building another workspace is not refused. The VM agent builds one workspace at a
-time (`acquireBuildSlot()` in `packages/vm-agent/internal/server/workspaces.go`), so a placement
-there waits for every workspace still `creating` on that node. Node selection ranks admitted nodes
-by that startup backlog before the pool strategy (`compareReusableHosts()` in
-`durable-objects/task-runner/task-placement-strategy.ts`), reading the D1 `creating` count from the
-rows `loadActiveWorkspaceReservationUsage()` already loads. An explicit location ranks before
+A node that is building another workspace is not refused. The VM agent builds one devcontainer at
+a time (`acquireBuildSlot()` in `packages/vm-agent/internal/server/workspace_provision.go`), so a
+full-profile placement there waits for every full-profile workspace still `creating` on that node.
+A lightweight setup builds no image and does not take the slot (`provisionBuildsDevcontainer()`),
+so it does not queue and does not count. Node selection ranks admitted nodes by that startup
+backlog before the pool strategy (`compareReusableHosts()` in
+`durable-objects/task-runner/task-placement-strategy.ts`), reading the D1 count of `creating`
+workspaces whose profile is not `lightweight` (`startupQueueWorkspaceSql()` in
+`services/workspace-reservation-usage.ts`) from the rows `loadActiveWorkspaceReservationUsage()`
+already loads. An explicit location ranks before
 backlog; otherwise the resolved location (a woken session's previous region, else the provider
 or platform default) is only a tie-break after it. When another admitted node was available, the TaskRunner
 carries the chosen node's observed backlog into the final reservation, which refuses the claim if
-that node's backlog has grown since (`maxStartupBacklog` in `reserveWorkspacePlacement()`). Such a
+that node's backlog has grown since (`maxStartupBacklog` in `reserveWorkspacePlacement()`). A
+lightweight run carries no such guard (`resolveStartupBacklogGuard()`), because it waits for no
+build. Such a
 refusal replans without counting toward `operations.workspacePlacementMaxRejections`; after
 `operations.workspacePlacementBacklogConflictRetries` such conflicts (3 by default) since the run's last
 successful reservation, the next reservation omits only that guard; capacity refusals neither add to
@@ -316,7 +354,8 @@ even when its queue is long.
 
 Queued work is timed against its own budget (`workspace-creating-deadline.ts`). Every transition
 into `creating` starts a per-attempt clock (`workspaces.creating_started_at`), and the build-started
-callback records when the VM agent took the build slot (`workspaces.build_started_at`, first write
+callback records when the VM agent started provisioning: when it took the build slot, or at once
+for a lightweight setup, which skips it (`workspaces.build_started_at`, first write
 wins, in `routes/projects/build-started-callback.ts`). Before the build starts, the attempt has the
 queue budget (`operations.workspaceBuildQueueTimeoutMinutes`, 60 minutes by default, or the build
 budget if that is larger). After it starts, the attempt has the build budget from that moment. The

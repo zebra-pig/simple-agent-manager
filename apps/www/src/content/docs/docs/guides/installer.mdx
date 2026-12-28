@@ -45,11 +45,15 @@ keep your projects' code itself; otherwise you connect GitHub after setup.
 2. **Get SAM's source at one fixed commit.**
 
    ```sh
-   git clone https://github.com/raphaeltm/simple-agent-manager.git
+   git clone --single-branch https://github.com/raphaeltm/simple-agent-manager.git
    cd simple-agent-manager
    git checkout <full commit ID>
    pnpm install --frozen-lockfile
    ```
+
+   `--single-branch` downloads only `main` (about 75 MB). Without it, Git also downloads every old
+   branch and tag, about 1.6 GB. If the download is interrupted, run the clone command again: Git
+   starts it from the beginning.
 
    The checkout line names a full commit ID: the commit on `main` that this page was built from
    (`pinnedCheckout`, `apps/www/src/lib/installer-source.ts`), so it contains the installer
@@ -58,9 +62,11 @@ keep your projects' code itself; otherwise you connect GitHub after setup.
    there, as with a commit you made yourself (`resolveSourceCommit`,
    `apps/installer/scripts/deploy.mjs`). It does not look for uncommitted edits: the installer
    itself is built from the files in your checkout, so deploy from an unmodified clone. To install
-   another version, check out its full commit ID. Don't use a branch name, which installs whatever
-   the branch holds that day, and note that releases up to and including v2026.11.24 do not have
-   this one-command deploy.
+   another version, check out the full commit ID of v2026.12.24 or a later release. Older releases do
+   not have this one-command deploy, so this guide does not cover installing them; if your SAM already
+   runs one, [update it](#update-your-sam). Don't use a branch name, which installs whatever the
+   branch holds that day. If the checkout fails, stop: the folder does not hold the version you asked
+   for.
 
 3. **Deploy the installer.** Supply the token through your shell or secret manager; do not commit
    it or paste it into an issue or chat. Your account ID is on the account's **Overview** page in
@@ -236,7 +242,8 @@ built from is unchanged, so an Edge or Versioned update may build a few more par
 a little longer. Your service can also reuse what its own last builds produced: container images,
 VM agent binaries and the CLI. It builds one of them again when something that goes into it changed
 or the stored copy or image record cannot be read, and an image also when its last rollout did not
-finish ([Container image reuse](/docs/guides/self-hosting/#container-image-reuse)). An update that
+finish ([Container image reuse](/docs/guides/self-hosting/#container-image-reuse)). In staging mode
+it may keep an image for up to a day although packages the image installs have newer versions. An update that
 changes none of them takes minutes instead of rebuilding everything.
 
 New container images replace the running ones in two steps, so a broken image reaches part of
@@ -444,15 +451,16 @@ mode it was requested under, including when you resume it. To turn it on, tick t
   width="320"
 />
 
-|                                             | Off (default)                                                                               | On                                                                                                       |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Commits an agent may deploy                 | On GitHub `main`, newer than the deployed commit, with the internal `main` following GitHub | Any commit the internal repo holds: `agent/...` branches, older commits and the deployed commit included |
-| Always required                             | A full 40-character SHA, in the internal repo, supporting the installer                     | The same                                                                                                 |
-| A database ahead of the code                | A takeover refuses it                                                                       | Accepted (a takeover still needs an administrator)                                                       |
-| Migration safety checks for destructive SQL | Run                                                                                         | Run                                                                                                      |
-| New container images                        | Replace the running ones in two steps                                                       | Replace them all in one step, your own updates included                                                  |
-| This service's own code                     | Updates itself from the deployed commit                                                     | An agent deploy never replaces it; your updates still do                                                 |
-| Your updates                                | Latest release on your update channel, forward only, with your approval                     | The same                                                                                                 |
+|                                             | Off (default)                                                                               | On                                                                                                                                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Commits an agent may deploy                 | On GitHub `main`, newer than the deployed commit, with the internal `main` following GitHub | Any commit the internal repo holds: `agent/...` branches, older commits and the deployed commit included                                      |
+| Always required                             | A full 40-character SHA, in the internal repo, supporting the installer                     | The same                                                                                                                                      |
+| A database ahead of the code                | A takeover refuses it                                                                       | Accepted (a takeover still needs an administrator)                                                                                            |
+| Migration safety checks for destructive SQL | Run                                                                                         | Run                                                                                                                                           |
+| New container images                        | Replace the running ones in two steps                                                       | Replace them all in one step, your own updates included                                                                                       |
+| Newer packages inside container images      | Picked up by the next deploy (in images SAM published: by the next release)                 | Picked up by the first deploy a day or more after the last full build, security fixes included (in images SAM published: by the next release) |
+| This service's own code                     | Updates itself from the deployed commit                                                     | An agent deploy never replaces it; your updates still do                                                                                      |
+| Your updates                                | Latest release on your update channel, forward only, with your approval                     | The same                                                                                                                                      |
 
 **Deploy queue.** One agent at a time may deploy, in reservation order
 (`apps/installer/src/service/agent-queue.ts`). It follows the same rules the staging GitHub
@@ -558,7 +566,10 @@ longer sync with SAM's `main`
    and `R2_SECRET_ACCESS_KEY` in `scripts/deploy/configure-secrets.sh`). Revoke the old ones in
    Cloudflare and delete the secrets from the fork's GitHub Environment, including its copy of the
    passphrase. One exception: other Worker secrets are left as they are, so if the same token was
-   also set as `DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN` or `CF_AIG_TOKEN`, replace those first.
+   also set as `CF_AIG_TOKEN`, replace that one first. SAM no longer uses
+   `DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN` or `DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID`. If you
+   set them, delete those GitHub secrets and revoke the token in Cloudflare; each deploy removes the
+   Worker's copies.
    Keep your own copy of the passphrase somewhere safe; the service cannot show it back to you.
 
 The takeover deploys the installer's approved source over your deployment. It first checks that
@@ -715,6 +726,13 @@ The permissions the sign-in asks for are the ones an installation needs, includi
 R2, D1, Containers, Pages, DNS, certificates, Workers routes, Workers AI, AI Gateway, API tokens,
 email sending and routing, Cloudflare Tunnel, and Cloudflare Artifacts (the full list is
 `FULL_SCOPES` in `apps/installer/scripts/deploy.mjs`).
+
+The runtime credential includes **Cloudflare One Connector: cloudflared → Edit**
+(`RUNTIME_ACCOUNT` in `apps/installer/src/credentials.ts`), so new VMs use Cloudflare Tunnel, SAM's
+default VM transport. An installation whose runtime token lacks it, and has never created a
+Cloudflare tunnel, falls back to the deprecated public-IP transport with a warning in **Admin →
+Errors**; one that has created tunnels refuses to create new VMs until the permission is restored. See
+[VM transport and TLS](/docs/reference/configuration/#vm-transport-and-tls).
 
 ## Installer options
 

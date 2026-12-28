@@ -80,7 +80,7 @@ func (r *Reporter) switchSessionLocked(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.SessionDrainTimeout)
 	defer cancel()
 	var terminalDrainError error
-	for r.quarantineBlockedSession != oldID && r.authToken != "" && r.credentialWait.rejectedToken != r.authToken && !r.terminalPersistenceFailure && !r.messageLimitReached {
+	for r.quarantineBlockedSession != oldID && r.authToken != "" && r.credentialWait.rejectedToken != r.authToken && !r.terminalPersistenceFailure && !r.nodeCallbacksPaused.Load() && !r.messageLimitReached {
 		batch, err := r.readBatch()
 		if err != nil {
 			return err
@@ -93,12 +93,15 @@ func (r *Reporter) switchSessionLocked(id string) error {
 			return err
 		}
 		url := strings.TrimRight(r.cfg.Endpoint, "/") + "/api/workspaces/" + r.workspaceID + "/messages"
-		status, _, err := r.doPostWithContext(ctx, url, r.authToken, body)
-		if status == 401 {
+		answer, err := r.doPostWithContext(ctx, url, r.authToken, body)
+		status := answer.status
+		// Only SAM's own refusal pauses the credential or ends persistence; any
+		// other answer leaves the rows to the quarantine below, kept for export.
+		if answer.samRefusal && status == 401 {
 			r.credentialWait = credentialWait{rejectedToken: r.authToken, since: r.now()}
 			slog.Warn("messagereport: handoff delivery paused on rejected credential", "workspaceId", r.workspaceID, "oldSessionId", oldID, "newSessionId", id)
 		}
-		if isTerminalBatchResponse(status) {
+		if answer.samRefusal && isTerminalBatchResponse(status) {
 			r.terminalPersistenceFailure = true
 			r.terminalPersistenceReason = fmt.Sprintf("message handoff returned terminal status %d", status)
 			terminalDrainError = fmt.Errorf("messagereport: %s", r.terminalPersistenceReason)

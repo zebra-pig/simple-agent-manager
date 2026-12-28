@@ -84,7 +84,7 @@ func TestGetAgentCommandInfo_OAuthToken(t *testing.T) {
 			credentialKind: "api-key",
 			wantCommand:    "vibe-acp",
 			wantEnvVar:     "MISTRAL_API_KEY",
-			wantInstallCmd: `curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && UV_TOOL_DIR=/opt/uv-tools UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet`,
+			wantInstallCmd: uvInstallScript + "uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet\n",
 		},
 		{
 			name:           "Amp uses API key",
@@ -92,7 +92,7 @@ func TestGetAgentCommandInfo_OAuthToken(t *testing.T) {
 			credentialKind: "api-key",
 			wantCommand:    "acp-amp",
 			wantEnvVar:     "AMP_API_KEY",
-			wantInstallCmd: `curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && UV_TOOL_DIR=/opt/uv-tools UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install acp-amp==0.1.3 --with agent-client-protocol==0.7.1 --with amp-sdk==0.1.2 --with pydantic==2.12.5 --with pydantic-core==2.41.5 --with annotated-types==0.7.0 --with typing-inspection==0.4.2 --with typing-extensions==4.15.0 --python 3.12 --quiet && npm install -g @ampcode/cli@0.0.1790261352-g2ab14a`,
+			wantInstallCmd: uvInstallScript + "uv tool install --reinstall --no-cache acp-amp==0.1.3 --with agent-client-protocol==0.7.1 --with amp-sdk==0.1.2 --with pydantic==2.12.5 --with pydantic-core==2.41.5 --with annotated-types==0.7.0 --with typing-inspection==0.4.2 --with typing-extensions==4.15.0 --python 3.12 --quiet\n",
 		},
 	}
 
@@ -485,7 +485,7 @@ func TestGetAgentCommandInfoMistralVibe(t *testing.T) {
 	if info.envVarName != "MISTRAL_API_KEY" {
 		t.Fatalf("envVarName=%q, want %q", info.envVarName, "MISTRAL_API_KEY")
 	}
-	wantInstall := `curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && UV_TOOL_DIR=/opt/uv-tools UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet`
+	wantInstall := uvInstallScript + "uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet\n"
 	if info.installCmd != wantInstall {
 		t.Fatalf("installCmd=%q, want %q", info.installCmd, wantInstall)
 	}
@@ -529,11 +529,9 @@ func TestGetAgentCommandInfoAmp(t *testing.T) {
 	}
 	// Verify key parts of installCmd rather than exact match (it includes post-install patches)
 	for _, want := range []string{
-		"uv tool install acp-amp==0.1.3",
+		"uv tool install --reinstall --no-cache acp-amp==0.1.3",
 		"--with amp-sdk==0.1.2",
 		"npm install -g @ampcode/cli@0.0.1790261352-g2ab14a",
-		"Patched acp-amp: error handling + MCP config wrapping",
-		"visibility default to private",
 	} {
 		if !strings.Contains(info.installCmd, want) {
 			t.Fatalf("installCmd missing %q, got %q", want, info.installCmd)
@@ -577,7 +575,7 @@ func TestAgentInstallScriptAmpIncludesNodeBootstrap(t *testing.T) {
 		t.Fatalf("agentInstallScript did not inject Node.js bootstrap for amp")
 	}
 	// The original install command must still be present after the preamble.
-	if !strings.Contains(script, "uv tool install acp-amp") {
+	if !strings.Contains(script, "uv tool install --reinstall --no-cache acp-amp") {
 		t.Fatalf("agentInstallScript lost the uv install portion")
 	}
 	if !strings.Contains(script, "npm install -g @ampcode/cli@0.0.1790261352-g2ab14a") {

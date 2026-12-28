@@ -6,6 +6,8 @@ import { log } from '../lib/logger';
 export const LIFECYCLE_PHASES = [
   'packages',
   'docker',
+  'buildx-plugin',
+  'compose-plugin',
   'docker-model-runner',
   'firewall',
   'tls-permissions',
@@ -170,7 +172,7 @@ export async function storeLifecyclePhaseTimings(
 /** Log and store a VM agent timing summary. One D1 round trip; never throws. */
 export async function recordLifecycleTimings(
   db: D1Database,
-  operation: 'provision' | 'workspace' | 'sleep' | 'checkpoint' | 'wake',
+  operation: 'provision' | 'workspace' | 'github_cli' | 'sleep' | 'checkpoint' | 'wake',
   timings: unknown,
   identity: LifecyclePhaseIdentity,
   outcome: 'success' | 'error' = 'success'

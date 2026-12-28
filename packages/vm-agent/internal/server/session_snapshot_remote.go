@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/workspace/vm-agent/internal/childenv"
 	"github.com/workspace/vm-agent/internal/config"
-	"os"
 	"os/exec"
 )
 
@@ -13,7 +13,7 @@ import (
 // refs on stdout. Never put tracing on stdout: a local upload-pack inherits it
 // and would corrupt the transport. Packet data is parsed in memory, never logged.
 func snapshotRemoteAdvertisement(ctx context.Context, workDir string, server *Server, target *containerSnapshotTarget) (string, error) {
-	args := []string{"-c", "protocol.version=2", "ls-remote", "--symref", "--", "origin", "HEAD", "refs/tags/archive/*"}
+	args := append(append([]string{}, snapshotStalledDownloadOptions...), "-c", "protocol.version=2", "ls-remote", "--symref", "--", "origin", "HEAD", "refs/tags/archive/*")
 	var cmd *exec.Cmd
 	if target == nil && server.isStandaloneWorkspaceExec() {
 		target = &containerSnapshotTarget{workDir: workDir}
@@ -21,7 +21,7 @@ func snapshotRemoteAdvertisement(ctx context.Context, workDir string, server *Se
 	if target == nil {
 		cmd = exec.CommandContext(ctx, standaloneGitBinaryPath, args...)
 		cmd.Dir = workDir
-		cmd.Env = append(os.Environ(), "GIT_TRACE_PACKET=1")
+		cmd.Env = append(childenv.Environ(), "GIT_TRACE_PACKET=1")
 	} else {
 		var err error
 		cmd, err = server.workspaceExecCommandWithEnv(ctx, target.containerID, target.user, target.workDir, []string{"GIT_TRACE_PACKET=1"}, append([]string{"git"}, args...)...)

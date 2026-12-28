@@ -62,6 +62,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	devcontainerCacheMinFreeBytes, err := getEnvInt64Strict("DEVCONTAINER_CACHE_MIN_FREE_BYTES", DefaultDevcontainerCacheMinFreeBytes)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		// Node role
@@ -74,6 +78,11 @@ func Load() (*Config, error) {
 
 		ControlPlaneURL: controlPlaneURL,
 		JWKSEndpoint:    getEnv("JWKS_ENDPOINT", ""),
+
+		NodeControlPlaneURL:     getEnv("NODE_CONTROL_PLANE_URL", controlPlaneURL),
+		ResumeSessionsOnStart:   getEnvBool("RESUME_SESSIONS_ON_START", false),
+		WorkspaceFilesKept:      getEnvBool("WORKSPACE_FILES_KEPT", false),
+		GitCredentialHelperPath: getEnv("GIT_CREDENTIAL_HELPER_PATH", DefaultGitCredentialHelperPath),
 
 		// JWT settings - derived from control plane URL by default
 		JWTAudience: getEnv("JWT_AUDIENCE", "workspace-terminal"),
@@ -88,6 +97,9 @@ func Load() (*Config, error) {
 		NodeID:                              getEnv("NODE_ID", getEnv("WORKSPACE_ID", "")),
 		WorkspaceID:                         getEnv("WORKSPACE_ID", ""),
 		CallbackToken:                       callbackToken,
+		CallbackTokenFile:                   strings.TrimSpace(os.Getenv("CALLBACK_TOKEN_FILE")),
+		NodeCallbackRepairMinInterval:       positiveDurationOr(getEnvDuration("NODE_CALLBACK_REPAIR_MIN_INTERVAL", DefaultNodeCallbackRepairMinInterval), DefaultNodeCallbackRepairMinInterval),
+		NodeCallbackRepairBodyBytes:         getBoundedPositiveEnvInt("NODE_CALLBACK_REPAIR_BODY_BYTES", DefaultNodeCallbackRepairBodyBytes, MaxNodeCallbackRepairBodyBytes),
 		BootstrapToken:                      getEnv("BOOTSTRAP_TOKEN", ""),
 		Repository:                          repository,
 		Branch:                              getEnv("BRANCH", "main"),
@@ -114,10 +126,13 @@ func Load() (*Config, error) {
 		SessionSnapshotProgressReportInterval:      getEnvDuration("SESSION_SNAPSHOT_PROGRESS_REPORT_INTERVAL", DefaultSessionSnapshotProgressReportInterval),
 		SessionSnapshotProgressReportTimeout:       getEnvDuration("SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT", DefaultSessionSnapshotProgressReportTimeout),
 		SessionSnapshotUploadResponseHeaderTimeout: getEnvDuration("SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT", DefaultSessionSnapshotUploadResponseHeaderTimeout),
-		CookieName:                                 getEnv("COOKIE_NAME", "vm_session"),
+		CookieName:                                 getEnv("COOKIE_NAME", "vm_session"), // the Worker scopes vm_session* by name (apps/api/src/lib/workspace-session-cookies.ts)
 		CookieSecure:                               getEnvBool("COOKIE_SECURE", true),
 
-		HeartbeatInterval: getEnvDuration("HEARTBEAT_INTERVAL", 60*time.Second),
+		HeartbeatInterval:     getEnvDuration("HEARTBEAT_INTERVAL", DefaultNodeHeartbeatInterval),
+		NodeCallbackRetryMax:  positiveDurationOr(getEnvDuration("NODE_CALLBACK_RETRY_MAX", DefaultNodeCallbackRetryMax), DefaultNodeCallbackRetryMax),
+		NodeReadyRetryInitial: positiveDurationOr(getEnvDuration("NODE_READY_RETRY_INITIAL", DefaultNodeReadyRetryInitial), DefaultNodeReadyRetryInitial),
+		NodeReadyMaxAttempts:  getBoundedPositiveEnvInt("NODE_READY_MAX_ATTEMPTS", DefaultNodeReadyMaxAttempts, MaxNodeReadyMaxAttempts),
 
 		// HTTP server timeouts - configurable per constitution
 		HTTPReadTimeout:     getEnvDuration("HTTP_READ_TIMEOUT", 15*time.Second),
@@ -131,6 +146,7 @@ func Load() (*Config, error) {
 
 		// ACP settings - configurable per constitution principle XI
 		CodexRuntimeInstallTimeout:        getEnvDuration("CODEX_RUNTIME_INSTALL_TIMEOUT", DefaultCodexRuntimeInstallTimeout),
+		GitHubCLIInstallTimeout:           getEnvDuration("GH_CLI_INSTALL_TIMEOUT", DefaultGitHubCLIInstallTimeout),
 		CodexRuntimeInstallKillGrace:      getEnvDuration("CODEX_RUNTIME_INSTALL_KILL_GRACE", DefaultCodexRuntimeInstallKillGrace),
 		ACPInitTimeoutMs:                  getEnvInt("ACP_INIT_TIMEOUT_MS", 30000),
 		ACPInitializeTimeoutMs:            getEnvInt("ACP_INITIALIZE_TIMEOUT_MS", 0),   // 0 = use ACPInitTimeoutMs
@@ -202,12 +218,11 @@ func Load() (*Config, error) {
 		WorkspaceBuildQueueDepth: getBoundedPositiveEnvInt("WORKSPACE_BUILD_QUEUE_DEPTH", DefaultWorkspaceBuildQueueDepth, MaxWorkspaceBuildQueueDepth),
 
 		// Devcontainer cache settings — opportunistic image caching.
-		DevcontainerCacheEnabled:     getEnvBool("DEVCONTAINER_CACHE_ENABLED", false),
-		DevcontainerCacheRegistry:    getEnv("DEVCONTAINER_CACHE_REGISTRY", "ghcr.io"),
-		DevcontainerCacheUsername:    getEnv("DEVCONTAINER_CACHE_USERNAME", ""),
-		DevcontainerCachePassword:    getEnv("DEVCONTAINER_CACHE_PASSWORD", ""),
-		DevcontainerCacheRef:         getEnv("DEVCONTAINER_CACHE_REF", ""),
-		DevcontainerCachePushTimeout: getEnvDuration("DEVCONTAINER_CACHE_PUSH_TIMEOUT", DefaultDevcontainerCachePushTimeout),
+		DevcontainerCacheEnabled:         getEnvBool("DEVCONTAINER_CACHE_ENABLED", false),
+		DevcontainerCacheDir:             getEnv("DEVCONTAINER_CACHE_DIR", DefaultDevcontainerCacheDir),
+		DevcontainerCacheDownloadTimeout: getEnvDuration("DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT", DefaultDevcontainerCacheDownloadTimeout),
+		DevcontainerCachePushTimeout:     getEnvDuration("DEVCONTAINER_CACHE_PUSH_TIMEOUT", DefaultDevcontainerCachePushTimeout),
+		DevcontainerCacheMinFreeBytes:    devcontainerCacheMinFreeBytes,
 
 		// Cloud provider (set via cloud-init)
 		Provider: getEnv("PROVIDER", ""),
@@ -241,6 +256,7 @@ func Load() (*Config, error) {
 		ResourceHistorySampleInterval:    getEnvDuration(EnvResourceHistorySampleInterval, 5*time.Second),
 		ResourceHistoryChunkInterval:     getEnvDuration(EnvResourceHistoryChunkInterval, 15*time.Minute),
 		ResourceHistorySpoolDir:          getEnv(EnvResourceHistorySpoolDir, "/var/lib/vm-agent/resource-history"),
+		ResourceUsageURL:                 getEnv(EnvResourceUsageURL, ""),
 		ResourceHistorySpoolMaxBytes:     getEnvInt64(EnvResourceHistorySpoolMaxBytes, DefaultResourceHistorySpoolMaxBytes),
 		ResourceHistoryUploadTimeout:     getEnvDuration(EnvResourceHistoryUploadTimeout, 10*time.Second),
 		ResourceHistoryMaxSamples:        getBoundedPositiveEnvInt(EnvResourceHistoryMaxSamples, DefaultResourceHistoryMaxSamples, MaxResourceHistoryMaxSamples),
@@ -285,10 +301,21 @@ func Load() (*Config, error) {
 		WorkspaceCallbackTokenRenewalRetryInitial: positiveDurationOr(getEnvDuration("WORKSPACE_CALLBACK_TOKEN_RENEWAL_RETRY_INITIAL", DefaultWorkspaceCallbackTokenRenewalRetryInitial), DefaultWorkspaceCallbackTokenRenewalRetryInitial),
 		WorkspaceCallbackTokenRenewalRetryMax:     positiveDurationOr(getEnvDuration("WORKSPACE_CALLBACK_TOKEN_RENEWAL_RETRY_MAX", DefaultWorkspaceCallbackTokenRenewalRetryMax), DefaultWorkspaceCallbackTokenRenewalRetryMax),
 
-		McpTokenRotationTimeout:     positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_TIMEOUT", DefaultMcpTokenRotationTimeout), DefaultMcpTokenRotationTimeout),
-		McpTokenRotationMaxAttempts: getBoundedPositiveEnvInt("MCP_TOKEN_ROTATION_MAX_ATTEMPTS", DefaultMcpTokenRotationMaxAttempts, MaxMcpTokenRotationMaxAttempts),
-		McpTokenRotationRetryDelay:  positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_RETRY_DELAY", DefaultMcpTokenRotationRetryDelay), DefaultMcpTokenRotationRetryDelay),
-		McpTokenRotationBudget:      positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_BUDGET", DefaultMcpTokenRotationBudget), DefaultMcpTokenRotationBudget),
+		McpTokenRotationTimeout:       positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_TIMEOUT", DefaultMcpTokenRotationTimeout), DefaultMcpTokenRotationTimeout),
+		McpTokenRotationMaxAttempts:   getBoundedPositiveEnvInt("MCP_TOKEN_ROTATION_MAX_ATTEMPTS", DefaultMcpTokenRotationMaxAttempts, MaxMcpTokenRotationMaxAttempts),
+		McpTokenRotationRetryDelay:    positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_RETRY_DELAY", DefaultMcpTokenRotationRetryDelay), DefaultMcpTokenRotationRetryDelay),
+		McpTokenRotationBudget:        positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_BUDGET", DefaultMcpTokenRotationBudget), DefaultMcpTokenRotationBudget),
+		McpTokenRenewalTimeout:        positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_TIMEOUT", DefaultMcpTokenRenewalTimeout), DefaultMcpTokenRenewalTimeout),
+		McpTokenRenewalRetryDelay:     positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_RETRY_DELAY", DefaultMcpTokenRenewalRetryDelay), DefaultMcpTokenRenewalRetryDelay),
+		McpTokenRenewalMaxRetryDelay:  positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_MAX_RETRY_DELAY", DefaultMcpTokenRenewalMaxRetryDelay), DefaultMcpTokenRenewalMaxRetryDelay),
+		McpTokenRenewalSettlingWindow: positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_SETTLING_WINDOW", DefaultMcpTokenRenewalSettlingWindow), DefaultMcpTokenRenewalSettlingWindow),
+
+		SamToolsProxyEnabled:               getEnvBool("SAM_TOOLS_PROXY_ENABLED", DefaultSamToolsProxyEnabled),
+		SamToolsProxyResponseHeaderTimeout: positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_RESPONSE_HEADER_TIMEOUT", DefaultSamToolsProxyResponseHeaderTimeout), DefaultSamToolsProxyResponseHeaderTimeout),
+		SamToolsProxyReadHeaderTimeout:     positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_READ_HEADER_TIMEOUT", DefaultSamToolsProxyReadHeaderTimeout), DefaultSamToolsProxyReadHeaderTimeout),
+		SamToolsProxyMaxIdleConnsPerHost:   getEnvInt("SAM_TOOLS_PROXY_MAX_IDLE_CONNS_PER_HOST", DefaultSamToolsProxyMaxIdleConnsPerHost),
+		SamToolsProxyInspectTimeout:        positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_INSPECT_TIMEOUT", DefaultSamToolsProxyInspectTimeout), DefaultSamToolsProxyInspectTimeout),
+		SamToolsProxyIdleTimeout:           positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_IDLE_TIMEOUT", DefaultSamToolsProxyIdleTimeout), DefaultSamToolsProxyIdleTimeout),
 
 		// Error reporting settings - configurable per constitution principle XI
 		ErrorReportFlushInterval:  getEnvDuration("ERROR_REPORT_FLUSH_INTERVAL", 30*time.Second),

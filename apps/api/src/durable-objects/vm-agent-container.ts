@@ -14,6 +14,7 @@ import { commitContainerWakeFromSleep } from '../services/container-wake-commit'
 import { loadInstantRestoreWorkspace } from '../services/instant-restore-workspace';
 import {
   instantFailedRestoreStart,
+  instantRecoveryPointStart,
   instantTranscriptFallbackStart,
 } from '../services/instant-transcript-fallback';
 import { signCallbackToken, signNodeCallbackToken, signNodeManagementToken } from '../services/jwt';
@@ -737,7 +738,7 @@ export class VmAgentContainer extends Container<Env> {
         return;
       }
       if (config) {
-        await persistRuntimeSleepingAfterRevokedWake(this.env, config).catch(() => undefined);
+        await persistRuntimeSleepingAfterRevokedWake(this.env, config);
       }
       await this.ctx.storage.delete(SOURCE_TASK_WAKE_GUARD_KEY);
       await this.ctx.storage.put('lifecycleStatus', 'sleeping' satisfies LifecycleStatus);
@@ -1119,7 +1120,9 @@ export class VmAgentContainer extends Container<Env> {
         } catch {
           // An explicit restored status is required before D1 can become running.
         }
-        if (restored?.status !== 'restored') {
+        if (restored?.status === 'degraded')
+          freshStart = await instantRecoveryPointStart(this.env, freshStartInput, restored);
+        if (restored?.status !== 'restored' && !freshStart) {
           const lastAttempt = restoring.attempts >= this.getRuntimeSettings().recoveryMaxAttempts;
           if (restored?.status !== 'degraded' || !lastAttempt)
             return this.degradeRecovery(restoring, 'restore_status', target);
@@ -1494,7 +1497,10 @@ export class VmAgentContainer extends Container<Env> {
     }
     const snapshotGeneration = snapshot.snapshotGeneration;
     const claimId = crypto.randomUUID();
-    let pointOfNoReturn = snapshot.sleepStatus === 'sleeping' && Boolean(snapshot.sleepingAt);
+    // A wake that never committed left these markers; no grant runs, so the row write retires.
+    const sleepAlreadyCommitted =
+      snapshot.sleepStatus === 'sleeping' && Boolean(snapshot.sleepingAt);
+    let pointOfNoReturn = sleepAlreadyCommitted;
     if (!pointOfNoReturn) {
       // Another owner (normally the scheduled VM-neutral sleep transaction) is
       // already preparing/stopping this runtime. It will call sleepForUser()
@@ -1518,6 +1524,9 @@ export class VmAgentContainer extends Container<Env> {
         if (!(await verifySessionSnapshotArtifactsForSleep(this.env, snapshot))) {
           throw new Error('Container snapshot artifacts failed durable R2 verification');
         }
+        // `aborted` keeps the container awake and open to requests, so the question can arrive.
+        const { askInstantAgentBeforeSleep } = await import('../services/session-sleep-question');
+        if (await askInstantAgentBeforeSleep(this.env, { claimId, snapshot })) return 'aborted';
         if (
           !(await beginSessionSnapshotStopping(
             db,
@@ -1535,8 +1544,10 @@ export class VmAgentContainer extends Container<Env> {
       // Each write is idempotent. Once `stopping` is durable, any interruption
       // rolls forward from the scheduled sweeper; the request gate stays closed.
       await projectDataService.sleepSession(this.env, config.projectId, config.chatSessionId);
-      await persistRuntimeSleeping(this.env, config);
-      if (!(snapshot.sleepStatus === 'sleeping' && snapshot.sleepingAt)) {
+      await persistRuntimeSleeping(this.env, config, {
+        retireCredentials: sleepAlreadyCommitted,
+      });
+      if (!sleepAlreadyCommitted) {
         if (
           !(await finalizeSessionSnapshotSleeping(
             db,

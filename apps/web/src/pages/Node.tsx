@@ -6,6 +6,8 @@ import { Rocket } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 
+import { MachineTools } from '../components/machine/MachineTools';
+import { OwnMachineActions } from '../components/machine/OwnMachineActions';
 import { DockerSection } from '../components/node/DockerSection';
 import { LogsSection } from '../components/node/LogsSection';
 import { NodeEventsSection } from '../components/node/NodeEventsSection';
@@ -34,6 +36,9 @@ import { NODE_DETAIL_POLL_MS, NODE_EVENTS_POLL_MS } from '../lib/poll-intervals'
 /** Statuses SAM leaves a node in after its own teardown attempt failed. */
 const MANUAL_DELETION_NODE_STATUSES: readonly string[] = ['destroying', 'deleting', 'error'];
 
+/** A chat is open in these: its agent stops when the machine's Docker restarts. */
+const OPEN_WORKSPACE_STATUSES: readonly string[] = ['creating', 'running', 'recovery'];
+
 export function Node() {
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
@@ -51,12 +56,11 @@ export function Node() {
   const [error, setError] = useState<string | null>(null);
 
   const { systemInfo, loading: sysInfoLoading } = useNodeSystemInfo(id, node?.status);
+  const isOwnMachine = node?.nodeClass === 'user-owned';
   const isDeploymentNode = node?.nodeRole === 'deployment';
   // SAM's own teardown already failed for these. The API makes the final call.
   const canConfirmManualDeletion =
-    !!node &&
-    node.nodeClass !== 'user-owned' &&
-    MANUAL_DELETION_NODE_STATUSES.includes(node.status as string);
+    !!node && !isOwnMachine && MANUAL_DELETION_NODE_STATUSES.includes(node.status as string);
   const deploymentEnvironments = node?.deploymentEnvironments ?? [];
 
   const loadNode = useCallback(async () => {
@@ -248,7 +252,7 @@ export function Node() {
   };
 
   return (
-    <PageLayout title="Node" maxWidth="xl">
+    <PageLayout title={isOwnMachine ? 'Your machine' : 'Node'} maxWidth="xl">
       {/* Breadcrumb navigation */}
       <nav
         className="flex flex-wrap items-center gap-2 mb-4 text-fg-muted"
@@ -276,28 +280,33 @@ export function Node() {
         </span>
       </nav>
 
+      {/* SAM cannot power off a person's own machine, and never deletes the computer itself. */}
+      {node && isOwnMachine && <OwnMachineActions node={node} onChanged={() => void loadNode()} />}
+
       {/* Action buttons */}
-      <div className="flex items-center gap-3 mb-6 flex-wrap">
-        <Button
-          variant="secondary"
-          onClick={handleStop}
-          disabled={stopping || deleting || !node || node.status === 'stopped'}
-        >
-          {stopping ? 'Stopping...' : 'Stop Node'}
-        </Button>
-        <Button variant="danger" onClick={handleDelete} disabled={stopping || deleting || !node}>
-          {deleting ? 'Deleting...' : isDeploymentNode ? 'Delete Node Only' : 'Delete Node'}
-        </Button>
-        {canConfirmManualDeletion && (
+      {!isOwnMachine && (
+        <div className="flex items-center gap-3 mb-6 flex-wrap">
           <Button
-            variant="ghost"
-            onClick={() => void handleConfirmManualDeletion()}
-            disabled={stopping || deleting}
+            variant="secondary"
+            onClick={handleStop}
+            disabled={stopping || deleting || !node || node.status === 'stopped'}
           >
-            I already deleted this server
+            {stopping ? 'Stopping...' : 'Stop Node'}
           </Button>
-        )}
-      </div>
+          <Button variant="danger" onClick={handleDelete} disabled={stopping || deleting || !node}>
+            {deleting ? 'Deleting...' : isDeploymentNode ? 'Delete Node Only' : 'Delete Node'}
+          </Button>
+          {canConfirmManualDeletion && (
+            <Button
+              variant="ghost"
+              onClick={() => void handleConfirmManualDeletion()}
+              disabled={stopping || deleting}
+            >
+              I already deleted this server
+            </Button>
+          )}
+        </div>
+      )}
 
       {error && (
         <div className="mb-4">
@@ -366,6 +375,15 @@ export function Node() {
           )}
 
           <NodeOverviewSection node={node} systemInfo={systemInfo} catalogs={catalogs} />
+
+          {isOwnMachine && (
+            <MachineTools
+              node={node}
+              openChats={
+                workspaces.filter((ws) => OPEN_WORKSPACE_STATUSES.includes(ws.status)).length
+              }
+            />
+          )}
 
           {node.status === 'running' && (
             <>

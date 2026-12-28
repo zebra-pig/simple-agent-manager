@@ -9,12 +9,8 @@ import {
   pastLifetimeAdmissionCutoffColumnSql,
   resolvePlacementAdmissionPolicy,
 } from '../../services/node-lifetime-admission';
-import {
-  trustedWorkspaceNodeCapacityColumnsSql,
-} from '../../services/workspace-admission-sql';
-import {
-  loadActiveWorkspaceReservationUsage,
-} from '../../services/workspace-reservation-usage';
+import { trustedWorkspaceNodeCapacityColumnsSql } from '../../services/workspace-admission-sql';
+import { loadActiveWorkspaceReservationUsage } from '../../services/workspace-reservation-usage';
 import { evaluateReusableNodeCandidate, type RankedReusableNode } from './node-placement-candidate';
 import {
   currentReusableNodeIds,
@@ -40,8 +36,9 @@ export { releaseClaimedWarmNode, tryClaimWarmNode } from './warm-node-claim';
 /**
  * The best admitted running node for this run, or null when none can admit it.
  *
- * A node that is building another workspace is NOT refused: it queues this start behind its
- * single build slot, and the ranking prefers the shorter queue (`compareReusableHosts`). Only
+ * A node that is building another workspace is NOT refused: a full start queues behind its
+ * build slot (a lightweight start skips it), and the ranking prefers the shorter queue
+ * (`compareReusableHosts`). Only
  * capacity, telemetry, identity, authority, version and lifetime checks refuse a node, so a
  * busy-but-sufficient node never sends a run to provisioning.
  */
@@ -140,7 +137,11 @@ export async function findNodeWithCapacity(
       pastLifetimeAdmissionCutoff: number;
     }>();
 
-  if (!nodes.results.length) return null;
+  if (!nodes.results.length) {
+    // What an earlier look found is gone, and must not explain this one.
+    updatePlacementDiagnostics(state, { hosts: [] });
+    return null;
+  }
 
   const authoritativeNodes = await currentReusableNodeIds(state, rc, nodes.results);
 
@@ -183,7 +184,13 @@ export async function findNodeWithCapacity(
     return null;
   }
 
-  candidates.sort((a, b) => compareReusableHosts(state, a, b));
+  // The machine where this chat slept still has its files: no other host is as quick or as complete.
+  const hasItsFiles = (host: RankedReusableNode) =>
+    host.id === state.config.sleptIn?.nodeId &&
+    host.capacityPlacementSnapshot?.nodeClass === 'user-owned';
+  candidates.sort(
+    (a, b) => Number(hasItsFiles(b)) - Number(hasItsFiles(a)) || compareReusableHosts(state, a, b)
+  );
 
   const best = candidates[0];
   if (!best) {

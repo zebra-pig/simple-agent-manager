@@ -1,4 +1,4 @@
-import type { Task } from '@simple-agent-manager/shared';
+import type { Task, TaskSummary } from '@simple-agent-manager/shared';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -825,6 +825,63 @@ describe('ProjectChat new chat button', () => {
     expect(await screen.findAllByText('Mine, just created')).not.toHaveLength(0);
   });
 
+  it.each([
+    // A computer of one's own starts a chat at once, before the index has caught up.
+    { status: 'in_progress', executionStep: 'running', workspaceId: 'ws-new' },
+    { status: 'failed', executionStep: null, workspaceId: null },
+    { status: 'sleeping', executionStep: null, workspaceId: null },
+  ])(
+    'keeps the first chat of a project ($status) on the page while the index does not have it yet',
+    async (task) => {
+      const created = {
+        ...SESSION_1,
+        id: 'session-new',
+        topic: 'My first chat',
+        taskId: 'task-new',
+      };
+      let started = false;
+      mocks.listChatSessions.mockImplementation(
+        async (_project: string, params: { authoritative?: boolean }) =>
+          started && params.authoritative
+            ? { sessions: [created], total: 1 }
+            : { sessions: [], total: 0 }
+      );
+      mocks.listCredentials.mockResolvedValue([
+        { id: 'cred-1', provider: 'hetzner', name: 'My Hetzner', createdAt: Date.now() },
+      ]);
+      mocks.submitTask.mockImplementation(async () => {
+        started = true;
+        // The project's socket reports the chat before the start request is answered.
+        mocks.capturedOnSessionEvent?.({ type: 'session.created', payload: created });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return {
+          taskId: 'task-new',
+          sessionId: 'session-new',
+          branchName: 'sam/task-new',
+          status: 'queued',
+        };
+      });
+      mocks.getProjectTask.mockResolvedValue({ id: 'task-new', errorMessage: null, ...task });
+      renderProjectChat(`/projects/${PROJECT_ID}/chat`);
+      fireEvent.change(
+        await screen.findByPlaceholderText('Describe what you want the agent to do...'),
+        {
+          target: { value: 'Build an app' },
+        }
+      );
+      const reads = mocks.listChatSessions.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+      await waitFor(() => expect(mocks.listChatSessions.mock.calls.length).toBeGreaterThan(reads));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(screen.getByTestId('message-view')).toHaveTextContent('session-new');
+      expect(screen.getAllByText('My first chat')).not.toHaveLength(0);
+      expect(screen.queryByText('What do you want to build?')).not.toBeInTheDocument();
+    }
+  );
+
   it('keeps the newest task read when an older one finishes last', async () => {
     const waiting = {
       ...SESSION_1,
@@ -1111,6 +1168,100 @@ describe('ProjectChat new chat button', () => {
 
     const dialog = await screen.findByRole('dialog', { name: 'Task hierarchy' });
     expect(dialog).toHaveAttribute('data-focus-task-id', 'child-task');
+  });
+
+  it('asks for task summaries and renders the same sidebar from them as from full tasks', async () => {
+    const at = Date.now() - 60 * 60 * 1000;
+    const chat = (taskId: string, status: string, topic: string) => ({
+      ...SESSION_2,
+      id: `chat-${taskId}`,
+      taskId,
+      topic,
+      status,
+      startedAt: at,
+      createdAt: at,
+      lastMessageAt: at,
+      endedAt: status === 'stopped' ? at : null,
+    });
+    mocks.listChatSessions.mockResolvedValue({
+      sessions: [
+        chat('parent', 'active', 'Parent work'),
+        chat('blocked', 'active', 'Waiting work'),
+        chat('failed', 'stopped', 'Broken work'),
+        chat('connector', 'stopped', 'Desk work'),
+      ],
+      total: 4,
+    });
+    const long = 'A long prompt. '.repeat(200);
+    const fullTasks = [
+      makeTask({ id: 'parent', title: 'Parent work', status: 'in_progress', description: long }),
+      makeTask({
+        id: 'blocked',
+        title: 'Waiting work',
+        status: 'queued',
+        parentTaskId: 'parent',
+        dispatchDepth: 1,
+        triggeredBy: 'mcp',
+        blocked: true,
+        description: long,
+      }),
+      makeTask({ id: 'failed', title: 'Broken work', status: 'failed', errorMessage: 'Crashed' }),
+      makeTask({
+        id: 'connector',
+        title: 'Desk work',
+        taskMode: 'conversation',
+        triggeredBy: 'connector',
+        connectorClientName: 'Desk client',
+      }),
+    ];
+    const summaries: TaskSummary[] = fullTasks.map((task) => ({
+      id: task.id,
+      title: task.title,
+      parentTaskId: task.parentTaskId,
+      status: task.status,
+      terminalReason: task.terminalReason,
+      errorMessage: task.errorMessage,
+      executionStep: task.executionStep,
+      blocked: task.blocked,
+      triggeredBy: task.triggeredBy,
+      connectorClientName: task.connectorClientName,
+      dispatchDepth: task.dispatchDepth,
+      taskMode: task.taskMode,
+    }));
+
+    // The real client call, so the request it makes is part of the test.
+    const { listProjectTasks } =
+      await vi.importActual<typeof import('../../../src/lib/api')>('../../../src/lib/api');
+    const renderSidebar = async (tasks: TaskSummary[]) => {
+      mocks.listProjectTasks.mockImplementation(listProjectTasks);
+      const fetchMock = vi.fn((_url: string) =>
+        Promise.resolve(Response.json({ tasks, nextCursor: null }))
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        const view = renderProjectChat();
+        fireEvent.click(await screen.findByRole('button', { name: /^History/ }));
+        await screen.findAllByText('Desk client');
+        await screen.findAllByText('Waiting on: Parent work');
+        await screen.findAllByLabelText('Has subtasks');
+        const html = screen.getByRole('button', { name: /^History/ }).closest('nav')?.innerHTML;
+        const url = fetchMock.mock.calls
+          .map(([input]) => new URL(String(input)))
+          .find(({ pathname }) => pathname === `/api/projects/${PROJECT_ID}/tasks`);
+        view.unmount();
+        return { html, url };
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    };
+
+    const fromFull = await renderSidebar(fullTasks);
+    const fromSummaries = await renderSidebar(summaries);
+
+    expect(fromSummaries.url?.searchParams.get('fields')).toBe('summary');
+    expect(fromSummaries.url?.searchParams.get('limit')).toBe('200');
+    expect(fromSummaries.html).toContain('Broken work');
+    expect(fromSummaries.html).toBe(fromFull.html);
   });
 
   it('groups the sidebar by state: attention, awake, sleeping, then folded history', async () => {

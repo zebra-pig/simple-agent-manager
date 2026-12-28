@@ -218,7 +218,8 @@ export function evaluateWorkspaceReservationCapacity(
     metrics,
     policy,
     active.activeCount === 0 && vcpu === null,
-    active.activeCount > 0 || node.nodeRole === 'deployment'
+    // A person's own machine is slower when it is busy, and usually has no other host to give way to.
+    (active.activeCount > 0 && node.nodeClass !== 'user-owned') || node.nodeRole === 'deployment'
   );
   if (measuredAdmissionReason) {
     if (active.activeCount > 0 || metrics !== null) {
@@ -340,6 +341,10 @@ export function usableMemoryMb(memoryMb: number, policy: WorkspaceAdmissionPolic
   return Math.max(0, memoryMb - policy.hostMemoryReserveMb);
 }
 
+/** The node stopped reporting; for a person's own machine that means it is offline. */
+export const STALE_TELEMETRY_REASON = 'node telemetry is stale';
+export const DISK_PRESSURE_REASON = 'disk pressure threshold reached';
+
 /**
  * Live-telemetry admission checks, split by whether the resource is compressible.
  *
@@ -370,7 +375,7 @@ function measuredAdmissionDiagnostic(
   if (!metrics) return 'occupied node has no resource telemetry';
   if (metrics.unsupportedVersion) return 'node resource telemetry version is unsupported';
   if (metrics.malformed) return 'node resource telemetry is malformed';
-  if (!metrics.fresh) return 'node telemetry is stale';
+  if (!metrics.fresh) return STALE_TELEMETRY_REASON;
   // Saturation still needs a reading to evaluate, so absent CPU telemetry keeps
   // failing closed exactly as before.
   if (metrics.cpuPercent === null && !allowUnknownCpuPressure) {
@@ -390,10 +395,10 @@ function measuredAdmissionDiagnostic(
     return 'CPU saturation ceiling reached';
   }
   if (metrics.diskPercent >= policy.diskPressureThresholdPercent) {
-    return 'disk pressure threshold reached';
+    return DISK_PRESSURE_REASON;
   }
-  // A workspace build in progress is NOT a veto. The node builds one workspace at a time, so a
-  // new placement queues behind it while its reservation is already charged above. Refusing a
+  // A workspace build in progress is NOT a veto. The node builds one full workspace at a time, so a
+  // new full placement queues behind it while its reservation is already charged above. Refusing a
   // busy-but-sufficient node only sent work to a fresh VM (#2065's expiry path); queue length is
   // a ranking preference instead (`startupBacklog`, `compareReusableHosts`).
   return null;

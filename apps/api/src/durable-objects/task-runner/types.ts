@@ -70,6 +70,12 @@ export interface StepResults {
   rankedStartupBacklog?: { nodeId: string; backlog: number } | null;
 }
 
+/** The workspace a chat slept in. A person's own machine still has its files. */
+export interface SleptIn {
+  workspaceId: string;
+  nodeId: string | null;
+}
+
 export interface TaskRunConfig {
   vmSize: VMSize;
   vmLocation: VMLocation;
@@ -84,6 +90,12 @@ export interface TaskRunConfig {
   preferredNodeId: string | null;
   /** Node that must not be reused for this run, e.g. the source of a resource eviction. */
   excludedNodeId?: string | null;
+  /**
+   * The workspace this chat slept in, and its node. A person's own machine keeps the files of a
+   * sleeping chat, so a wake goes there first and names the workspace whose files it wants. Any
+   * other node restores the backup. Absent on runs that are not a wake.
+   */
+  sleptIn?: SleptIn | null;
   userName: string | null;
   userEmail: string | null;
   githubId: string | null;
@@ -215,6 +227,8 @@ export interface TaskRunnerState {
   admissionLeaseToken?: number | null;
   /** Set when we started waiting for agent ready — used for timeout detection */
   agentReadyStartedAt: number | null;
+  /** Set when this run or wake started waiting for a person's own machine to update itself. */
+  machineUpdateWaitStartedAt?: number;
   /**
    * Consecutive final-reservation refusals in this run (`workspace-placement-rejection.ts`).
    * Reset on successful reservation or the single provisioned-node fallback. At the configured
@@ -255,6 +269,20 @@ export interface StartTaskInput {
   projectId: string;
   userId: string;
   config: TaskRunConfig;
+  /**
+   * Where the caller created this object and what start measurement to run. Diagnostic only and
+   * not persisted: the runner never branches on it except to run the placement probe.
+   */
+  placement?: TaskRunnerPlacementProbeInput | null;
+}
+
+/** Placement facts the Worker knows when it creates a TaskRunner (`services/task-runner-placement.ts`). */
+export interface TaskRunnerPlacementProbeInput {
+  callerColo: string | null;
+  locationHint: string | null;
+  hintSource: string;
+  probeSamples: number;
+  probeTimeoutMs: number;
 }
 
 /**

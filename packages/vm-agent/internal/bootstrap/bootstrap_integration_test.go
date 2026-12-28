@@ -421,7 +421,7 @@ echo '{"outcome":"success","containerId":"mock-container-id"}'
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		_, _ = ensureDevcontainerReady(ctx, cfg, "", "", "", "")
+		_, _ = ensureDevcontainerReady(ctx, cfg, "", "", "", nil)
 
 		args, err := os.ReadFile(argsFile)
 		if err != nil {
@@ -450,7 +450,7 @@ echo '{"outcome":"success","containerId":"mock-container-id"}'
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		_, _ = ensureDevcontainerReady(ctx, cfg, "", "", "", "")
+		_, _ = ensureDevcontainerReady(ctx, cfg, "", "", "", nil)
 
 		args, err := os.ReadFile(argsFile)
 		if err != nil {
@@ -584,9 +584,21 @@ func TestIntegration_EnsureGitCredentialHelper(t *testing.T) {
 	git("init", cfg.ContainerWorkDir)
 	const existing = "https://example.test/other.git"
 	git("-C", cfg.ContainerWorkDir, "remote", "add", "sam", existing)
+	// A clone without old file contents, used by a git that is too old to see that.
+	git("-C", cfg.ContainerWorkDir, "config", "remote.origin.promisor", "true")
+	oldGit := `real=$(command -v git); printf '#!/bin/sh\n[ "$1" = version ] && { echo "git version 2.20.1"; exit; }\nexec %s "$@"\n' "$real" > /usr/local/bin/git && chmod 755 /usr/local/bin/git`
+	if out, err := exec.CommandContext(ctx, "/usr/bin/docker", "exec", "--user", "root", containerID, "sh", "-c", oldGit).CombinedOutput(); err != nil {
+		t.Fatalf("install old git: %v: %s", err, out)
+	}
 
+	if err := ensureContainerGitCanUseClone(ctx, cfg, nil); err != nil {
+		t.Fatalf("ensureContainerGitCanUseClone: %v", err)
+	}
 	if err := ensureGitCredentialHelper(ctx, cfg); err != nil {
 		t.Fatalf("ensureGitCredentialHelper: %v", err)
+	}
+	if got := git("-C", cfg.ContainerWorkDir, "config", "extensions.partialClone"); got != "origin" {
+		t.Errorf("extensions.partialClone = %q, want origin", got)
 	}
 
 	for name, want := range map[string]string{"sam": existing, "sam-internal": cfg.InternalGitURL} {
@@ -805,7 +817,7 @@ func TestIntegration_DevcontainerBuildWithConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady: %v", err)
 	}
 
@@ -911,7 +923,7 @@ func TestIntegration_DevcontainerWithRemoteUser(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady: %v", err)
 	}
 
@@ -1049,7 +1061,7 @@ RUN echo "dockerfile-build-marker" > /tmp/dockerfile-marker
 		t.Fatal("hasDevcontainerConfig() should return true for Dockerfile-based config")
 	}
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady with Dockerfile: %v", err)
 	}
 
@@ -1133,7 +1145,7 @@ func TestIntegration_DevcontainerWithFeatures(t *testing.T) {
 		t.Fatal("hasDevcontainerConfig() should return true for config with features")
 	}
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady: %v", err)
 	}
 
@@ -1182,7 +1194,7 @@ func TestIntegration_DevcontainerWithPostCreateCommand(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady: %v", err)
 	}
 
@@ -1231,7 +1243,7 @@ func TestIntegration_DevcontainerWithMultipleLifecycleHooks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady: %v", err)
 	}
 
@@ -1289,7 +1301,7 @@ func TestIntegration_DevcontainerWithRemoteEnv(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady: %v", err)
 	}
 
@@ -1363,7 +1375,7 @@ func TestIntegration_DevcontainerRootDevcontainerJson(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", ""); err != nil {
+	if _, err := ensureDevcontainerReady(ctx, cfg, "", "", "", nil); err != nil {
 		t.Fatalf("ensureDevcontainerReady with root .devcontainer.json: %v", err)
 	}
 
