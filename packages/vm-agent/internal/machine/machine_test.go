@@ -31,6 +31,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/workspace/vm-agent/internal/auth"
+	"github.com/workspace/vm-agent/internal/samtools"
 	"github.com/workspace/vm-agent/internal/sysinfo"
 )
 
@@ -126,6 +127,24 @@ func (f *fakeSAM) management(t *testing.T, node, workspace, user string) string 
 	return signed
 }
 
+// callback signs a workspace callback credential as SAM does (signCallbackToken in the API's jwt.ts):
+// generation is its cgen, ttl its remaining lifetime.
+func (f *fakeSAM) callback(t *testing.T, workspace, generation string, ttl time.Duration) string {
+	t.Helper()
+	claims := jwt.MapClaims{"iss": f.URL, "aud": "workspace-callback", "sub": workspace, "workspace": workspace,
+		"type": "callback", "scope": "workspace", "iat": time.Now().Unix(), "exp": time.Now().Add(ttl).Unix()}
+	if generation != "" {
+		claims["cgen"] = generation
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["kid"] = "k"
+	signed, err := token.SignedString(f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
 // stubLauncher stands in for a slot's agent process with a listener of its own.
 type stubLauncher struct {
 	mu      sync.Mutex
@@ -137,14 +156,55 @@ type stubLauncher struct {
 	unknown error // what Address answers when Docker itself is away
 	// removeFails is how often Remove fails before it works.
 	removeFails int
+	// walkWaits are the workspaces whose removal waits for a walk shared by every slot.
+	walkWaits map[string]bool
 	// shields is what ShieldsSecret answers.
 	shields bool
-	hits    []seen
-	uses    map[string][]usedPart
-	hangs   string // the workspace that gives no answer when it is measured
+	// noAIRoute models a launcher whose machine service does not carry a chat's AI calls.
+	noAIRoute bool
+	hits      []seen
+	uses      map[string][]usedPart
+	hangs     string // the workspace that gives no answer when it is measured
+	// namespaces is each running slot's network namespace identity; a start gives it a new one.
+	// Listeners open on the test's own loopback (Path is empty).
+	namespaces map[string]string
+	// namespaceErr is what Namespace answers instead, and changeNamespace runs on its every call.
+	namespaceErr    error
+	changeNamespace func(id string)
+	// refuses is a path the slot's agent answers 403; drops is one whose answer it never sends.
+	refuses string
+	drops   string
+	// declines is a stop the slot's agent answers as it does a resume attempt that no longer owns the
+	// chat: 200 with {"stopped":false}. Other stops answer with the chat's record.
+	declines string
+	// holds is a path whose answer waits until release is closed.
+	holds   string
+	release chan struct{}
+	// guardErr is what GuardSamTools answers, and probes are the ports it was asked to check at.
+	// guardTakes is how long each check takes; guardOverlap and guardCanceled record a check that ran
+	// alongside another, or with an ended context.
+	guardErr      error
+	probes        []int
+	guardTakes    time.Duration
+	guarding      int
+	guardOverlap  bool
+	guardCanceled bool
+	// holder is the user SamToolsPortHolder names (macLauncher), 0 for none found.
+	holder int
+	// beforeStart runs as Start begins, before anything of the slot runs.
+	beforeStart func(id string)
+}
+
+func (l *stubLauncher) waitsOnWalk(workspaceID string, _ time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.walkWaits[workspaceID]
 }
 
 func (l *stubLauncher) Start(ctx context.Context, spec launchSpec) (string, error) {
+	if l.beforeStart != nil {
+		l.beforeStart(spec.WorkspaceID)
+	}
 	if l.hang || l.late {
 		l.mu.Lock()
 		l.starts++
@@ -165,18 +225,72 @@ func (l *stubLauncher) Start(ctx context.Context, spec launchSpec) (string, erro
 			l.hits = append(l.hits, seen{r.Method, r.URL.Path, r.Header.Get("Authorization"), string(body)})
 			l.mu.Unlock()
 		}
-		reply(w, 200, map[string]string{"slot": spec.WorkspaceID})
+		if l.refusesPath(r.URL.Path) {
+			reply(w, http.StatusForbidden, map[string]string{"error": "no"})
+			return
+		}
+		l.mu.Lock()
+		drop := l.drops != "" && l.drops == r.URL.Path
+		l.mu.Unlock()
+		if drop {
+			panic(http.ErrAbortHandler) // the connection closes with no answer
+		}
+		l.mu.Lock()
+		declines := l.declines != "" && l.declines == r.URL.Path
+		held := l.holds != "" && l.holds == r.URL.Path
+		release := l.release
+		l.mu.Unlock()
+		if held {
+			<-release
+		}
+		switch {
+		case declines:
+			reply(w, 200, map[string]bool{"stopped": false})
+		case strings.HasSuffix(r.URL.Path, "/stop"):
+			reply(w, 200, map[string]string{"workspaceId": spec.WorkspaceID, "status": "stopped"})
+		default:
+			reply(w, 200, map[string]string{"slot": spec.WorkspaceID})
+		}
 	}))
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.starts++
 	l.servers[spec.WorkspaceID] = server
+	if l.namespaces == nil {
+		l.namespaces = map[string]string{}
+	}
+	ns := samtools.ContainerNamespace{ID: fmt.Sprintf("ns-%d", l.starts)}
+	l.namespaces[spec.WorkspaceID] = ns.ID
+	l.mu.Unlock()
+	if spec.Network != nil {
+		spec.Network(ns)
+	}
 	return server.Listener.Addr().String(), nil
+}
+
+func (l *stubLauncher) refusesPath(path string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.refuses != "" && l.refuses == path
+}
+
+func (l *stubLauncher) Namespace(_ context.Context, id string) (samtools.ContainerNamespace, error) {
+	if l.changeNamespace != nil {
+		l.changeNamespace(id)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.namespaceErr != nil {
+		return samtools.ContainerNamespace{}, l.namespaceErr
+	}
+	if l.servers[id] == nil {
+		return samtools.ContainerNamespace{}, errNotRunning
+	}
+	return samtools.ContainerNamespace{ID: l.namespaces[id]}, nil
 }
 
 func (l *stubLauncher) Tools(context.Context) error        { return nil }
 func (l *stubLauncher) Warm(context.Context, string) error { return nil }
-func (l *stubLauncher) Prepare(dir string) (place, error) {
+func (l *stubLauncher) Prepare(_ context.Context, dir string) (place, error) {
 	return place{Dir: dir, UserID: os.Getuid(), Ports: containerPorts}, os.MkdirAll(dir, 0o700)
 }
 
@@ -230,6 +344,32 @@ func (l *stubLauncher) Usage(ctx context.Context, id string) ([]usedPart, error)
 }
 
 func (l *stubLauncher) RemoveAll(context.Context) error { return nil }
+
+func (l *stubLauncher) SamToolsPorts(string) ([]int, error) { return nil, nil }
+func (l *stubLauncher) SamToolsProbes() []int               { return nil }
+
+// SamToolsNeedsStandIn and CarriesAIRoute answer what the real slot container launcher answers, so
+// the own Linux rig tests what an own Linux machine does: changing either answer there turns these
+// tests red. A test can model a launcher without the route (noAIRoute).
+func (l *stubLauncher) SamToolsNeedsStandIn() bool { return containerLauncher{}.SamToolsNeedsStandIn() }
+func (l *stubLauncher) CarriesAIRoute() bool {
+	return !l.noAIRoute && containerLauncher{}.CarriesAIRoute()
+}
+
+func (l *stubLauncher) GuardSamTools(ctx context.Context, probe int) error {
+	l.mu.Lock()
+	l.probes = append(l.probes, probe)
+	l.guarding++
+	l.guardOverlap = l.guardOverlap || l.guarding > 1
+	takes := l.guardTakes
+	l.mu.Unlock()
+	time.Sleep(takes)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.guarding--
+	l.guardCanceled = l.guardCanceled || ctx.Err() != nil
+	return l.guardErr
+}
 func (l *stubLauncher) ShieldsSecret() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -265,6 +405,9 @@ func newRigAt(t *testing.T, l launcher, layout Layout) *rig {
 	id := &Identity{NodeID: "NODE1", UserID: "user1", RuntimeIncarnationID: "inc1", CallbackToken: testNodeToken,
 		MachineKey: "key", ControlPlaneURL: sam.URL}
 	stub, _ := l.(*stubLauncher)
+	if hidden, ok := l.(noWalk); ok {
+		stub, _ = hidden.launcher.(*stubLauncher)
+	}
 	if stub != nil {
 		stub.servers = map[string]*httptest.Server{}
 	}
@@ -286,9 +429,10 @@ func newRigAt(t *testing.T, l launcher, layout Layout) *rig {
 		for _, slot := range slots.list() {
 			_ = l.Remove(context.Background(), slot.WorkspaceID)
 		}
+		slots.releaseAllSamToolsPorts()
 	})
 	return &rig{sam: sam, launcher: stub, slots: slots, layout: layout, id: id,
-		broker: &broker{cp: cp, slots: slots},
+		broker: &broker{cp: cp, slots: slots, verify: verifyWorkspaceTokenWith(validator)},
 		http:   (&server{id: id, cp: cp, slots: slots, jwt: validator, base: ctx}).routes()}
 }
 
@@ -875,7 +1019,7 @@ type processLauncher struct {
 
 func (l *processLauncher) Tools(context.Context) error        { return nil }
 func (l *processLauncher) Warm(context.Context, string) error { return nil }
-func (l *processLauncher) Prepare(dir string) (place, error) {
+func (l *processLauncher) Prepare(_ context.Context, dir string) (place, error) {
 	return place{Dir: dir, UserID: os.Getuid(), Ports: containerPorts}, os.MkdirAll(dir, 0o700)
 }
 
@@ -912,8 +1056,18 @@ func (l *processLauncher) Usage(ctx context.Context, id string) ([]usedPart, err
 	}
 	return processUsage(out)
 }
-func (l *processLauncher) RemoveAll(context.Context) error             { return nil }
-func (l *processLauncher) ShieldsSecret() bool                         { return false }
+func (l *processLauncher) RemoveAll(context.Context) error { return nil }
+func (l *processLauncher) ShieldsSecret() bool             { return false }
+
+// Namespace: the test's own loopback; nothing here delivers SAM tools.
+func (l *processLauncher) Namespace(context.Context, string) (samtools.ContainerNamespace, error) {
+	return samtools.ContainerNamespace{ID: "process"}, nil
+}
+func (l *processLauncher) SamToolsPorts(string) ([]int, error)         { return nil, nil }
+func (l *processLauncher) GuardSamTools(context.Context, int) error    { return nil }
+func (l *processLauncher) SamToolsProbes() []int                       { return nil }
+func (l *processLauncher) SamToolsNeedsStandIn() bool                  { return false }
+func (l *processLauncher) CarriesAIRoute() bool                        { return false }
 func (l *processLauncher) Remove(ctx context.Context, id string) error { return l.Stop(ctx, id) }
 func (l *processLauncher) Stop(_ context.Context, id string) error {
 	l.mu.Lock()
@@ -935,7 +1089,7 @@ func TestSlotRunsTheRealAgent(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", r.layout.Binary(), "../..").CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	listener, err := listenForSlots(r.layout.BrokerSocket())
+	listener, err := listenForSlotsWith(t.Context(), r.layout, net.Listen)
 	if err != nil {
 		t.Fatal(err)
 	}

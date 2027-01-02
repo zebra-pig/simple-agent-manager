@@ -1,10 +1,10 @@
 ---
 title: Session Resource History
-description: Read the CPU, memory, and I/O history SAM retains for a workspace so you can explain a crash, a slowdown, or an oversized machine.
+description: Read the CPU, memory, disk and network history SAM keeps for a chat, to explain a crash, a slowdown, an oversized machine or an unexpected connection.
 ---
 
-Every VM-backed workspace records what it actually used — CPU, memory, disk I/O, and
-out-of-memory events — and keeps that history after the machine is gone. Open **Resources**
+Every VM-backed workspace records what it actually used — CPU, memory, disk I/O, network
+traffic, and out-of-memory events — and keeps that history after the machine is gone. Open **Resources**
 in a chat session's tool rail to read it. ([Instant](/docs/guides/instant-sessions/) sessions
 are the exception — see [below](#where-resource-history-exists--and-where-it-doesnt).)
 
@@ -13,6 +13,7 @@ This answers questions you previously had to guess at:
 - _The agent died mid-task. Did it run out of memory?_
 - _This session took 40 minutes. Was it working, or waiting?_
 - _Am I paying for a 16 GB machine to run something that peaks at 900 MB?_
+- _How much did this chat download, and which hosts did my agents contact?_
 
 ## Where to find it
 
@@ -24,12 +25,85 @@ The button is always there, including on sessions that already ended — which i
 want it, because the workspace is gone and this is the only record left. It is also there on
 sessions that never collected anything, where it explains why instead of hiding itself.
 
-![The Resources drawer for a 27-hour session: a summary reading "11h 44m active over 27h · 10 wake cycles on 3 nodes"; a "Whole session" card with a red "1 out-of-memory kill" warning; stacked CPU, memory, disk and tool-call panels sharing one time axis, with dashed "reserved" lines and hatched sleep bands; an overview strip of the whole session below them; range buttons All, 5m, 15m, 1h, 3h and Latest; an Active time / Clock time switch; and the start of a Busiest moments list.](/images/docs/session-resources-drawer.png)
+![The Resources drawer for a 27-hour session: a summary reading "11h 44m active over 27h · 10 wake cycles on 3 nodes"; a "Whole session" card with a red "1 out-of-memory kill" warning; stacked CPU, memory, disk, network and tool-call panels sharing one time axis, with dashed "reserved" lines and hatched sleep bands; and an overview strip of the whole session below them. The tabs This chat and Project network are at the top.](/images/docs/session-resources-drawer.png)
 
 On mobile the same panel fills the screen and scrolls, with the summary and the out-of-memory
 warning first so the answer is above the fold.
 
-![The same Resources panel on a phone, filling the screen: the session summary, the Whole session card with its out-of-memory warning, the four stacked panels, the overview strip and the range buttons.](/images/docs/session-resources-drawer-mobile.png)
+![The same Resources panel on a phone, filling the screen: the session summary, the Whole session card with its out-of-memory warning, and the CPU, memory, disk and network panels.](/images/docs/session-resources-drawer-mobile.png)
+
+## Network activity
+
+Network activity needs a release after `v2026.12.28`. SAM then records it by itself for agents that start
+after the update. Everyone with access to the project, including its agents, can see it, and it can
+contain private host names.
+
+### See how much a chat sent and received
+
+Open **Resources → This chat** and scroll to **Network**, below Disk. Sent bytes are above the line and
+received bytes below it. Zoom in to see what a build or a download transferred.
+
+- It counts everything that crosses the workspace's network: tools, background jobs and SAM's own traffic.
+  A download counts as received, also when your agent started it.
+- It leaves out traffic inside the workspace (`localhost`), containers on the host network, and work that
+  runs outside the workspace.
+- **partial** and gaps in the line mean that SAM has no comparable samples for that time, for example after
+  a restart.
+- On your own Mac the chart stays empty and says **No workspace traffic measurement here**, because all
+  chats share the Mac's network. The project's list of hosts below does include them.
+
+### Find unexpected destinations
+
+1. Open **Resources → Project network** in any chat of the project. It covers the whole project.
+2. Choose **New · 24h** to see hosts that appeared for the first time in the last day, or search for a host
+   or port.
+3. Look at the numbers: each host shows how much was sent and received, and in how many connections. To find a
+   large download, look for a high **received**.
+4. Expand a host to see when it was first and last contacted, and open the chat that contacted it. There, look
+   at what the agent was doing at that time, or ask it why it needed the host.
+
+**New** means new in the history SAM still has, which is 7 days at most. A host that your agents used before that
+shows as new again. With a **Partial results** warning, SAM has even less history in view.
+
+![The Project network tab: Network activity for project chats over the last 7 days, a line for incoming preview requests, a search box, the filters All 4 and New · 24h 2, and a list of hosts. api.payments.example.com is expanded and shows when it was first and last seen, with a link to the chat.](/images/docs/project-network.png)
+
+**Incoming preview requests** counts requests to the previews SAM serves for you, by port and, when known, by
+country. Opening one page can make many requests. Connections made to a machine directly are not counted.
+
+New activity shows up after the next upload, normally within 15 minutes. Select **Refresh** then.
+
+**What it cannot tell you.** The list shows which hosts were contacted over HTTPS, never what was sent: SAM
+does not decrypt the traffic, and stores no paths, headers, contents or visitor addresses. A host that is
+missing here may still have been contacted, because some programs ignore the proxy that SAM uses to
+count, and projects can set a proxy of their own. It does not block anything either. Instant sessions are not
+recorded.
+
+Agents can read the same report: see [Asking an agent to read it](#asking-an-agent-to-read-it).
+
+### How long network activity is kept, and its limits
+
+SAM keeps the project report for up to seven days, also after a workspace is removed. By default it reads the
+latest 100 uploads with activity, and each list has the 64 most recent entries.
+
+Admins can change two settings in **Admin → Settings**:
+
+- `operations.networkAuditRetentionDays` (1–7 days). A shorter time hides older activity at once.
+  Activity already stored keeps its original expiry.
+- `operations.networkAuditMaxRows` (1–128 entries per list). Running agents collect with the new limit after
+  they restart.
+
+:::note[For operators]
+A local helper in each workspace counts HTTPS proxy tunnels and their bytes, including TLS overhead. One tunnel can carry many
+requests. The helper needs Node.js. If it does not start within `NETWORK_AUDIT_STARTUP_TIMEOUT` (`5s`), the agent starts without
+it and the report says that coverage is incomplete. If it exits later, the agent that used it stops, which can
+interrupt a turn: check the agent's last action before you restart it. The VM agent also accepts
+`NETWORK_AUDIT_HEADER_TIMEOUT` (`10s`), `NETWORK_AUDIT_CONNECT_TIMEOUT` (`30s`) and
+`NETWORK_AUDIT_REPORT_INTERVAL` (`5s`, for open tunnels).
+
+A machine that is offline keeps its uploads until it can send them, but drops those that are seven days old by
+then. They share the disk space of the resource history and are the first to go when it runs short. Preview
+counts need a VM agent that matches the deployed release; older ones keep serving previews without counting them.
+:::
 
 ## Where resource history exists — and where it doesn't
 
@@ -82,17 +156,18 @@ necessarily mean lost work. What it does not do is change the size for you — s
 
 ### The panels
 
-Four panels share one time axis, so a moment in one lines up with the same moment in the others:
+The panels share one time axis, so a moment in one lines up with the same moment in the others:
 
 | Panel          | What it shows                                                                                                                                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **CPU**        | Cores in use. **1.0 means one core fully busy**; 2.0 means two.                                                                                                                                   |
 | **Memory**     | **Used** (the working set the kernel cannot reclaim) as a solid line, and **+ cache** (used plus reclaimable page cache) as a dotted one. Older VM agents report only the total, including cache. |
 | **Disk**       | Write rate above the line and read rate below it.                                                                                                                                                 |
+| **Network**    | Workspace traffic per second with sent bytes above the line and received bytes below it.                                                                                                          |
 | **Tool calls** | When the agent had tool calls running, one mark per call.                                                                                                                                         |
 
 The headline beside each panel describes the range in view: average and peak cores, peak memory,
-bytes written and read, and the number of tool calls.
+bytes written and read, bytes sent and received when available, and the number of tool calls.
 
 A dashed **reserved** line on the CPU and memory panels shows what that workspace reserved. Each
 wake has its own line, because a wake can land on a different size. Usage above the CPU line is
@@ -108,7 +183,7 @@ so the whole session appears at once, however long it ran. When you zoom in far 
 fetches the underlying **5-second samples** for just the stretch on screen, and only once: panning
 back over a stretch you have already seen does not download it again.
 
-![The drawer zoomed to 15 minutes: the card reads a 10:34 to 10:49 PM range; CPU is a detailed line near two cores that drops to idle; memory sits under a dashed "reserved 4.0 GB" line; disk read and write rates move with the CPU; and the tool-call panel shows one long orange command followed by a cluster of short calls.](/images/docs/session-resources-zoomed.png)
+![The drawer zoomed to 15 minutes with one moment selected: the card reads 11:57:30 AM, Run 1 of 10. At that moment CPU is at 3.48 cores, above the dashed "reserved 2" line; memory is 2.7 GB, under "reserved 4.0 GB"; and the tool-call panel says a Bash command has been running for 3 minutes 55 seconds.](/images/docs/session-resources-zoomed.png)
 
 To move around:
 
@@ -224,7 +299,9 @@ Session summaries outlive the samples on purpose: the cheap "what did this peak 
 available to agents (see [below](#asking-an-agent-to-read-it)) for six months, while the per-sample
 detail expires first. Once the samples expire, the drawer says the detailed history has expired.
 
-Deleting a project or a workspace deletes its resource history with it.
+Deleting a workspace removes its resource history. Its contributions to the separate
+[project network report](#network-activity) can remain for up to seven days. Deleting a project
+removes access to the report.
 
 Self-hosters set both retentions, the timeline segment cap, the per-minute summary width, and the
 detail-point cap as Worker variables —
@@ -257,6 +334,11 @@ summary includes the server-resolved profile, skill, and agent type when availab
 `sessionId`, `taskId`, or `workspaceId` to look at a different scope — any one of them replaces the
 agent's own scope rather than narrowing it — and `chunkId` to pull one slice's samples. Without `chunkId` it returns only the summary and chunk index, so a casual lookup
 stays cheap. There is no `projectId` parameter — the project comes from the agent's connection.
+
+For the [network activity](#network-activity) of the whole project, agents pass
+`{"method": "resource_history", "projectNetworkAudit": true}`. Adding `"networkAuditFilter": "example.org"`
+searches the latest 100 uploads by host, port or country code. It cannot bring back entries that were already
+dropped when they were collected.
 
 This turns a vague complaint into a checkable one. For example:
 

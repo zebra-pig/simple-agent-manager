@@ -100,6 +100,7 @@ func (s *Server) sendNodeHeartbeat() bool {
 		"nodeId":             s.config.NodeID,
 		"agentVersion":       sysinfo.Version,
 	}
+	s.addDockerMode(context.Background(), payload)
 
 	if s.config.Role == config.RoleDeployment {
 		payload["deployment"] = s.deploymentHeartbeatPayload()
@@ -154,6 +155,8 @@ func (s *Server) sendNodeHeartbeat() bool {
 	go s.retryPendingEvictionCallbacks()
 	// Renew workspace callback tokens that are past their refresh point.
 	go s.renewDueWorkspaceCallbackTokensOnce()
+	// Hand workspace credentials a machine service has not taken yet to it (own machines only).
+	go s.handOverWorkspaceTokensToMachineOnce()
 	// Renew SAM MCP tokens close to their hard lifetime (installed when sessions are idle).
 	go s.renewDueSamMcpTokensOnce()
 

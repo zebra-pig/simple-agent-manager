@@ -789,6 +789,24 @@ export async function updateSessionTopic(
   return stub.updateSessionTopic(sessionId, topic);
 }
 
+export async function recordInitialAttachmentDelivery(
+  env: Env,
+  projectId: string,
+  sessionId: string,
+  workspaceId: string,
+  deliveryState: 'failed' | 'queued'
+): Promise<void> {
+  await assertExactWriteAllowedIfArchiveEnabled(
+    env,
+    projectId,
+    sessionId,
+    'recordInitialAttachmentDelivery'
+  );
+  await callProjectDataWithRetry(env, projectId, 'recordInitialAttachmentDelivery', (stub) =>
+    stub.recordInitialAttachmentDelivery(sessionId, workspaceId, deliveryState)
+  );
+}
+
 export async function persistMessage(
   env: Env,
   projectId: string,
@@ -2619,6 +2637,7 @@ export async function reportAcpSessionActivity(
     runtimeWorkSource?: string;
     runtimeWorkProgressAt?: number | null;
     steeringSupported?: boolean;
+    agentRestartStartedAt?: number | null;
   }
 ): Promise<ActivityReportOutcome> {
   const stub = await getStub(env, projectId);
@@ -2648,6 +2667,21 @@ export async function getSessionState(env: Env, projectId: string, sessionId: st
     projectId,
     'getSessionState',
     (stub) => stub.getSessionState(sessionId),
+    'idempotent_read'
+  );
+}
+
+/** Whether the machine ever reported a prompt running for this chat (`do/session-state-read.ts`). */
+export async function chatPromptEverReported(
+  env: Env,
+  projectId: string,
+  chatSessionId: string
+): Promise<boolean> {
+  return callProjectDataWithRetry(
+    env,
+    projectId,
+    'chatPromptEverReported',
+    (stub) => stub.chatPromptEverReported(chatSessionId),
     'idempotent_read'
   );
 }
@@ -3033,6 +3067,16 @@ export async function acceptPromptDelivery(
 ): Promise<AcceptedPromptDelivery> {
   const stub = await getStub(env, projectId);
   return stub.acceptPromptDelivery(input);
+}
+
+/** The person's queued message a wake's fresh agent start carries, or null. */
+export async function getFreshStartQueuedPrompt(
+  env: Env,
+  projectId: string,
+  targetSessionId: string
+): Promise<AgentMailboxMessage | null> {
+  const stub = await getStub(env, projectId);
+  return stub.getFreshStartQueuedPrompt(targetSessionId);
 }
 
 export async function enqueueMailboxMessage(

@@ -502,13 +502,14 @@ export type {
   MachineSignature,
   MachinesResponse,
   MachineTool,
+  MachineToolAction,
   MachineToolUpdate,
   MachineToolUpdateStatus,
   RequestMachineToolUpdate,
   UpdatableMachineTool,
   UpdateMachineRequest,
 } from './machine';
-export { UPDATABLE_MACHINE_TOOLS } from './machine';
+export { MACHINE_TOOL_ACTIONS, UPDATABLE_MACHINE_TOOLS } from './machine';
 
 // Notification
 export type {
@@ -1029,6 +1030,7 @@ export type {
   VmSteerResponse,
 } from './mailbox';
 export {
+  answersPermissionRequest,
   canSteerMessageClass,
   DELIVERY_STATE_TRANSITIONS,
   DELIVERY_STATES,
@@ -1206,7 +1208,9 @@ export type {
 export type {
   LegacyVmSizeResolutionInput,
   PlacementExplanation,
+  RequiredOs,
   ResolvedResourceReservation,
+  ResourceDefaults,
   ResourceRequirementField,
   ResourceRequirementFieldProvenance,
   ResourceRequirementProvenance,
@@ -1214,6 +1218,7 @@ export type {
   ResourceRequirementsSource,
   ResourceResolutionInput,
 } from './resource';
+export { REQUIRED_OS_VALUES } from './resource';
 
 // Report Issue
 export type {

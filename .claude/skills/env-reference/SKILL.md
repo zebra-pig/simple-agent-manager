@@ -146,9 +146,9 @@ or set a GitHub Environment variable when the name is forwarded. See `.claude/ru
 - `INSTANT_STALE_CALLBACK_MARGIN_MS` — Freshness margin for rejecting destructive callbacks from superseded Instant containers (default: `60000`)
 - `CF_CONTAINER_CREATE_WORKSPACE_TIMEOUT_MS` — Synchronous workspace creation and clone budget (default: `120000`)
 - `CF_CONTAINER_CLONE_FILTER` — Git partial-clone filter (default: `blob:none`; `off` disables partial clone)
-- `SESSION_SNAPSHOT_TTL_DAYS` — Retention from actual sleep; the scheduled Worker terminalizes the chat and deletes R2 state (default: `7`)
-- `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES` — Maximum combined bytes accepted for snapshot artifacts; HOME counts compressed (default: `268435456`). The uncompressed limit is the admin setting `sessionSnapshots.uncompressedMaxMb` (default: `2048`)
-- `SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES` — Per-file threshold for uncommitted repository files; for compressed HOME files it applies only when set below the total budget (default: `268435456`)
+- `SESSION_SNAPSHOT_TTL_DAYS` — Retention from actual sleep; the scheduled Worker terminalizes the chat and deletes R2 state (default: `7`). Used until an admin saves `sessionSnapshots.keepDays`
+- `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES` — Maximum combined bytes accepted for snapshot artifacts; HOME counts compressed (default: `1073741824`). Used until an admin saves `sessionSnapshots.saveMaxMb` (default: `1024`). The uncompressed limit is the admin setting `sessionSnapshots.uncompressedMaxMb` (default: `2048`)
+- `SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES` — Per-file threshold for uncommitted repository files; for compressed HOME files it applies only when set below the total budget (default: the save size limit)
 - `SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS` — Progress-idle timeout for snapshot upload/download (default: `30000`)
 - `SESSION_SNAPSHOT_UPLOAD_URL_TTL_SECONDS` — Lifetime of direct R2 snapshot upload URLs (default: `900`)
 - `SESSION_SNAPSHOT_REQUEST_TIMEOUT_MS` — Budget for vm-agent acceptance of the final checkpoint request (default: `300000`)
@@ -199,6 +199,8 @@ Activity coalescing and binding caches are per Worker isolate. Delayed flushes c
 - `SESSION_LIFECYCLE_ERROR_MAX_LENGTH` — Maximum stored session lifecycle and agent activity failure diagnostic length (default: `2048`)
 - `SESSION_SNAPSHOT_PURGE_ENABLED` — Kill switch for expired snapshot cleanup in D1 and R2 (default: enabled)
 - `SESSION_SNAPSHOT_PURGE_BATCH_SIZE` — Maximum expired snapshot rows deleted per run (default: `250`)
+
+Admin → Settings controls object-cleanup retries through `sessionSnapshots.objectCleanupMaxRetryDelayMs` (default `86400000` milliseconds; range `600000`–`604800000`). `purgeSnapshotObjectIntents` uses `max(sleep claim lease, min(intent age, cap))`, or the cap for unreadable age, always respecting the lease floor. Keys stay queued for automatic retry.
 
 ### Deployment Storage Retention
 
@@ -443,8 +445,8 @@ per-slice and per-run admission budgets, and the verified R2 manifest writes.
 - `PROJECT_EVENT_DELIVERY_ATTEMPT_MAX_PER_BATCH` — Maximum recorded delivery attempts for one event delivery batch (default: `10`)
 - `PROJECT_EVENT_SCHEDULE_MAX_SCHEDULES` — Maximum active schedules per project (default: `128`)
 - `PROJECT_EVENT_SCHEDULE_MAX_WATCHES` — Maximum active or paused standing watches per project (default: `64`)
-- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES` — Maximum retained schedule records of all states per project; cancelling does not free retained capacity (default: `4096`)
-- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES` — Maximum retained watch records of all states per project; revoking does not free retained capacity (default: `256`)
+- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES` — Maximum schedules created per project in the last 24 hours, in any state; cancelling does not free a place, older records do not count (default: `4096`)
+- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES` — Maximum standing watches created per project in the last 24 hours, in any state; revoking does not free a place, older records do not count (default: `256`)
 - `PROJECT_EVENT_SCHEDULE_PROMPT_MAX_BYTES` — Maximum scheduled action prompt size in UTF-8 bytes; task submission also enforces MAX_TASK_MESSAGE_LENGTH (default: `32768`)
 - `PROJECT_EVENT_SCHEDULE_MAX_HORIZON_MS` — Maximum future scheduling horizon (30 days) (default: `2592000000`)
 - `PROJECT_EVENT_SCHEDULE_LATE_GRACE_MS` — Maximum late admission grace after due time (default: `86400000`)
@@ -831,6 +833,11 @@ Generated deployments validate and pass these values through cloud-init to newly
 - `SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT` — Timeout for each best-effort progress callback to the control plane (default: `5s`)
 - `SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT` — Wait for response headers after a snapshot artifact upload body; progress is reported while waiting (default: `2m`)
 
+These additional settings apply directly to the VM-agent process (VM or standalone/Instant). They use the same code defaults in both runtimes and are not Worker bindings or forwarded launch settings:
+
+- `SESSION_SNAPSHOT_HOME_RETRY_TIMEOUT` — Extra required-HOME consistency retry window after the first changed file or incomplete required JSONL record (default: `2m`). The original operation deadline still wins; every failed attempt is discarded before re-inventorying (`session_snapshot_home_consistency.go:captureConsistentHome`)
+- `SESSION_SNAPSHOT_HOME_RETRY_INTERVAL` — Quiet wait between required-HOME consistency attempts (default: `250ms`). Optional files and repository bundles are not repeated
+
 ### Workspace Callback Token Renewal
 
 The agent renews each workspace callback token after a successful node heartbeat once the token is past the refresh ratio (`internal/server/workspace_callback_token_renewal.go`). These use their defaults unless set in the agent service environment.
@@ -846,12 +853,14 @@ The agent renews each workspace callback token after a successful node heartbeat
 - `MCP_TOKEN_RENEWAL_TIMEOUT` — Timeout for one SAM MCP token renewal request, made after a successful heartbeat (default: `10s`)
 - `MCP_TOKEN_RENEWAL_RETRY_DELAY` — First delay before retrying a failed renewal; doubles per failure (default: `1m`)
 - `MCP_TOKEN_RENEWAL_MAX_RETRY_DELAY` — Longest delay between renewal checks or retries (default: `1h`)
-- `MCP_TOKEN_RENEWAL_SETTLING_WINDOW` — How long after the last harness background work or agent output a session still counts as busy, so a renewal restart waits; agents on the local SAM tools address (rented VMs) are never restarted for renewal (default: `5m`)
-- `SAM_TOOLS_PROXY_ENABLED` — Give devcontainer agents (rented VMs) a local SAM tools address with no token; the VM agent adds the chat's token and forwards. `false` restores the direct configuration (default: `true`)
+- `MCP_TOKEN_RENEWAL_SETTLING_WINDOW` — How long after the last harness background work or agent output a session still counts as busy, so a renewal restart waits; agents on a local SAM tools address (rented VMs, own Linux machines and Macs) are never restarted for renewal (default: `5m`)
+- `SAM_TOOLS_PROXY_ENABLED` — Give devcontainer agents (rented VMs) a local SAM tools address with no token; the VM agent adds the chat's token and forwards. `false` restores the direct configuration. On own Linux machines and Macs the machine service opens the listener and these settings do not apply (default: `true`)
+- `SAM_AI_PROXY_LOCAL_ENABLED` — Give devcontainer agents that use SAM as their AI provider, or an own key at a custom address, the same local address and a stand-in key, and Codex subscriptions a local sign-in renewal address; the VM agent adds the workspace's credential. `false` restores the direct configuration and records each such start. Temporary; separate from `SAM_TOOLS_PROXY_ENABLED`, but the other `SAM_TOOLS_PROXY_*` settings apply to both (default: `true`)
+- `SAM_TOOLS_FILTER_CHECK_INTERVAL` — Own Macs: how often the machine service (`vm-agent machine run`) checks the packet filter rules that keep each chat's SAM tools port to its workspace, closes every listener while they are not in force, and retries ports and listeners it lacks; a Go duration (default: `15s`). The service definition SAM installs sets none, and an update rewrites it
 - `SAM_TOOLS_PROXY_RESPONSE_HEADER_TIMEOUT` — How long the SAM tools proxy waits for the control plane's response headers; streamed bodies are not limited (default: `10m`)
 - `SAM_TOOLS_PROXY_READ_HEADER_TIMEOUT` — How long the SAM tools proxy waits for an agent's request headers (default: `30s`)
 - `SAM_TOOLS_PROXY_MAX_IDLE_CONNS_PER_HOST` — Idle connections the SAM tools proxy keeps open to the control plane (default: `16`)
-- `SAM_TOOLS_PROXY_INSPECT_TIMEOUT` — How long an agent start may spend finding the devcontainer's network namespace and confirming it after the listener opened (default: `15s`)
+- `SAM_TOOLS_PROXY_INSPECT_TIMEOUT` — How long one try at finding the devcontainer's network namespace and confirming it may take; a failed try is repeated once (default: `15s`)
 - `SAM_TOOLS_PROXY_IDLE_TIMEOUT` — How long the SAM tools proxy keeps an agent's idle keep-alive connection open; requests in flight are not limited (default: `2m`)
 - `MSG_AUTH_RENEWAL_WAIT` — How long chat-message delivery may stay paused on a rejected (401) workspace token before the pause is reported as an error (default: `15m`). Held messages are kept either way.
 
@@ -899,8 +908,30 @@ Generated deployments validate and pass these values through cloud-init to newly
 
 ### ACP (Agent Communication Protocol)
 
+Credential lookup uses the shared `callbackretry` helper, with an outer deadline
+that also cancels an in-flight request. These are VM-agent service bootstrap
+settings (read once by `config.Load`, not API Worker vars); existing nodes keep
+their boot configuration until replacement. Both devcontainer and standalone
+hosts receive them through `server_constructor.go`.
+
+- `AGENT_CREDENTIAL_RETRY_TIMEOUT` — Whole credential lookup deadline (default: `30s`)
+- `AGENT_CREDENTIAL_REQUEST_TIMEOUT` — Timeout per credential request (default: `5s`)
+- `AGENT_CREDENTIAL_RETRY_INITIAL_DELAY` — First backoff (default: `1s`)
+- `AGENT_CREDENTIAL_RETRY_MAX_DELAY` — Exponential backoff cap before jitter (default: `5s`)
+- `AGENT_CREDENTIAL_RETRY_MAX_ATTEMPTS` — Total attempts, including the first (default: `6`)
+
+The helper adds 0–50% jitter. Default delays before attempts 2–6 are 1–1.5,
+2–3, 4–6, 5–7.5 and 5–7.5 seconds, clipped by the 30-second total deadline.
+Only transport/timeouts, no response and HTTP 5xx retry. Missing credentials,
+401/403/404/410, other non-200 responses and a well-formed incomplete credential
+response stop immediately. Exhaustion retains the saved agent session.
+
 - `CODEX_RUNTIME_INSTALL_KILL_GRACE` — Additional grace after the container install deadline before forced termination (default: 5s; nonpositive values use the default).
 - `CODEX_RUNTIME_INSTALL_TIMEOUT` — VM-agent host setting bounding opted-in pinned Codex download/install (default: 5m; nonpositive values use the default). Enforced inside the devcontainer as well as on the host. Instant uses a preinstalled image and never installs as the runtime user.
+- `AGENT_COPY_DIR` — Folder on a rented VM that keeps a copy of Claude Code and Codex (including SAM's Codex runtime) for the VM's next workspace containers (default: `/var/lib/vm-agent/agent-copies`). Cloud-init sets none of the `AGENT_COPY_*` values.
+- `AGENT_COPY_PREPARE_TIMEOUT` — Max time to prepare such a copy in the background (default: 10m; must be positive)
+- `AGENT_COPY_INSTALL_TIMEOUT` — Max time to copy an agent into a container before the network install runs instead (default: 2m; must be positive)
+- `AGENT_COPY_MIN_FREE_BYTES` — Free disk space needed before preparing a copy (default: 5368709120, 5 GiB)
 
 - `ACP_MESSAGE_BUFFER_SIZE` — Max buffered messages per SessionHost for late-join replay (default: 5000)
 - `ACP_VIEWER_SEND_BUFFER` — Per-viewer send channel buffer size (default: 256)

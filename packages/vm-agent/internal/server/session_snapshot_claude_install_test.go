@@ -17,7 +17,7 @@ func TestSnapshotClaudeInstallDoesNotConsumeStateBudget(t *testing.T) {
 			home := t.TempDir()
 			writeHomeFile(t, home, ".local/share/claude/versions/2.1.281", strings.Repeat("x", limit*2))
 			state := map[string]string{
-				".claude/projects/project/transcript.jsonl": "remember the user's work",
+				".claude/projects/project/transcript.jsonl": "remember the user's work\n",
 				".local/share/claude/notes.txt":             "retain non-install state",
 				".local/share/claude/versions-backup/note":  "retain prefix neighbors",
 				"notes.txt": "user work",
@@ -27,7 +27,7 @@ func TestSnapshotClaudeInstallDoesNotConsumeStateBudget(t *testing.T) {
 			}
 			var source snapshotHomeSource = localTestHome(home)
 			if runtime == "container" {
-				t.Setenv("HOME", home)
+				isolateStartupSnapshotHome(t, home)
 				source = containerSnapshotHomeSource{server: &Server{config: &config.Config{Role: config.RoleStandalone}}, target: &containerSnapshotTarget{}}
 			}
 			capture := func() (map[string]bool, savedTestHome) {

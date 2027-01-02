@@ -76,9 +76,20 @@ func New(cfg *config.Config) (*Server, error) {
 		processLauncher = acp.LocalLauncher{}
 	}
 	executionRuntimeID := uuid.NewString()
+	var agentCopies *acp.AgentCopies
+	if !cfg.IsStandaloneMode() {
+		agentCopies = acp.NewAgentCopies(acp.AgentCopyConfig{
+			Dir:            cfg.AgentCopyDir,
+			PrepareTimeout: cfg.AgentCopyPrepareTimeout,
+			InstallTimeout: cfg.AgentCopyInstallTimeout,
+			MinFreeBytes:   cfg.AgentCopyMinFreeBytes,
+		})
+	}
 
 	// Build ACP gateway configuration
 	acpGatewayConfig := acp.GatewayConfig{
+		AgentCredentialRetry:             cfg.AgentCredentialRetry,
+		AgentCredentialRequestTimeout:    cfg.AgentCredentialRequestTimeout,
 		InitTimeoutMs:                    cfg.ACPInitTimeoutMs,
 		InitializeTimeoutMs:              cfg.ACPInitializeTimeoutMs,
 		NewSessionTimeoutMs:              cfg.ACPNewSessionTimeoutMs,
@@ -96,6 +107,7 @@ func New(cfg *config.Config) (*Server, error) {
 		ProcessLauncher:                  processLauncher,
 		CodexRuntimeInstallTimeout:       cfg.CodexRuntimeInstallTimeout,
 		CodexRuntimeInstallKillGrace:     cfg.CodexRuntimeInstallKillGrace,
+		AgentCopies:                      agentCopies,
 		FileExecTimeout:                  cfg.GitExecTimeout,
 		FileMaxSize:                      cfg.GitFileMaxSize,
 		ErrorReporter:                    errorReporter,
@@ -215,6 +227,7 @@ func New(cfg *config.Config) (*Server, error) {
 		deployEngines:       make(map[string]*deploy.Engine),
 		deployRetiring:      make(map[string]bool),
 	}
+	s.acpConfig.SamTools.SharedNamespaceID = s.sharedWorkspaceNamespaceID
 	s.configureDevcontainerCache()
 	s.sessionManualInteractionConfig = make(map[string]acp.AcpInteractionRuntimeConfig)
 	if resourceGuard != nil {

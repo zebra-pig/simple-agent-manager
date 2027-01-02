@@ -1,5 +1,5 @@
 /**
- * The seven-day session snapshot purge: terminalize the sleeping chat, delete its R2
+ * The session snapshot purge (seven days after sleep by default): terminalize the sleeping chat, delete its R2
  * objects, then remove the D1 metadata. Split out of \`d1-retention.ts\`
  * (\`.claude/rules/18-file-size-limits.md\`).
  */
@@ -14,17 +14,26 @@ import { isSaveKept, purgeKeptSaves } from '../services/session-kept-saves';
 import { DEFAULT_SESSION_SLEEP_CLAIM_LEASE_MS } from '../services/session-snapshots';
 import { destroyVmAgentContainer } from '../services/vm-agent-container';
 import {
+  countHeldFinishedSnapshots,
+  purgeFinishedSnapshotCandidates,
+  selectFinishedSnapshotCandidates,
+} from './finished-session-snapshot-purge';
+import {
   type D1MutationResult,
   isEnabled,
   mutationChanges,
   type ScheduledSweepResult,
 } from './retention-helpers';
+import { purgeSnapshotObjectIntents } from './session-snapshot-purge-objects';
 
 export const DEFAULT_SESSION_SNAPSHOT_PURGE_BATCH_SIZE = 250;
 
 export interface SessionSnapshotPurgeStats extends ScheduledSweepResult {
   batchSize: number;
   deletedSnapshots: number;
+  deletedFinishedSnapshots: number;
+  heldCaptureSnapshots: number | null;
+  heldStateSnapshots: number | null;
   deletedObjects: number;
   deletedKeptSaves: number;
   errors: number;
@@ -47,6 +56,9 @@ function emptySessionSnapshotPurgeStats(
     skipReason: null,
     batchSize: sessionSnapshotPurgeBatchSize(env),
     deletedSnapshots: 0,
+    deletedFinishedSnapshots: 0,
+    heldCaptureSnapshots: 0,
+    heldStateSnapshots: 0,
     deletedObjects: 0,
     deletedKeptSaves: 0,
     errors: 0,
@@ -55,7 +67,7 @@ function emptySessionSnapshotPurgeStats(
 }
 
 /**
- * Sleeping snapshots the seven-day purge retires: complete ones, and those a bounded
+ * Sleeping snapshots the purge retires: complete ones, and those a bounded
  * sleep fallback slept with (`sleep_fallback_json`, `session-sleep-episode.ts`), so a
  * fallback sleep keeps the same wake window and is cleaned up — R2 bundle included —
  * exactly like any other sleep. Other degraded sleeps receive the same terminal task outcome through the
@@ -85,6 +97,25 @@ export async function runSessionSnapshotPurge(
     now.getTime() -
       parsePositiveInt(env.SESSION_SLEEP_CLAIM_LEASE_MS, DEFAULT_SESSION_SLEEP_CLAIM_LEASE_MS)
   ).toISOString();
+  let errors = 0;
+  const finishedCandidates = await selectFinishedSnapshotCandidates(
+    env,
+    now,
+    staleClaimBefore,
+    batchSize
+  ).catch((error) => {
+    errors++;
+    log.warn('session_snapshot_finished_purge.selection_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  });
+  // Both classes share B slots. Reserve half for finished saves, borrow unused
+  // slots in either direction. At B=1 alternate the reservation every cron tick.
+  const finishedReservation = Math.min(
+    finishedCandidates.length,
+    batchSize === 1 ? now.getUTCMinutes() % 2 : Math.floor(batchSize / 2)
+  );
   const candidates = await env.DATABASE.prepare(
     `SELECT id, project_id, workspace_id, node_id, chat_session_id, runtime,
             home_r2_key, wip_r2_key, manifest_r2_key, snapshot_generation
@@ -101,7 +132,7 @@ export async function runSessionSnapshotPurge(
      ORDER BY expires_at ASC, id ASC
      LIMIT ?`
   )
-    .bind(now.toISOString(), staleClaimBefore, batchSize)
+    .bind(now.toISOString(), staleClaimBefore, batchSize - finishedReservation)
     .all<{
       id: string;
       project_id: string | null;
@@ -116,7 +147,6 @@ export async function runSessionSnapshotPurge(
     }>();
   let deletedSnapshots = 0;
   let deletedObjects = 0;
-  let errors = 0;
 
   for (const candidate of candidates.results ?? []) {
     try {
@@ -144,7 +174,7 @@ export async function runSessionSnapshotPurge(
         .run()) as D1MutationResult;
       if (mutationChanges(claim) === 0) continue;
 
-      // Once the seven-day restore window expires the chat becomes terminal,
+      // Once the restore window expires the chat becomes terminal,
       // preventing a later follow-up from silently starting without its state.
       if (candidate.project_id) {
         if (
@@ -195,14 +225,41 @@ export async function runSessionSnapshotPurge(
     }
   }
 
+  const finished = await purgeFinishedSnapshotCandidates(
+    env,
+    now,
+    staleClaimBefore,
+    finishedCandidates.slice(0, batchSize - (candidates.results?.length ?? 0))
+  );
+  const objects = await purgeSnapshotObjectIntents(
+    env,
+    now,
+    batchSize,
+    now.getTime() - Date.parse(staleClaimBefore)
+  ).catch((error) => {
+    log.warn('session_snapshot_object_purge.selection_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { deletedObjects: 0, errors: 1 };
+  });
   const kept = await purgeKeptSaves(env, now, batchSize);
+  const held = await countHeldFinishedSnapshots(env, now).catch((error) => {
+    errors++;
+    log.warn('session_snapshot_finished_purge.count_failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  });
 
   return emptySessionSnapshotPurgeStats(env, {
     batchSize,
-    deletedSnapshots,
-    deletedObjects: deletedObjects + kept.deletedObjects,
+    deletedSnapshots: deletedSnapshots + finished.deleted,
+    deletedFinishedSnapshots: finished.deleted,
+    heldCaptureSnapshots: held?.unfinished ?? null,
+    heldStateSnapshots: held?.unclear ?? null,
+    deletedObjects: deletedObjects + objects.deletedObjects + kept.deletedObjects,
     deletedKeptSaves: kept.deleted,
-    errors: errors + kept.errors,
+    errors: errors + finished.errors + objects.errors + kept.errors,
   });
 }
 
@@ -219,7 +276,7 @@ export async function runScheduledSessionSnapshotPurge(
   }
 
   // Expiry is already bounded by SESSION_SNAPSHOT_PURGE_BATCH_SIZE. Run it on
-  // every operational cron tick so a seven-day sleeping session is not retained
+  // every operational cron tick so an expired sleeping session is not retained
   // for up to another daily interval.
   return runSessionSnapshotPurge(env, now);
 }

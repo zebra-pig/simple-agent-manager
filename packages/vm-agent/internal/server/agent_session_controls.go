@@ -130,6 +130,12 @@ func (s *Server) agentCapabilities() map[string]interface{} {
 		"steering": steeringCapability(),
 		// Restart/rebuild accept a delivered callbackToken and rotate sam-mcp tokens.
 		"callbackTokenRotation": true,
+		// SAM's entry may be an Instant chat's internal address, http://sam-tools.internal/s/<id>/mcp,
+		// with a stand-in token; the same constant decides whether this agent accepts it.
+		"samToolsLocalAddress": acp.SamToolsLocalAddressSupported,
+		// A versioned start may carry a queued prompt delivery as its initial prompt
+		// (agentSessionStartRequest.QueuedPrompt).
+		"queuedPromptStart": true,
 		"checkpointRollover": map[string]interface{}{
 			"supported": true,
 			"automatic": false,

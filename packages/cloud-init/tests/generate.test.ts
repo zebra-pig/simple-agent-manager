@@ -1916,6 +1916,20 @@ describe('validateCloudInitVariables', () => {
       ).not.toThrow();
     });
 
+    // The devcontainer CLI leaves its attached `docker run --sig-proxy=false` client in the agent's
+    // cgroup, and that client ignores SIGTERM. With systemd's default KillMode every stop and every
+    // crash of the agent waited 90 s for it before the next agent started.
+    it.each(['workspace', 'deployment'])(
+      'does not wait for leftovers of a stopped %s agent',
+      (role) => {
+        const { content } = getWriteFile('/etc/systemd/system/vm-agent.service', { role });
+        const service = content.split('[Service]')[1]!.split('[Install]')[0]!;
+        expect(service.split('\n').filter((line) => line.startsWith('KillMode='))).toEqual([
+          'KillMode=mixed',
+        ]);
+      }
+    );
+
     it('renders configured workspace build queue depth into the VM Agent service', () => {
       const unitFile = getWriteFile('/etc/systemd/system/vm-agent.service', {
         workspaceBuildQueueDepth: '2',
@@ -2574,5 +2588,38 @@ describe('VM session snapshot environment', () => {
     expect(overridden).toContain('Environment=SESSION_SNAPSHOT_PROGRESS_REPORT_INTERVAL=3s');
     expect(overridden).toContain('Environment=SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT=750ms');
     expect(overridden).toContain('Environment=SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT=90s');
+  });
+});
+
+describe('Docker mode for the VM agent', () => {
+  const agentEnvironment = (overrides?: Partial<CloudInitVariables>) =>
+    getWriteFile('/etc/systemd/system/vm-agent.service', overrides)
+      .content.split('\n')
+      .filter((line) => line.startsWith('Environment='));
+
+  it('renders no Docker mode line for a root-daemon node, so its output is unchanged', () => {
+    const root = generateCloudInit(baseVariables(), { validateSize: false });
+    const explicitRoot = generateCloudInit(baseVariables({ dockerMode: undefined }), {
+      validateSize: false,
+    });
+    expect(explicitRoot).toBe(root);
+    expect(root).not.toContain('SAM_DOCKER_MODE');
+    expect(agentEnvironment()).toContain('Environment=DEVCONTAINER_CACHE_ENABLED=false');
+  });
+
+  it('passes the rootless mode to the agent as its own unit environment line', () => {
+    const env = agentEnvironment({ dockerMode: 'rootless' });
+    expect(env).toContain('Environment=SAM_DOCKER_MODE=rootless');
+    // The line it follows is intact, so the insertion did not swallow a neighbour.
+    expect(env).toContain('Environment=DEVCONTAINER_CACHE_ENABLED=false');
+    expect(env.filter((line) => line.startsWith('Environment=SAM_DOCKER_MODE='))).toHaveLength(1);
+  });
+
+  it('refuses any other Docker mode', () => {
+    expect(() =>
+      validateCloudInitVariables(
+        baseVariables({ dockerMode: 'root' as unknown as CloudInitVariables['dockerMode'] })
+      )
+    ).toThrow(/dockerMode/);
   });
 });

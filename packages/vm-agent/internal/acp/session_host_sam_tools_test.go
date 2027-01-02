@@ -24,31 +24,29 @@ import (
 	"github.com/workspace/vm-agent/internal/samtools"
 )
 
-// samEndpoint stands in for https://api.<domain>/mcp and records the Authorization it receives.
+// samEndpoint stands in for https://api.<domain>/mcp and records what it receives.
 type samEndpoint struct {
 	*httptest.Server
-	mu    sync.Mutex
-	auths []string
+	mcp fakeMcpServer
 }
 
 func newSamEndpoint(t *testing.T) *samEndpoint {
 	t.Helper()
 	e := &samEndpoint{}
-	e.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		e.mu.Lock()
-		e.auths = append(e.auths, r.Header.Get("Authorization"))
-		e.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
-	}))
+	e.Server = httptest.NewTLSServer(&e.mcp)
 	t.Cleanup(e.Close)
 	return e
 }
 
+// seen is the Authorization of every call.
 func (e *samEndpoint) seen() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.auths...)
+	_, auths := e.mcp.seen()
+	return auths
+}
+
+func (e *samEndpoint) methods() []string {
+	methods, _ := e.mcp.seen()
+	return methods
 }
 
 // mcpCapturingAgent is a minimal ACP agent that records the mcpServers of each session request.
@@ -141,7 +139,7 @@ func newSamToolsFixture(t *testing.T, cfg func(*SamToolsConfig)) *samToolsFixtur
 		Enabled: true,
 		Proxy: samtools.Config{
 			Transport: f.endpoint.Client().Transport,
-			Listen:    func(string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") },
+			Listen:    func(string, int) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") },
 		},
 		Inspector:      func(context.Context, string) (int, error) { return os.Getpid(), nil },
 		InspectTimeout: 5 * time.Second,
@@ -426,7 +424,7 @@ func TestSamToolsProxy_FailuresTheContainerCanCauseWithholdSamTools(t *testing.T
 		cfg    func(*SamToolsConfig)
 	}{
 		{samToolsFallbackListenerFailed, func(c *SamToolsConfig) {
-			c.Proxy.Listen = func(string) (net.Listener, error) { return nil, errors.New("listen: address already in use") }
+			c.Proxy.Listen = func(string, int) (net.Listener, error) { return nil, errors.New("listen: address already in use") }
 		}},
 		{samToolsFallbackNamespaceUnresolved, func(c *SamToolsConfig) {
 			c.Inspector = func(context.Context, string) (int, error) { return 0, nil } // container not running
@@ -521,6 +519,11 @@ func TestSamToolsProxy_AddressVariableOnlyWhenProxied(t *testing.T) {
 		url := serverNamed(t, f.agent.last(t), SamMcpServerName)["url"].(string)
 		if got, n := envValue(f.lastStartup(t).envVars); n != 1 || got != url {
 			t.Fatalf("%s = %q (%d entries), want the local address %q", SamToolsURLEnvVar, got, n, url)
+		}
+		for _, e := range f.lastStartup(t).envVars {
+			if strings.HasPrefix(e, SamToolsLocalTokenEnvVar+"=") {
+				t.Fatalf("this process's own listener asks for nothing, yet %s is set", SamToolsLocalTokenEnvVar)
+			}
 		}
 	})
 	t.Run("direct", func(t *testing.T) {
@@ -668,5 +671,37 @@ func TestSamToolsProxy_RestartThatFallsBackIsNotReportedAsProxied(t *testing.T) 
 	}
 	if _, err := http.Post(first, "application/json", strings.NewReader(`{}`)); err == nil {
 		t.Fatal("the earlier listener still answers after a restart that fell back")
+	}
+}
+
+// On a person's own Linux machine the machine service holds the token and the listener, and
+// delivers SAM's entry as a local address with a stand-in. The slot's agent opens nothing, but the
+// coding agent is proxied as on a rented VM: the address, SAM_MCP_URL, and a renewal that restarts
+// nothing. It presents the chat's stand-in, which the listener on a Mac checks; SAM refuses it. A loopback control plane with a real token (local development) stays
+// direct: see the "disabled" case of TestSamToolsProxy_DisabledOrNoSamEntryOpensNothing.
+func TestSamToolsProxy_AnEntryAlreadyProxiedOutsideThisAgentIsUsedAsItIs(t *testing.T) {
+	f := newSamToolsFixture(t, func(c *SamToolsConfig) { c.Enabled = false })
+	local := "http://127.0.0.1:41234/mcp"
+	f.host.SetMcpServers([]McpServerEntry{
+		{Name: SamMcpServerName, URL: local, Token: SamToolsStandInPrefix + "abc"},
+		{Name: "custom-tools", URL: "https://custom.example/mcp", Token: "third-party"},
+	})
+	f.start(t, "")
+	entry := serverNamed(t, f.agent.last(t), SamMcpServerName)
+	if raw, _ := json.Marshal(entry); entry["url"] != local || !strings.Contains(string(raw), "Bearer "+SamToolsStandInPrefix+"abc") {
+		t.Fatalf("SAM entry the agent got: %s", raw)
+	}
+	if raw, _ := json.Marshal(serverNamed(t, f.agent.last(t), "custom-tools")); !strings.Contains(string(raw), "Bearer third-party") {
+		t.Fatalf("another entry changed: %s", raw)
+	}
+	if !f.host.AgentUsesSamToolsProxy() || f.host.SamToolsProxyPort() != 0 {
+		t.Fatal("the agent must count as proxied, with no listener of this process")
+	}
+	if !slices.Contains(f.lastStartup(t).envVars, SamToolsURLEnvVar+"="+local) {
+		t.Fatalf("%s not set to the local address", SamToolsURLEnvVar)
+	}
+	// Shell commands (a webhook claim) present the stand-in to that listener too.
+	if !slices.Contains(f.lastStartup(t).envVars, SamToolsLocalTokenEnvVar+"="+SamToolsStandInPrefix+"abc") {
+		t.Fatalf("%s not set to the stand-in", SamToolsLocalTokenEnvVar)
 	}
 }

@@ -2,6 +2,7 @@
  * MCP tool definitions — task lifecycle, dispatch, and notification tools.
  */
 
+import { DISPATCH_RUN_SETTING_PROPERTIES } from '../../services/task-run-settings';
 import {
   nullableMcpProperty,
   resourceRequirementsMcpProperty,
@@ -179,7 +180,7 @@ export const TASK_LIFECYCLE_TOOLS = [
         resourceRequirements: resourceRequirementsMcpProperty({
           nullable: false,
           description:
-            'Modern workload requirements for the dispatched task. Known fields: minVcpu, minMemoryGb, minDiskGb, and exclusiveNode. Placement uses explicit CPU, memory, and disk reservations. Omitted fields inherit; explicit false is preserved.',
+            'Modern workload requirements for the dispatched task. Known fields: minVcpu, minMemoryGb, minDiskGb, exclusiveNode, and requiredOs. Placement uses explicit CPU, memory, and disk reservations. Omitted fields inherit; explicit false is preserved.',
         }),
         runtime: {
           type: 'string',
@@ -207,6 +208,7 @@ export const TASK_LIFECYCLE_TOOLS = [
           description:
             'Agent profile ID or name to use. Profile settings (model, permissionMode, agentType, resourceRequirements, deprecated vmSize, etc.) override project defaults but are overridden by explicit task-level fields.',
         },
+        ...DISPATCH_RUN_SETTING_PROPERTIES,
         skillId: {
           type: 'string',
           description:

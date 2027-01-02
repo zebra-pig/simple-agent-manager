@@ -33,60 +33,6 @@ const (
 	firstAnswerTimeout = time.Minute
 )
 
-// Slot is one workspace on this machine.
-type Slot struct {
-	WorkspaceID string    `json:"workspaceId"`
-	ProjectID   string    `json:"projectId"`
-	Repository  string    `json:"repository"`
-	Branch      string    `json:"branch"`
-	Secret      string    `json:"secret"`
-	CreatedAt   time.Time `json:"createdAt"`
-	// CallbackToken is the workspace's own credential, for reporting that it could not start.
-	CallbackToken string `json:"callbackToken"`
-	// HandedOver is set once the slot's agent has SAM's create call and reports for itself.
-	HandedOver bool `json:"handedOver,omitempty"`
-	// Failure is why the workspace never started. SAM is told, and then the slot is removed.
-	Failure string `json:"failure,omitempty"`
-	// Deleting is set before anything is removed, so a crash cannot bring a deleted slot back.
-	Deleting bool `json:"deleting,omitempty"`
-	// KeepFiles is set with Deleting when SAM only puts the chat to sleep.
-	KeepFiles bool `json:"keepFiles,omitempty"`
-	// KeptAt is set once the workspace is gone and only its files are left, for the chat to go on with.
-	KeptAt time.Time `json:"keptAt,omitzero"`
-	// KeptBytes is how much disk those take, once that was counted.
-	KeptBytes int64 `json:"keptBytes,omitempty"`
-	// Continues is the workspace whose kept files this one took over. If SAM deletes this one, it did
-	// not become the chat's workspace, and the files go back.
-	Continues string `json:"continues,omitempty"`
-	// HasFiles is set when it did: its agent then needs no download.
-	HasFiles bool `json:"hasFiles,omitempty"`
-	// Generation is the newest run of the workspace SAM restarted. A deletion meant for an older one
-	// must not take this one's files.
-	Generation string `json:"generation,omitempty"`
-	// SecretShielded says the slot secret has been kept from the chat's processes since the slot was
-	// created: allocate sets it when the launcher shields the secret (launcher.ShieldsSecret), and a
-	// start by this agent without that protection clears it for good. An agent from before this field
-	// does not clear it (tasks/backlog/2026-12-27-own-machine-shield-record-across-downgrade.md). It is never set later, because the secret
-	// lives as long as the slot and an earlier agent's start did not shield it; a record written before
-	// this field existed therefore stays without it until a new slot replaces it.
-	SecretShielded bool `json:"secretShielded,omitempty"`
-}
-
-// createRequest is the part of SAM's create call the supervisor needs. The whole call goes to the
-// slot's agent unchanged.
-type createRequest struct {
-	WorkspaceID   string `json:"workspaceId"`
-	ProjectID     string `json:"projectId"`
-	Repository    string `json:"repository"`
-	Branch        string `json:"branch"`
-	CallbackToken string `json:"callbackToken"`
-	// Continues is the workspace this chat had before it slept.
-	Continues string `json:"continuesWorkspaceId"`
-}
-
-// asleep reports that only files are left of the workspace.
-func (s *Slot) asleep() bool { return !s.KeptAt.IsZero() && !s.Deleting }
-
 type slotManager struct {
 	layout   Layout
 	cp       *controlPlane
@@ -109,6 +55,9 @@ type slotManager struct {
 	addresses map[string]string
 	// busy serializes work on one workspace without holding mu across process starts.
 	busy map[string]*sync.Mutex
+	// chatLifecycle serializes the stops and resumes of a workspace's chats across their call to the
+	// slot's agent, which serializes them the same way (sam_tools.go, chatLifecycleLock).
+	chatLifecycle map[string]*sync.Mutex
 	// starting holds how to stop each workspace that is being created right now.
 	starting map[string]context.CancelFunc
 	// deleted holds the workspaces SAM deleted since the service started. Their create call may
@@ -123,6 +72,8 @@ type slotManager struct {
 	// held is open while an update of the owner's tools keeps workspaces from starting (holdStarts).
 	held  chan struct{}
 	tools *toolKeeper
+	// samTools are the slots' SAM tools listeners (sam_tools.go).
+	samTools *samToolsListeners
 	// diskPercent is how full the machine's disk is. A test sets its own.
 	diskPercent func() (float64, error)
 }
@@ -133,8 +84,8 @@ func newSlotManager(layout Layout, cp *controlPlane, l launcher) *slotManager {
 	transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) { return l.Dial(ctx, address) }
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &slotManager{layout: layout, cp: cp, id: cp.id, launcher: l, http: client, prepared: make(chan struct{}), answered: make(chan struct{}),
-		slots: map[string]*Slot{}, addresses: map[string]string{}, busy: map[string]*sync.Mutex{},
-		starting: map[string]context.CancelFunc{}, deleted: map[string]bool{}, meters: map[string]*meter{}, tools: newToolKeeper(), diskPercent: diskPercent}
+		slots: map[string]*Slot{}, addresses: map[string]string{}, busy: map[string]*sync.Mutex{}, chatLifecycle: map[string]*sync.Mutex{},
+		starting: map[string]context.CancelFunc{}, deleted: map[string]bool{}, meters: map[string]*meter{}, tools: newToolKeeper(layout), samTools: newSamToolsListeners(cp.id.ControlPlaneURL), diskPercent: diskPercent}
 }
 
 // beginStart marks a workspace as being created until the returned function runs. Deleting the
@@ -187,6 +138,7 @@ func (m *slotManager) get(workspaceID string) *Slot {
 		return nil
 	}
 	found := *slot
+	found.SamTools = cloneSamTools(slot.SamTools)
 	return &found
 }
 
@@ -199,6 +151,7 @@ func (m *slotManager) list() []*Slot {
 			continue
 		}
 		found := *slot
+		found.SamTools = cloneSamTools(slot.SamTools)
 		out = append(out, &found)
 	}
 	return out
@@ -291,6 +244,7 @@ func (m *slotManager) environment(slot *Slot, at place) []string {
 		brokerSocketEnv + "=" + m.layout.BrokerSocket(),
 		brokerPortEnv + "=" + strconv.Itoa(at.Ports.Broker),
 		"NODE_CONTROL_PLANE_URL=" + broker,
+		config.EnvSlotAIRoute + "=" + m.aiRouteFlag(),
 		"CALLBACK_TOKEN=" + slot.Secret,
 		"CONTAINER_MODE=false",
 		"PORT_SCAN_ENABLED=false",
@@ -324,8 +278,12 @@ func (m *slotManager) environment(slot *Slot, at place) []string {
 // holds the slot's lock.
 func (m *slotManager) start(ctx context.Context, slot *Slot) error {
 	dir := m.layout.SlotDir(slot.WorkspaceID)
-	at, err := m.launcher.Prepare(dir)
+	at, err := m.launcher.Prepare(ctx, dir)
 	if err != nil {
+		return err
+	}
+	// Before the slot's user runs anything: its SAM tools ports must be root's (sam_tools_ports.go).
+	if err := m.holdSamToolsPorts(slot.WorkspaceID); err != nil {
 		return err
 	}
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
@@ -352,7 +310,7 @@ func (m *slotManager) start(ctx context.Context, slot *Slot) error {
 		return err
 	}
 	spec := launchSpec{WorkspaceID: slot.WorkspaceID, Binary: m.layout.Binary(),
-		EnvFile: m.layout.SlotEnv(slot.WorkspaceID), Dir: dir}
+		EnvFile: m.layout.SlotEnv(slot.WorkspaceID), Dir: dir, Network: m.slotNetwork(slot.WorkspaceID)}
 	// Before the start: a start without the protection exposes the secret even if it then fails.
 	// No launcher today both shields some slots and not others; this keeps the record right if one does.
 	if !m.launcher.ShieldsSecret() {
@@ -360,13 +318,27 @@ func (m *slotManager) start(ctx context.Context, slot *Slot) error {
 			return err
 		}
 	}
+	// The agent about to start is spec.Binary, this service's own.
+	if err := m.change(slot.WorkspaceID, func(s *Slot) { s.LocalSamTools, s.CallerCheckReady = true, true }); err != nil {
+		return err
+	}
+	logFrom := logSize(m.layout.SlotLog(slot.WorkspaceID))
 	address, err := m.launcher.Start(ctx, spec)
 	if err != nil {
 		return err
 	}
 	m.setAddress(slot.WorkspaceID, address)
+	return m.awaitAgent(ctx, slot.WorkspaceID, address, logFrom)
+}
+
+// awaitAgent waits until a slot's agent answers. An agent that refused to start, in its log after
+// logFrom, ends the wait with its own reason.
+func (m *slotManager) awaitAgent(ctx context.Context, workspaceID, address string, logFrom int64) error {
 	deadline := time.Now().Add(slotStartTimeout)
 	for !m.healthy(ctx, address) {
+		if refusal := agentRefusal(m.layout.SlotLog(workspaceID), logFrom); refusal != "" {
+			return fmt.Errorf("the workspace agent did not start: %s", refusal)
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("the workspace agent did not answer within %s", slotStartTimeout)
 		}
@@ -423,10 +395,13 @@ func (m *slotManager) remove(ctx context.Context, workspaceID string) error {
 	if m.sleeping(workspaceID) != nil {
 		return nil // SAM asks again after a lost answer
 	}
-	if err := m.change(workspaceID, func(s *Slot) { s.Deleting = true }); err != nil {
+	// The chats' tokens go first: nothing may reach SAM as this workspace from now on.
+	if err := m.change(workspaceID, func(s *Slot) { s.Deleting, s.SamTools = true, nil }); err != nil {
 		return err
 	}
-	if err := m.launcher.Remove(ctx, workspaceID); err != nil {
+	m.closeSamTools(workspaceID)
+	kept, err := m.removeFromLauncher(ctx, workspaceID)
+	if err != nil {
 		return err
 	}
 	dir := m.layout.SlotDir(workspaceID)
@@ -438,10 +413,18 @@ func (m *slotManager) remove(ctx context.Context, workspaceID string) error {
 			return err
 		}
 	}
+	// The files were kept for a sleep or a give-back that did not happen after all: the chat was
+	// deleted while it went to sleep, or the chat it woke from ended meanwhile. They go now, and the
+	// number only after a full release, which walks for the user's files elsewhere.
+	if kept && exists(dir) {
+		if err := m.launcher.Remove(ctx, workspaceID); err != nil {
+			return err
+		}
+	}
 	if err := m.layout.deleteSlotDir(ctx, workspaceID); err != nil {
 		return err
 	}
-	return m.forget(workspaceID)
+	return m.forgetRemoved(ctx, workspaceID)
 }
 
 // forget deletes what the supervisor itself wrote down about a slot.
@@ -456,6 +439,8 @@ func (m *slotManager) forget(workspaceID string) error {
 	delete(m.slots, workspaceID)
 	delete(m.addresses, workspaceID)
 	delete(m.meters, workspaceID)
+	m.releaseSamToolsPorts(workspaceID)
+	m.forgetSamToolsReports(workspaceID)
 	return nil
 }
 
@@ -476,4 +461,21 @@ func (m *slotManager) giveUp(ctx context.Context, slot *Slot) error {
 		return fmt.Errorf("failure not reported yet: %w", err)
 	}
 	return m.remove(ctx, slot.WorkspaceID)
+}
+
+// keepingRemover is a launcher that ends a chat that goes to sleep differently from one that ends.
+type keepingRemover interface {
+	RemoveKeepingFiles(ctx context.Context, workspaceID string) error
+}
+
+// removeFromLauncher ends the slot's processes, and says whether it kept their files. It keeps them
+// when the chat only goes to sleep, and when they go back to the sleeping chat that this workspace
+// woke from (giveBack): either way the chat keeps its number, and nothing of it may go.
+func (m *slotManager) removeFromLauncher(ctx context.Context, workspaceID string) (kept bool, err error) {
+	if keeping, ok := m.launcher.(keepingRemover); ok {
+		if slot := m.get(workspaceID); slot != nil && (slot.KeepFiles || (slot.Continues != "" && m.sleeping(slot.Continues) != nil)) {
+			return true, keeping.RemoveKeepingFiles(ctx, workspaceID)
+		}
+	}
+	return false, m.launcher.Remove(ctx, workspaceID)
 }

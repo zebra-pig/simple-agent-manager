@@ -8,9 +8,15 @@ import { normalizePlacementHostSignals } from '@simple-agent-manager/scheduler-c
 import { log } from '../../lib/logger';
 import { isNodeAgentVersionCompatible } from '../../services/node-agent-compatibility';
 import {
+  NODE_DOCKER_MODE_COLUMNS_SQL,
+  nodeDockerModeRefusal,
+  type NodeDockerModeState,
+} from '../../services/node-docker-mode';
+import {
   pastLifetimeAdmissionCutoffColumnSql,
   resolvePlacementAdmissionPolicy,
 } from '../../services/node-lifetime-admission';
+import { requiredOsConditionSql } from '../../services/required-os';
 import { filterReusableNodesByCurrentAuthority } from '../../services/reusable-node-authority';
 import {
   SessionRecoveryAuthorityRevokedError,
@@ -149,6 +155,7 @@ export async function tryClaimWarmNode(
   if (!rc.env.NODE_LIFECYCLE) return null;
 
   const warmPolicy = await resolvePlacementAdmissionPolicy(rc.env, state.config.projectScaling);
+  const warmReservation = getTaskReservation(state);
   const now = new Date();
   // Recover a claim persisted by NodeLifecycle if the TaskRunner crashed after
   // the DO mutation but before its own storage.put. A claim on a node that has since passed
@@ -161,6 +168,7 @@ export async function tryClaimWarmNode(
   const persistedClaim = await rc.env.DATABASE.prepare(
     `SELECT
        t.claimed_warm_node_id AS claimedWarmNodeId,
+       ${requiredOsConditionSql(warmReservation.requiredOs, 'n')} AS osMatches,
        ${persistedCutoff.sql},
        n.id,
        n.vm_size AS vmSize,
@@ -199,13 +207,16 @@ export async function tryClaimWarmNode(
     .first<
       | (NodePlacementFields & {
           claimedWarmNodeId: string | null;
+          osMatches: number;
           pastLifetimeAdmissionCutoff: number;
         })
       | null
     >();
   if (persistedClaim?.claimedWarmNodeId) {
     const selection =
-      persistedClaim.id && persistedClaim.pastLifetimeAdmissionCutoff !== 1
+      persistedClaim.id &&
+      persistedClaim.pastLifetimeAdmissionCutoff !== 1 &&
+      persistedClaim.osMatches === 1
         ? resolveReusableNodeSelection(state, persistedClaim)
         : null;
     if (!selection) {
@@ -272,14 +283,17 @@ export async function tryClaimWarmNode(
        last_metrics AS lastMetrics,
        last_heartbeat_at AS lastHeartbeatAt,
        agent_version AS agentVersion,
+       ${NODE_DOCKER_MODE_COLUMNS_SQL},
        ${warmLifetimeCutoff.sql}
      FROM nodes
      WHERE user_id = ? AND status = 'running' AND warm_since IS NOT NULL AND node_role = 'workspace'
-       AND (runtime IS NULL OR runtime != 'cf-container')`
+       AND (runtime IS NULL OR runtime != 'cf-container')
+       AND ${requiredOsConditionSql(warmReservation.requiredOs)}`
   )
     .bind(...warmLifetimeCutoff.binds, state.userId)
     .all<
-      NodePlacementFields & { agentVersion: string | null; pastLifetimeAdmissionCutoff: number }
+      NodePlacementFields &
+        NodeDockerModeState & { agentVersion: string | null; pastLifetimeAdmissionCutoff: number }
     >();
 
   if (!warmNodes.results.length) return null;
@@ -287,7 +301,6 @@ export async function tryClaimWarmNode(
   // Warm hosts are ranked by the SAME comparator as occupied reuse, so an operator's
   // pool strategy is observable on the warm path too. It used to rank on `vmSize`
   // equality, which made every strategy pick the same host.
-  const warmReservation = getTaskReservation(state);
   const warmUsage = await loadActiveWorkspaceReservationUsage(
     rc.env.DATABASE,
     warmNodes.results.map((node) => node.id)
@@ -307,6 +320,7 @@ export async function tryClaimWarmNode(
       if (!isNodeAgentVersionCompatible(node.agentVersion, rc.env.VM_AGENT_REQUIRED_VERSION)) {
         return drop('agent_version_incompatible');
       }
+      if (nodeDockerModeRefusal(node)) return drop('docker_mode_refused');
       if (!nodeSatisfiesTaskResources(node, state)) return drop('insufficient_resources');
       const selection = resolveReusableNodeSelection(state, node);
       if (!selection) return drop('selection_unresolved');
@@ -368,26 +382,34 @@ export async function tryClaimWarmNode(
            placement_explanation_json AS placementExplanationJson,
            last_metrics AS lastMetrics,
            last_heartbeat_at AS lastHeartbeatAt,
-           agent_version AS agentVersion
-         FROM nodes WHERE id = ? AND status = 'running' AND warm_since IS NOT NULL`
+           agent_version AS agentVersion,
+           ${NODE_DOCKER_MODE_COLUMNS_SQL}
+         FROM nodes WHERE id = ? AND status = 'running' AND warm_since IS NOT NULL
+           AND ${requiredOsConditionSql(warmReservation.requiredOs)}`
       )
         .bind(warmNode.id)
         .first<
-          | (NodePlacementFields & {
-              status: string;
-              warmSince: string | null;
-              agentVersion: string | null;
-            })
+          | (NodePlacementFields &
+              NodeDockerModeState & {
+                status: string;
+                warmSince: string | null;
+                agentVersion: string | null;
+              })
           | null
         >();
 
       const compatible =
         fresh && isNodeAgentVersionCompatible(fresh.agentVersion, rc.env.VM_AGENT_REQUIRED_VERSION);
-      const selection = fresh && compatible ? resolveReusableNodeSelection(state, fresh) : null;
+      const dockerModeRefused = fresh ? nodeDockerModeRefusal(fresh) !== null : false;
+      const selection =
+        fresh && compatible && !dockerModeRefused
+          ? resolveReusableNodeSelection(state, fresh)
+          : null;
       if (!fresh || !selection) {
         let reason: TaskRunnerWarmRefusalReason = 'selection_unresolved';
         if (!fresh) reason = 'node_no_longer_warm';
         else if (!compatible) reason = 'agent_version_incompatible';
+        else if (dockerModeRefused) reason = 'docker_mode_refused';
         await noteWarmClaimRefused(state, rc, warmNode.id, { reason, recorded: false });
         continue;
       }

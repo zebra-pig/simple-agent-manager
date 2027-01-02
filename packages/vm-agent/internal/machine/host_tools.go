@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -19,17 +18,25 @@ import (
 type toolReport struct {
 	ID      string `json:"id"`
 	Version string `json:"version"`
-	// Latest is what the machine's own package source offers instead, if it is something else.
+	// Latest is a newer package version, or the published stable Xcode release (not machine eligibility).
 	Latest string `json:"latest,omitempty"`
 	// Source is who made the package: "docker", or the "distribution". Empty when this is not known.
 	Source string `json:"source,omitempty"`
 	// CanUpdate says that this program can bring it up to date (toolUpdaters).
 	CanUpdate bool `json:"canUpdate"`
+	// Mac-only observations. Absent means an older reporter, never a successful check.
+	CheckStatus string        `json:"checkStatus,omitempty"`
+	FileVault   string        `json:"fileVault,omitempty"`
+	OSUpdates   *[]macOSOffer `json:"osUpdates,omitempty"`
+	MinimumOS   string        `json:"minimumOS,omitempty"`
+	Selection   string        `json:"selection,omitempty"`
+	// Switch says whether something that SAM can switch on and off here is "on" or "off".
+	Switch string `json:"switch,omitempty"`
 }
 
 // toolResult is how an update ended. Problem is one of the words below, never output of a program:
 // that could hold an address with a password in it. What programs said about errors is in the machine's
-// journal.
+// package-manager or service logs.
 type toolResult struct {
 	Status  string `json:"status"`
 	Problem string `json:"problem,omitempty"`
@@ -40,6 +47,10 @@ type toolResult struct {
 }
 
 const (
+	dockerCEPackage           = "docker-ce"
+	dockerDistributionPackage = "docker.io"
+	aptGetCommand             = "apt-get"
+
 	toolUpdated = "succeeded"
 	toolCurrent = "current"
 	toolFailed  = "failed"
@@ -63,19 +74,21 @@ const (
 	toolPackagesReported   = 10
 )
 
-// toolUpdaters are all updates that exist. SAM can only name one of them: which packages belong to
-// it, where they come from and how they are installed is decided here and by the machine's owner.
-var toolUpdaters = map[string]map[string]func(hostTools, context.Context) toolResult{
-	"linux": {"docker": hostTools.updateDocker},
+// toolUpdaters are all updates and switches that exist. SAM can only name one of them: which packages
+// belong to it, where they come from and how they are installed is decided here and by the machine's
+// owner.
+var toolUpdaters = map[string]map[string]func(hostTools, context.Context, Layout) toolResult{
+	"linux":  {"docker": func(h hostTools, ctx context.Context, _ Layout) toolResult { return h.updateDocker(ctx) }},
+	"darwin": {dockerOnAction: switchMacDockerOn, dockerOffAction: switchMacDockerOff},
 }
 
 // dockerPackages are the only packages that an update of Docker may install or change.
 var dockerPackages = []string{
 	// from Docker
-	"docker-ce", "docker-ce-cli", "docker-ce-rootless-extras", "containerd.io", "docker-buildx-plugin",
+	dockerCEPackage, "docker-ce-cli", "docker-ce-rootless-extras", "containerd.io", "docker-buildx-plugin",
 	"docker-compose-plugin", "docker-model-plugin",
 	// from Debian and Ubuntu
-	"docker.io", "docker-cli", "docker-buildx", "docker-compose-v2", "containerd", "runc",
+	dockerDistributionPackage, "docker-cli", "docker-buildx", "docker-compose-v2", "containerd", "runc",
 }
 
 // aptSafety applies to every call: signed sources only, whatever this machine's own settings say. A
@@ -100,12 +113,18 @@ var aptSafety = []string{
 type hostTools struct {
 	system string
 	// run starts a program directly, without a shell. A test sets its own.
-	run  func(ctx context.Context, name string, args ...string) (string, error)
-	wait time.Duration
+	run        func(ctx context.Context, name string, args ...string) (string, error)
+	wait       time.Duration
+	confirmDNF func(context.Context, []string, func(string) error) error
+	mac        *macToolChecks
 }
 
 func newHostTools() hostTools {
-	return hostTools{system: runtime.GOOS, run: runHostTool, wait: toolAnswerTimeout}
+	host := hostTools{system: runtime.GOOS, run: runHostTool, wait: toolAnswerTimeout}
+	if host.system == "darwin" {
+		host.mac = newMacToolChecks()
+	}
+	return host
 }
 
 func runHostTool(ctx context.Context, name string, args ...string) (string, error) {
@@ -135,26 +154,17 @@ func (h hostTools) report(ctx context.Context) ([]toolReport, error) {
 		docker, err := h.docker(ctx)
 		return []toolReport{docker}, err
 	}
-	system, err := h.run(ctx, "/usr/bin/sw_vers", "-productVersion")
-	if err != nil {
-		return nil, err
-	}
-	tools := []toolReport{{ID: "macos", Version: system}}
-	// Without Xcode this fails: Apple's smaller command line tools are enough for some work. Its version
-	// is read from its files, because nothing of Xcode needs to run with the rights of this service.
-	developer, err := h.run(ctx, "/usr/bin/xcode-select", "--print-path")
-	if err != nil || !filepath.IsAbs(developer) {
-		return tools, nil
-	}
-	version, err := h.run(ctx, "/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-",
-		filepath.Join(filepath.Dir(developer), "version.plist"))
-	if err == nil && xcodeVersion.MatchString(version) {
-		tools = append(tools, toolReport{ID: "xcode", Version: version})
-	}
-	return tools, nil
+	return h.macReport(ctx)
 }
 
-var xcodeVersion = regexp.MustCompile(`^\d[\d.]*$`)
+// xcode is the version of the Mac's Xcode, or empty: Apple's smaller command line tools are enough for
+// some work.
+func (h hostTools) xcode(ctx context.Context) string {
+	if _, version, selection := readMacInstalled(ctx, h.run); selection == "xcode" {
+		return version
+	}
+	return ""
+}
 
 func (h hostTools) dockerVersion(ctx context.Context) (string, error) {
 	version, err := h.run(ctx, "docker", "version", "--format", "{{.Server.Version}}")
@@ -171,11 +181,14 @@ func (h hostTools) docker(ctx context.Context) (toolReport, error) {
 	}
 	tool := toolReport{ID: "docker", Version: version}
 	engine, _, err := h.dockerEngine(ctx, version)
-	if err != nil || engine.name == "" {
+	if err != nil {
 		return tool, err
 	}
+	if engine.name == "" {
+		return h.rpmDockerReport(ctx, tool)
+	}
 	tool.CanUpdate = true
-	tool.Source = map[string]string{"docker-ce": "docker", "docker.io": "distribution"}[engine.name]
+	tool.Source = map[string]string{dockerCEPackage: "docker", dockerDistributionPackage: "distribution"}[engine.name]
 	policy, err := h.run(ctx, "apt-cache", "policy", engine.name)
 	if err != nil {
 		return tool, err
@@ -194,7 +207,7 @@ type aptPackage struct{ name, version string }
 // dockerEngine finds the package of the Docker that answers here, and all of its packages. There is
 // none if Docker came another way, for example as a snap: then another Docker would be updated.
 func (h hostTools) dockerEngine(ctx context.Context, version string) (engine aptPackage, installed []string, err error) {
-	if _, err := h.run(ctx, "apt-get", "--version"); errors.Is(err, exec.ErrNotFound) {
+	if _, err := h.run(ctx, aptGetCommand, "--version"); errors.Is(err, exec.ErrNotFound) {
 		return aptPackage{}, nil, nil
 	} else if err != nil {
 		return aptPackage{}, nil, err
@@ -211,7 +224,7 @@ func (h hostTools) dockerEngine(ctx context.Context, version string) (engine apt
 			continue
 		}
 		installed = append(installed, fields[1])
-		if fields[1] == "docker-ce" || fields[1] == "docker.io" {
+		if fields[1] == dockerCEPackage || fields[1] == dockerDistributionPackage {
 			engine = aptPackage{fields[1], fields[2]}
 			engines++
 		}
@@ -267,7 +280,7 @@ func (h hostTools) installDocker(ctx context.Context, version string) toolResult
 		return failedUpdate(problemPackageManager)
 	}
 	if engine.name == "" {
-		return failedUpdate(problemNotUpdatable)
+		return h.installRPMDocker(prepare, version)
 	}
 	if unfinished, err := h.run(prepare, "dpkg", "--audit"); err != nil || unfinished != "" {
 		slog.Error("machine: this machine has packages that are not completely installed", "packages", unfinished, "error", err)
@@ -288,7 +301,7 @@ func (h hostTools) installDocker(ctx context.Context, version string) toolResult
 	if refreshed != nil {
 		slog.Warn("machine: not all package lists refreshed", "error", refreshed)
 	}
-	planned, err := h.run(prepare, "apt-get", slices.Concat(aptSafety, []string{"--simulate"}, aptUpgrade, installed)...)
+	planned, err := h.run(prepare, aptGetCommand, slices.Concat(aptSafety, []string{"--simulate"}, aptUpgrade, installed)...)
 	if err != nil {
 		slog.Error("machine: the package manager has no way to update Docker", "error", err)
 		return failedUpdate(problemPackageManager)
@@ -339,7 +352,7 @@ func (h hostTools) installDocker(ctx context.Context, version string) toolResult
 var aptUpgrade = []string{"--yes", "--only-upgrade", "--no-install-recommends", "--no-remove", "install"}
 
 func (h hostTools) apt(ctx context.Context, args ...string) error {
-	_, err := h.run(ctx, "apt-get", slices.Concat(aptSafety, args)...)
+	_, err := h.run(ctx, aptGetCommand, slices.Concat(aptSafety, args)...)
 	return err
 }
 

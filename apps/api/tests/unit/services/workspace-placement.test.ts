@@ -562,6 +562,63 @@ describe('reserveWorkspacePlacement', () => {
     expect(countWorkspace()).toBe(0);
   });
 
+  // The final atomic write repeats the Docker-mode refusal (rule 69): a reported problem or a
+  // report that differs from the recorded mode refuses. "Not reported yet" is admitted here and
+  // refused at dispatch (`nodeDockerModeDispatchRefusal`), because a workspace may be attached
+  // before the machine's first report.
+  it.each([
+    [
+      'a reported problem',
+      {
+        docker_mode: 'rootless',
+        docker_mode_applied: 'rootless',
+        docker_mode_problem: 'block missing',
+      },
+      false,
+    ],
+    [
+      'a rootless node running the root daemon',
+      { docker_mode: 'rootless', docker_mode_applied: 'root', docker_mode_problem: null },
+      false,
+    ],
+    [
+      'a root node running the rootless daemon',
+      { docker_mode: null, docker_mode_applied: 'rootless', docker_mode_problem: null },
+      false,
+    ],
+    [
+      'a rootless node that has not reported yet',
+      { docker_mode: 'rootless', docker_mode_applied: null, docker_mode_problem: null },
+      true,
+    ],
+    [
+      'a rootless node that reported rootless',
+      { docker_mode: 'rootless', docker_mode_applied: 'rootless', docker_mode_problem: null },
+      true,
+    ],
+    [
+      'a root node from before the report',
+      { docker_mode: null, docker_mode_applied: null, docker_mode_problem: null },
+      true,
+    ],
+    [
+      'a root node that reported root',
+      { docker_mode: null, docker_mode_applied: 'root', docker_mode_problem: null },
+      true,
+    ],
+  ])(
+    'final admission applies the Docker-mode refusal on %s',
+    async (_name, dockerColumns, admitted) => {
+      const database = createDb();
+      seedNode(dockerColumns);
+
+      await expect(
+        reserveWorkspacePlacement(database, reserveInput(capacitySnapshot()), admissionPolicy())
+      ).resolves.toBe(admitted);
+      expect(countWorkspace()).toBe(admitted ? 1 : 0);
+    }
+  );
+
   it('uses observed hardware for final capacity instead of planned provider estimates', async () => {
     const database = createDb();
     const snapshot = capacitySnapshot();
@@ -729,6 +786,24 @@ describe('reserveWorkspacePlacement', () => {
       )
     ).resolves.toBe(true);
   });
+
+  it.each([
+    ['linux', true],
+    ['any', true],
+    ['windows', false],
+    [null, false],
+  ] as const)(
+    'checks the OS of an active reservation (%s) before sharing capacity',
+    async (requiredOs, admitted) => {
+      const database = createDb();
+      const snapshot = capacitySnapshot();
+      seedNode();
+      seedActiveWorkspace('workspace-existing', JSON.stringify({ ...reservationV3(), requiredOs }));
+      await expect(
+        reserveWorkspacePlacement(database, reserveInput(snapshot), admissionPolicy())
+      ).resolves.toBe(admitted);
+    }
+  );
 
   it('vetoes disk pressure and malformed occupied reservations', async () => {
     const database = createDb();
@@ -1407,7 +1482,9 @@ describe('startup backlog fairness guard in the atomic reservation', () => {
     seedStartingWorkspace('light-2', 'node-1', 'creating', 'lightweight');
     const input = reserveInput(capacitySnapshot());
 
-    const lightOnly = (await loadActiveWorkspaceReservationUsage(database, ['node-1'])).get('node-1');
+    const lightOnly = (await loadActiveWorkspaceReservationUsage(database, ['node-1'])).get(
+      'node-1'
+    );
     expect(lightOnly?.activeCount).toBe(2); // liveness: both rows were read and still reserve
     expect(lightOnly?.startupBacklog).toBe(0);
     await expect(
@@ -1421,7 +1498,9 @@ describe('startup backlog fairness guard in the atomic reservation', () => {
     // Controls: a full build and a legacy row with no profile are both queued starts.
     seedStartingWorkspace('full-start', 'node-1', 'creating', 'full');
     seedStartingWorkspace('legacy-start', 'node-1', 'creating', null);
-    const withBuilds = (await loadActiveWorkspaceReservationUsage(database, ['node-1'])).get('node-1');
+    const withBuilds = (await loadActiveWorkspaceReservationUsage(database, ['node-1'])).get(
+      'node-1'
+    );
     // The full-profile reservation admitted above is itself a queued start: 3, not 2.
     expect(withBuilds?.startupBacklog).toBe(3);
     await expect(

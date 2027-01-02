@@ -226,13 +226,22 @@ The variables below tune the **Instant** (Cloudflare Container) runtime — how 
 
 ### Persistent session snapshots and sleep
 
+Object-cleanup retries use the Admin → Settings control
+`sessionSnapshots.objectCleanupMaxRetryDelayMs` (default `86400000` milliseconds, range
+`600000`–`604800000`). `purgeSnapshotObjectIntents()` sets the delay to
+`max(sleep claim lease, min(intent age, cap))`: new intents use the default ten-minute lease,
+and persistent failures back off roughly doubling to once a day at the default cap.
+Missing or unreadable age uses the cap; the lease remains the floor even when it exceeds
+the cap. Keys remain queued for automatic retry, with no finite completion guarantee during
+permanent failures. See [Sleep snapshots](/docs/guides/admin-settings/#sleep-snapshots).
+
 Sleeping and reclaimed Instant and VM sessions are restored from a snapshot of the agent's session state, the repository work in progress, files attached to the chat, and as much of the home directory as fits. An ordinary sleep requires a complete snapshot before SAM tears down VM compute; optional home files and new repository files that did not fit do not make it incomplete, and SAM asks the agent about the important ones first (admin setting `sessionSnapshots.askAgentMinutes`). The admin setting `sessionSnapshots.uncompressedMaxMb` ([Admin settings](/docs/guides/admin-settings/#sleep-snapshots)) limits how much is read before compression. When snapshots keep failing, a bounded fallback terminates the idle runtime while keeping its transcript and successful backups. If exact recovery cannot be verified, continuation uses a fresh workspace and the transcript ([SAM could not save a complete snapshot](/docs/guides/session-troubleshooting/#sam-could-not-save-a-complete-snapshot)). None of these limits are surfaced in the UI, so operators should set expectations deliberately — see [What gets restored](/docs/guides/instant-sessions/#what-gets-restored).
 
 | Variable                                             | Default                  | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ---------------------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SESSION_SNAPSHOT_TTL_DAYS`                          | `7`                      | Snapshot retention. A session sleeping longer than this cannot be fully restored.                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES`                | `268435456` (256 MiB)    | Max combined size of the compressed home archive and the work-in-progress bundle. The higher default favors bounded retained R2 state over keeping a VM alive when a typical agent harness has accumulated substantial durable state.                                                                                                                                                                                                                                                                                                   |
-| `SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES`             | `268435456` (256 MiB)    | Largest single uncommitted repository file a snapshot includes. For files outside the repository it applies only when set below the total budget; otherwise they are limited by their compressed size. This matches the total budget so durable agent state databases are not skipped solely because they are larger than the former 50 MiB cap.                                                                                                                                                                                        |
+| `SESSION_SNAPSHOT_TTL_DAYS`                          | `7`                      | Snapshot retention, used only until an admin saves `sessionSnapshots.keepDays` in Admin → Settings. A session sleeping longer than this cannot be fully restored.                                                                                                                                                                                                                                                                                                                                                                       |
+| `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES`                | `1073741824` (1 GiB)     | Max combined size of the compressed home archive and the work-in-progress bundle, used only until an admin saves `sessionSnapshots.saveMaxMb` in Admin → Settings, which shows it in megabytes until then. A file store that takes at most 1 GiB per upload caps it at that size.                                                                                                                                                                                                                                                       |
+| `SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES`             | The snapshot size limit  | Largest single uncommitted repository file a snapshot includes. For files outside the repository it applies only when set below the total budget; otherwise they are limited by their compressed size. Unset, it follows the snapshot size limit, so durable agent state databases are not skipped solely because of their size.                                                                                                                                                                                                        |
 | `SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS`          | `30000` (30 sec)         | No-progress timeout for each snapshot upload or download.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `SESSION_SNAPSHOT_UPLOAD_URL_TTL_SECONDS`            | `900` (15 min)           | Lifetime of direct R2 upload URLs used so large snapshots do not traverse the Worker request-body boundary. Current agents bind exact length and SHA-256; busy legacy VM agents stream through a current same-user VM relay that independently authenticates both nodes and removes callback credentials before R2. When R2 S3 credentials are unavailable, SAM retains the Worker upload path.                                                                                                                                         |
 | `SESSION_SNAPSHOT_REQUEST_TIMEOUT_MS`                | `300000` (5 min)         | Budget for the vm-agent to accept the final checkpoint request. Durable completion is governed by progress reporting rather than this fixed wall clock.                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -266,8 +275,8 @@ Sleeping and reclaimed Instant and VM sessions are restored from a snapshot of t
 | `ACP_ACTIVITY_BINDING_CACHE_MAX_ENTRIES`             | `2048`                   | Maximum cached ACP activity bindings retained by one Worker isolate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `SESSION_SNAPSHOT_RECOVERY_CLAIM_LEASE_MS`           | `600000` (10 min)        | Time after which an interrupted replacement-runtime wake claim can be reconciled or reclaimed.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `SESSION_LIFECYCLE_ERROR_MAX_LENGTH`                 | `2048`                   | Maximum session lifecycle and agent activity failure diagnostic detail stored in lifecycle records.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `SESSION_SNAPSHOT_PURGE_ENABLED`                     | `true`                   | Enables bounded expiry cleanup: terminalizes the sleeping chat, deletes its R2 objects, then removes D1 metadata. Chats slept by the fallback expire on the same seven-day schedule.                                                                                                                                                                                                                                                                                                                                                    |
-| `SESSION_SNAPSHOT_PURGE_BATCH_SIZE`                  | `250`                    | Maximum expired snapshot rows deleted per daily purge.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `SESSION_SNAPSHOT_PURGE_ENABLED`                     | `true`                   | Enables bounded expiry cleanup (`runSessionSnapshotPurge`): sleeping chats expire, including fallback sleeps. Expired saves of finished chats with no live or recoverable workspace receive storage-only cleanup; kept saves protect their objects.                                                                                                                                                                                                                                                                                     |
+| `SESSION_SNAPSHOT_PURGE_BATCH_SIZE`                  | `250`                    | Maximum snapshot candidates processed per operational cron tick (five minutes), shared between sleeping and finished chats. Each class receives half while both have work; unused capacity is lent to the other. At 1, the reserved class alternates each tick. Object-cleanup intents and kept-save expiry each have their own batch of this size.                                                                                                                                                                                     |
 | `SESSION_SLEEP_IN_FLIGHT_MAX_AGE_MS`                 | `1800000` (30 minutes)   | Absolute ceiling for preserving in-flight sleep lifecycle rows (`scheduled`, `preparing`, `stopping`, retry-eligible `failed`) from terminal session destroyers. Rows older than this are treated as wedged and must escape through bounded repair by `runSessionSleepLifecycleRepair()` in `apps/api/src/scheduled/session-sleep-lifecycle-repair.ts` instead of deferring forever.                                                                                                                                                    |
 | `SESSION_SLEEP_IN_FLIGHT_REPAIR_BATCH_SIZE`          | `25`                     | Maximum stale post-capture in-flight sleep rows repaired per scheduled sweep by `runSessionSleepLifecycleRepair()` in `apps/api/src/scheduled/session-sleep-lifecycle-repair.ts`. The repair only completes restorable, unexpired `preparing`/`stopping` rows as sleeping; it does not wake or replay work. Values above `100` are capped.                                                                                                                                                                                              |
 | `TERMINAL_SESSION_RECONCILE_PROJECT_BATCH_SIZE`      | `25`                     | Maximum projects inspected for stale active ProjectData session ledgers per scheduled sweep. Values above `200` are capped.                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -464,16 +473,16 @@ ProjectData tool payloads stay private and retrievable through Worker/MCP access
 paths while message rows retain their text in the Durable Object, so these durable
 prefixes do not have age-only lifecycle rules.
 
-| Pulumi option               | Default | Object prefix                 | Description                                                               |
-| --------------------------- | ------- | ----------------------------- | ------------------------------------------------------------------------- |
-| `sessionSnapshotTtlDays`    | `7`     | `session-snapshots/`          | Worker-owned retention from actual sleep; no age-only R2 lifecycle        |
-| `diagnosticIncidentTtlDays` | `7`     | configured private            | Private diagnostic artifact retention                                     |
-| `tempUploadTtlDays`         | `1`     | `temp-uploads/`               | Abandoned presigned browser upload retention                              |
-| `ttsTtlDays`                | `30`    | `tts/`                        | Regenerable TTS audio-cache retention                                     |
-| `devcontainerCacheTtlDays`  | `30`    | `devcontainer-cache/`         | Built devcontainer images, from their last upload                         |
-| n/a                         | n/a     | `project-data/tool-payloads/` | Private ProjectData archive; Worker-owned retention only                  |
-| n/a                         | n/a     | `resource-history/`           | Private workspace resource chunks; Worker-owned retention only            |
-| n/a                         | n/a     | `chat-attachments/`           | Files people sent in chats; kept until the project is deleted, no setting |
+| Pulumi option               | Default | Object prefix                 | Description                                                                                  |
+| --------------------------- | ------- | ----------------------------- | -------------------------------------------------------------------------------------------- |
+| `sessionSnapshotTtlDays`    | `7`     | `session-snapshots/`          | Session retention until an admin saves `sessionSnapshots.keepDays`; no age-only R2 lifecycle |
+| `diagnosticIncidentTtlDays` | `7`     | configured private            | Private diagnostic artifact retention                                                        |
+| `tempUploadTtlDays`         | `1`     | `temp-uploads/`               | Abandoned presigned browser upload retention                                                 |
+| `ttsTtlDays`                | `30`    | `tts/`                        | Regenerable TTS audio-cache retention                                                        |
+| `devcontainerCacheTtlDays`  | `30`    | `devcontainer-cache/`         | Built devcontainer images, from their last upload                                            |
+| n/a                         | n/a     | `project-data/tool-payloads/` | Private ProjectData archive; Worker-owned retention only                                     |
+| n/a                         | n/a     | `resource-history/`           | Private workspace resource chunks; Worker-owned retention only                               |
+| n/a                         | n/a     | `chat-attachments/`           | Files people sent in chats; kept until the project is deleted, no setting                    |
 
 All TTL options must be positive integers. Set overrides with `pulumi config set`
 against the target stack before running its deployment workflow.
@@ -746,7 +755,7 @@ the saved snapshot and conversation for recovery on a fresh node.
 | `NODE_STOPPED_HANDOFF_SWEEP_BUDGET_MS`             | `20000` (20 sec)   | Wall-clock budget for each of the stopped-node handoff, destroying-node handoff, provider-deletion confirm and stranded-node retirement phases. Candidates not started within the budget remain eligible for the next sweep; handoff candidates rotate, so a page of failing candidates cannot hold the head of every sweep.                                                                                                                                                                                                                                                                                   |
 | `NODE_STOPPED_HANDOFF_REQUEST_TIMEOUT_MS`          | `5000` (5 sec)     | Per-candidate provider/DNS deadline for unhealthy-node release, deployment-node cleanup and provider orphan reconciliation, capped by remaining sweep time (provider orphan reconciliation instead gives each phase the full deadline and starts no candidate after the sweep budget). Stopped/destroying handoff and stranded-node retirement use the admin setting `operations.nodeProviderDeletionRequestTimeoutMs` instead (see [Admin settings](/docs/guides/admin-settings/#provider-deletion-in-the-cleanup-cron)). Provider failures enter cleanup backoff.                                            |
 | `WORKSPACE_CLEANUP_SWEEP_LIMIT`                    | `50`               | Max workspace candidates processed per cleanup phase per cron run.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `NODE_AGENT_BACKGROUND_REQUEST_TIMEOUT_MS`         | `5000` (5 s)       | VM-agent request timeout for background sweeps. Deliberately far below the interactive `NODE_AGENT_REQUEST_TIMEOUT_MS` (30 s) so a sweep over unreachable nodes cannot exhaust the Worker's wall-clock budget.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `NODE_AGENT_BACKGROUND_REQUEST_TIMEOUT_MS`         | `5000` (5 s)       | VM-agent request timeout for background sweeps. Deliberately far below the interactive `NODE_AGENT_REQUEST_TIMEOUT_MS` (30 s) so a sweep over unreachable nodes cannot exhaust the Worker's wall-clock budget. Also how long SAM waits for an Instant container's health answer before it treats the container as lost (`vmAgentAnswers`).                                                                                                                                                                                                                                                                     |
 | `WORKSPACE_DELETION_RETRY_BASE_MS`                 | `60000` (1 min)    | Initial retry delay after a VM workspace deletion remains unconfirmed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `WORKSPACE_DELETION_RETRY_MAX_MS`                  | `3600000` (1 hr)   | Maximum exponential backoff for an unconfirmed workspace deletion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `WORKSPACE_DELETION_MAX_RESIDENCE_MS`              | `86400000` (24 hr) | Maximum retry residence before operator quarantine. Unproven runtime absence preserves stopping; finalization failures preserve any recorded deletion proof and status. Unassigned placeholders use this bound separately for absence checks, finalization after strict proof, and escalation delivery retries. Failed checks and repeated deletion requests do not renew these clocks.                                                                                                                                                                                                                        |
@@ -1006,6 +1015,22 @@ tune how SAM stores and delivers requests internally and rarely need changing; t
 | `ACP_SESSION_MAX_FORK_DEPTH`      | `10`             | Maximum session fork chain depth                                                                                                                                                                                                                     |
 | `ARCHIVED_FORK_HISTORY_MAX_CHARS` | `24000`          | Most characters of conversation history SAM hands the agent when you [fork an archived or expired chat](/docs/guides/chat-features/#fork-an-archived-or-expired-chat) (from at most the last 200 stored entries). Set it in `wrangler.toml` `[vars]` |
 
+## Apple update checks on your own Mac
+
+These optional environment variables belong to the Mac's **sam-machine service**, not the API Worker.
+Defaults and parsing: `packages/vm-agent/internal/config/mac_tool_checks.go`. Checks only read Apple's
+macOS offers, FileVault status and public Xcode release metadata. They never download installers,
+install updates or handle account credentials.
+
+| Variable                           | Default  | Effect                                                                                                                               |
+| ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `MACHINE_MAC_TOOL_CHECK_INTERVAL`  | `6h`     | Period of the Apple metadata ticker, started after the initial check.                                                                |
+| `MACHINE_MAC_TOOL_CHECK_TIMEOUT`   | `2m`     | Context deadline for each Apple read, and shared deadline for a local installed-version pass; subprocess pipe cleanup can add grace. |
+| `MACHINE_MAC_TOOL_CHECK_MAX_BYTES` | `262144` | Maximum retained command output or Xcode response body. Oversized responses fail visibly instead of being truncated into a success.  |
+
+After SAM first accepts registration, the observer reads installed versions (up to three fixed subprocesses sharing a two-minute context), then performs three independent Apple reads (FileVault, softwareupdate and Xcode metadata), each with its own two-minute context. Installed versions are refreshed on the existing ten-minute report clock; the Apple ticker runs every six hours after that initial pass. A subprocess can additionally use the existing 30-second pipe-drain grace. The conservative initial-pass bound is 10 minutes 30 seconds; later local passes use at most two minutes plus pipe-drain grace, and Apple passes at most seven minutes. The loop is serial, so ticks cannot create overlapping scans. Revocation cancels the observer; transient failures retain an already accepted observer. Reacceptance waits for retired probe cleanup in the worker, without blocking token renewal, and a service restart waits for accepted registration before any probe. Token renewal only reads the cache and does not wait for any of these probes. The wire report has no changing check
+timestamp, so identical observations do not cause repeated database writes.
+
 ## ACP Protocol (VM Agent)
 
 Task-managed ACP prompts use control-plane inactivity classification and the task absolute ceiling. `ACP_TASK_PROMPT_TIMEOUT` has been removed; legacy values no longer impose a duration-only failure. `ACP_PROMPT_TIMEOUT` applies only to unmanaged workspace sessions.
@@ -1038,11 +1063,86 @@ Task-managed ACP prompts use control-plane inactivity classification and the tas
 | ------------------------------------- | ----------------- | ----------------------------------------------- |
 | `MCP_TOKEN_TTL_SECONDS`               | `28800` (8 hours) | Sliding inactivity timeout for agent MCP access |
 | `MCP_RATE_LIMIT`                      | `120`             | Max MCP requests per window                     |
-| `MCP_RATE_LIMIT_WINDOW_SECONDS`       | `60`              | Rate limit window                               |
+| `MCP_RATE_LIMIT_WINDOW_SECONDS`       | `60`              | Rate limit window; must stay `60` (see below)   |
 | `MCP_DISPATCH_MAX_DEPTH`              | `3`               | Max recursion depth for dispatch_task           |
 | `MCP_DISPATCH_MAX_PER_TASK`           | `5`               | Max dispatched tasks per parent task            |
 | `MCP_DISPATCH_MAX_ACTIVE_PER_PROJECT` | `10`              | Max active dispatched tasks per project         |
 | `ORCHESTRATOR_STOP_CAS_MAX_ATTEMPTS`  | `2`               | Task-status CAS attempts after a hard stop      |
+
+The rate limit window is fixed at 60 seconds. Every installation stores it once, in the
+reliability storage activation record its database migrations publish, and that record cannot be
+changed. A Worker running any other window would fail every SAM tool call, so a deploy that sets
+`MCP_RATE_LIMIT_WINDOW_SECONDS` to anything but `60` stops before its migrations with an error
+saying how to remove it. Leave it unset. `MCP_RATE_LIMIT` can still be changed freely.
+
+If your installation set `MCP_RATE_LIMIT_WINDOW_SECONDS` to another value before this update, remove
+it (or set it to `60`) and redeploy the version you already run, then update. Updating straight
+away also works, but every deploy applies its migrations before it publishes the new Worker, so the
+Worker still running the old window refuses every SAM tool call (with a 500) between those two
+steps, and for longer if the deploy fails between them.
+
+If that happens, the deploy reports a failed step after its migrations, every SAM tool call returns
+HTTP 500 `{"error":"INTERNAL_ERROR","message":"Internal server error"}`, and the Worker logs
+`request_error` with the message `MCP rate window differs from shared activation`. To get out of
+it, make sure `MCP_RATE_LIMIT_WINDOW_SECONDS` is removed (or `60`) and run the same update again: its
+migrations are already applied, so it goes on to publish the new Worker, and SAM tool calls work
+again as soon as that Worker is live. If the update keeps failing for another reason, deploy the
+version you ran before, again without the variable: every version recent enough to fail this way
+can run the 60-second window. Rolling the Worker back to its previous version does not help: that version still
+carries the old window.
+
+### The SAM tools limit is enforced exactly
+
+Each task may make `MCP_RATE_LIMIT` SAM tool calls (120 by default) in each 60-second window. A
+chat with no task is counted by its agent session, and anything else by its workspace. A Durable
+Object counts every call (`checkMcpRateLimit` in `apps/api/src/routes/mcp/_helpers.ts`, then
+`McpRateCounter`). That starts within two minutes of the update that ships migration `0288`.
+
+**Self-hosted boxes see a behaviour change.** Before that update a self-hosted box counted calls in
+celld's KV, which drops writes made at the same moment. A burst therefore counted only part of its
+calls: on a local test box, 47 parallel calls counted as 6. So in practice the limit was not
+enforced. After the update an agent that makes more than 120 SAM tool calls in a minute is refused
+for the rest of that minute. Installations that were activated by hand before this update see no
+change.
+
+To allow more, put `MCP_RATE_LIMIT=<calls per minute>` in `deploy/selfhost/.state/secrets.env`
+(mode 0600) and run `pnpm selfhost:deploy`. To go back to the default, delete the line and run
+`pnpm selfhost:deploy --unset MCP_RATE_LIMIT`: on a sealed box, deleting the line alone keeps the
+sealed value. On a Cloudflare installation, `MCP_RATE_LIMIT` has no GitHub Environment override:
+set it in the top-level `[vars]` of `apps/api/wrangler.toml` and deploy.
+
+A refused call answers HTTP `429` with these headers:
+
+- `Retry-After`: the seconds left in the window, at most 60
+- `X-RateLimit-Limit`
+- `X-RateLimit-Remaining: 0`
+- `X-RateLimit-Reset`: Unix time
+
+The body is a JSON-RPC error that an agent can act on:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": null,
+  "error": {
+    "code": -32000,
+    "message": "Rate limit exceeded: at most 120 SAM tool calls per minute for this task. Slow down and retry after 23 seconds.",
+    "data": { "retryAfterSeconds": 23, "limit": 120, "resetAt": 1798555260 }
+  }
+}
+```
+
+If the counter itself cannot be reached, the call is refused with `500` rather than let through
+uncounted. That happens when the Durable Object fails, when the activation record cannot be read,
+or when KV fails before the cutover. Every such refusal is logged as `mcp.rate_limit_check_failed`,
+with:
+
+- the rate key (the task id when there is one)
+- the step that failed: `activation_read`, `durable_counter` or `kv_counter`
+- the window and the cutover time
+- the error
+
+So when every tool call on a box fails, search the Worker logs for that event.
 
 ## SAM Connector
 
@@ -1271,6 +1371,10 @@ An out-of-range weight makes the unit fail to load, which would take the slice h
 | `DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT`          | `3m`                                   | Longest the VM agent spends fetching a stored devcontainer image before it builds without one                                                                                                                                                                                  |
 | `DEVCONTAINER_CACHE_PUSH_TIMEOUT`              | `10m`                                  | Longest the VM agent spends storing a built devcontainer image, in the background                                                                                                                                                                                              |
 | `DEVCONTAINER_CACHE_MIN_FREE_BYTES`            | `2147483648`                           | Disk space the devcontainer cache leaves free; with less, the image is not fetched or stored                                                                                                                                                                                   |
+| `AGENT_COPY_DIR`                               | `/var/lib/vm-agent/agent-copies`       | Folder on a rented VM that keeps a copy of Claude Code and Codex for its next workspace containers                                                                                                                                                                             |
+| `AGENT_COPY_PREPARE_TIMEOUT`                   | `10m`                                  | Max time to prepare such a copy in the background                                                                                                                                                                                                                              |
+| `AGENT_COPY_INSTALL_TIMEOUT`                   | `2m`                                   | Max time to copy an agent into a container before the network install runs instead                                                                                                                                                                                             |
+| `AGENT_COPY_MIN_FREE_BYTES`                    | `5368709120`                           | Free disk space needed before preparing a copy                                                                                                                                                                                                                                 |
 | `DEPLOY_PREFLIGHT_COMMAND_TIMEOUT`             | `15s`                                  | VM-agent deployment preflight diagnostic command timeout                                                                                                                                                                                                                       |
 | `LOG_STREAM_PING_WRITE_TIMEOUT`                | `10s`                                  | VM-agent log-stream WebSocket ping write deadline                                                                                                                                                                                                                              |
 | `DEPLOY_TEARDOWN_TIMEOUT`                      | `2m`                                   | VM-agent max time for deployment environment teardown (stop/start)                                                                                                                                                                                                             |
@@ -1617,8 +1721,8 @@ Safe operator sequence for ProjectData storage relief:
 | `PROJECT_EVENT_DELIVERY_ATTEMPT_MAX_PER_BATCH`              | `10`                            | Maximum recorded delivery attempts for one event delivery batch                                                                                                                                                                                                                                                                                                                            |
 | `PROJECT_EVENT_SCHEDULE_MAX_SCHEDULES`                      | `128`                           | Maximum active schedules per project                                                                                                                                                                                                                                                                                                                                                       |
 | `PROJECT_EVENT_SCHEDULE_MAX_WATCHES`                        | `64`                            | Maximum active or paused standing watches per project                                                                                                                                                                                                                                                                                                                                      |
-| `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES`             | `4096`                          | Maximum retained schedule records of all states per project; cancellation does not free retained capacity                                                                                                                                                                                                                                                                                  |
-| `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES`               | `256`                           | Maximum retained watch records of all states per project; revocation does not free retained capacity                                                                                                                                                                                                                                                                                       |
+| `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES`             | `4096`                          | Maximum schedules created per project in the last 24 hours, in any state; cancellation does not free a place, older records do not count                                                                                                                                                                                                                                                   |
+| `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES`               | `256`                           | Maximum standing watches created per project in the last 24 hours, in any state; revocation does not free a place, older records do not count                                                                                                                                                                                                                                              |
 | `PROJECT_EVENT_SCHEDULE_PROMPT_MAX_BYTES`                   | `32768`                         | Maximum scheduled action prompt size in UTF-8 bytes; start_session admission also validates MAX_TASK_MESSAGE_LENGTH                                                                                                                                                                                                                                                                        |
 | `PROJECT_EVENT_SCHEDULE_MAX_HORIZON_MS`                     | `2592000000`                    | Maximum future scheduling horizon (30 days)                                                                                                                                                                                                                                                                                                                                                |
 | `PROJECT_EVENT_SCHEDULE_LATE_GRACE_MS`                      | `86400000`                      | Maximum late admission grace after due time                                                                                                                                                                                                                                                                                                                                                |
@@ -1797,12 +1901,20 @@ The lint rule `sam/no-unguarded-outbound-fetch` keeps new requests on this path
 | Variable                                    | Default  | Description                         |
 | ------------------------------------------- | -------- | ----------------------------------- |
 | `OBSERVABILITY_ERROR_RETENTION_DAYS`        | `30`     | Error log retention                 |
-| `OBSERVABILITY_ERROR_MAX_ROWS`              | `100000` | Max stored error rows               |
+| `OBSERVABILITY_ERROR_MAX_ROWS`              | `100000` | Retention target for stored errors  |
 | `OBSERVABILITY_ERROR_BATCH_SIZE`            | `25`     | Error ingestion batch size          |
 | `OBSERVABILITY_ERROR_MESSAGE_MAX_LENGTH`    | `2048`   | Maximum persisted message length    |
 | `OBSERVABILITY_ERROR_STACK_MAX_LENGTH`      | `4096`   | Maximum persisted stack length      |
 | `OBSERVABILITY_ERROR_USER_AGENT_MAX_LENGTH` | `512`    | Maximum persisted user-agent length |
 | `OBSERVABILITY_LOG_QUERY_RATE_LIMIT`        | `30`     | Log queries per minute per admin    |
+
+The periodic error purge removes expired rows, then excess rows above the retention
+target. Agent environment reports are removed before other errors; within each class,
+the oldest rows go first (`purgeExpiredErrors` in
+`apps/api/src/services/observability-summary.ts`). Reports can temporarily exceed the
+target between sweeps. They appear in **Admin → Errors**, with their reported severity
+in the message and context, but do not enter automatic incident triage
+(`runPlatformFeedbackTriage` in `apps/api/src/services/platform-feedback-triage/runner.ts`).
 
 ## VM transport and TLS
 
@@ -1813,7 +1925,11 @@ When `VM_AGENT_TRANSPORT` is unset, SAM asks Cloudflare before each new VM wheth
 - If it may, the VM gets a tunnel.
 - If Cloudflare refuses (HTTP 401 or 403) and this installation has never created a Cloudflare tunnel, the VM is still created, with the deprecated public-IP transport, and a warning naming the missing permission appears in **Admin → Errors**. Add the permission to the token and the next new VM gets a tunnel; no redeploy is needed.
 - If Cloudflare refuses and this installation has created Cloudflare tunnels before, for VMs or for machines people add, no VM is created and the task fails with an error naming the permission, also shown in **Admin → Errors**. `readTunnelHistory` reads SAM's tunnel journal (`node_cloudflare_tunnels`), which keeps a row with the tunnel's id for every tunnel SAM recorded as created, even after the node is deleted, and `nodes.tunnel_id`, for machines added before the journal existed. The token lost a permission the installation relied on, so SAM does not quietly move new VMs to public addresses. Add the permission back, or set `VM_AGENT_TRANSPORT=vm-public-dns` to choose public addresses on purpose. If SAM cannot read that history, it fails the same way.
-- If Cloudflare gives no clear answer (timeout, outage, rate limit, or a refusal without a Cloudflare error code), no VM is created and the task fails with that error; retry it. SAM never guesses either way: an unknown answer neither assumes the permission nor moves a VM to a public address.
+- If Cloudflare gives no clear answer, SAM never guesses either way: an unknown answer neither assumes the permission nor moves a VM to a public address. Transient tunnel API failures (no response, HTTP 429 or 5xx) before any VM create request use bounded automatic retries; permanent errors still fail promptly with their cause (`handleNodeProvisioningFailure` in `apps/api/src/services/node-provisioning-failure.ts`).
+
+For task/chat provisioning, an exhausted in-request tunnel retry releases the empty node and its admission lease. The TaskRunner retries up to three more times, after 10, 20 and 40 seconds by default; success resets this step's counter (`handleProvisioningAttemptFailure`, `TaskRunner.alarm`, `computeBackoffMs` in `apps/api/src/durable-objects/task-runner/`). Direct node/workspace creation instead keeps one node in `creating` and resumes its existing durable intent, normally every 30 seconds, bounded by 30 attempts and 15 minutes (`NodeLifecycleProvisioning` in `apps/api/src/durable-objects/node-lifecycle-provisioning.ts`). These intervals exclude API-call time and delayed alarm delivery. Exhaustion retains the last tunnel cause. Provider rate limits keep their separate fail-fast policy.
+
+Tunnel creation is never blindly repeated: an uncertain create is reconciled by its exact incarnation name. Abandoned resources remain in the cleanup journal until Cloudflare confirms removal, including when an outage delays cleanup (`ensureNamedTunnel` in `apps/api/src/services/node-tunnel-provisioning.ts`, `cleanupNodeTunnelRow` in `apps/api/src/services/node-tunnel-cleanup.ts`).
 
 Setting `VM_AGENT_TRANSPORT=cloudflare-tunnel` explicitly skips that check: without the permission, provisioning fails with an error naming it instead of falling back. On an installer-run installation that value equals the default, so the next update drops it and the installation follows the default.
 

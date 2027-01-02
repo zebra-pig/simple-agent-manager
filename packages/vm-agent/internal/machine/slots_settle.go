@@ -56,6 +56,14 @@ func (m *slotManager) adopt() error {
 // keep holds the machine to its slot records until ctx ends. It lets SAM speak first: the machine may
 // have been removed while it was off.
 func (m *slotManager) keep(ctx context.Context) {
+	// Running slots outlived the previous service, but their chats' SAM tools listeners did not.
+	// Reopening them needs no word from SAM, and neither do the checks that keep them safe.
+	m.reopenSamTools(ctx)
+	watched := m.startSamToolsWatch(ctx)
+	defer func() { <-watched }()
+	quieted := make(chan struct{})
+	go func() { defer close(quieted); m.keepQuiet(ctx) }()
+	defer func() { <-quieted }()
 	select {
 	case <-m.answered:
 	case <-time.After(firstAnswerTimeout):
@@ -102,6 +110,7 @@ func (m *slotManager) settleSlot(ctx context.Context, workspaceID string) error 
 	}
 	if m.removed.Load() {
 		m.setAddress(workspaceID, "")
+		m.closeSamTools(workspaceID)
 		return m.launcher.Stop(ctx, workspaceID)
 	}
 	address, err := m.launcher.Address(ctx, workspaceID)
@@ -110,7 +119,7 @@ func (m *slotManager) settleSlot(ctx context.Context, workspaceID string) error 
 	}
 	if address != "" {
 		m.setAddress(workspaceID, address)
-		return nil
+		return m.ensureSamTools(ctx, workspaceID)
 	}
 	ended, ok := m.beginRestart()
 	if !ok {

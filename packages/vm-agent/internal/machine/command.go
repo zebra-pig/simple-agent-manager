@@ -26,7 +26,7 @@ import (
 // Main runs `vm-agent machine <command>` and returns the exit code.
 func Main(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: vm-agent machine install|uninstall|lock|unlock|run|warm|version")
+		fmt.Fprintln(os.Stderr, "usage: vm-agent machine install|uninstall|lock|unlock|docker|chat-docker|accounts|run|warm|version")
 		return 2
 	}
 	flags := flag.NewFlagSet("machine "+args[0], flag.ContinueOnError)
@@ -53,15 +53,24 @@ func Main(args []string) int {
 		// A shutdown of the machine stops what may be stopped halfway. An installation may not.
 		ending, stop := signal.NotifyContext(ctx, syscall.SIGTERM)
 		defer stop()
+		syscall.CloseOnExec(updateHeldFile)
 		err = updateTool(ending, layout, newHostTools(), flags.Arg(0))
 	case "version":
 		fmt.Println(sysinfo.Version)
+	case chatDockerCheckCommand:
+		fmt.Println(chatDockerVersion)
 	case lockCheckCommand:
 		fmt.Println(lockVersion)
 	case lockCommand:
 		err = lockHere(ctx, layout)
 	case unlockCommand:
 		err = unlockHere(ctx, layout)
+	case "docker":
+		err = dockerCommand(ctx, layout, flags.Args())
+	case chatDockerCommand:
+		err = chatDockerSwitch(ctx, layout, runtime.GOOS, flags.Args())
+	case "accounts":
+		err = printAccounts(os.Stdout, layout)
 	case "uninstall":
 		err = uninstall(ctx, layout)
 	default:
@@ -185,13 +194,23 @@ func installSelf(to string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := to + ".new"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err := checkExecutablePath(to, true); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(filepath.Dir(to), ".vm-agent-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
 	_, copyErr := io.Copy(out, in)
 	if err := errors.Join(copyErr, out.Chmod(0o755), out.Close()); err != nil {
+		return err
+	}
+	if err := hardenBinary(context.Background(), tmp); err != nil {
+		return errors.Join(err, os.Remove(tmp))
+	}
+	if err := nativeExecutableLabel(context.Background(), tmp, to); err != nil {
 		return err
 	}
 	return os.Rename(tmp, to)
@@ -238,11 +257,18 @@ func uninstall(ctx context.Context, layout Layout) error {
 			return err
 		}
 	}
-	removeWorkspaces := func(context.Context) error { return nil } // without Docker there are none
+	removeWorkspaces := func(context.Context) error { return nil } // without Docker there are no containers
 	if runtime.GOOS == "darwin" {
 		removeWorkspaces = accountLauncher{layout: layout}.RemoveAll
 	} else if _, err := exec.LookPath("docker"); err == nil {
 		removeWorkspaces = containerLauncher{layout: layout}.RemoveAll
+	}
+	if runtime.GOOS == "linux" {
+		removeContainers := removeWorkspaces
+		removeWorkspaces = func(ctx context.Context) error {
+			// The chats' agents first: they may still be using their Docker.
+			return errors.Join(removeContainers(ctx), removeChatDockers(ctx))
+		}
 	}
 	if err := deleteAll(ctx, removeWorkspaces, service.Path(), layout.Root, acp.SharedCodexRuntimeRoot); err != nil {
 		return err

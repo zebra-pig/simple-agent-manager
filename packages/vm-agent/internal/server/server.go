@@ -43,16 +43,19 @@ type profileOverrides struct {
 // that owns a specific agent session. It must be session-scoped: nodes can host
 // multiple workspaces over their lifetime.
 type taskCallbackContext struct {
-	ProjectID      string
-	TaskID         string
-	WorkspaceID    string
-	TaskMode       string
-	FreshWorkspace bool // Initial launch failure classification only; never authorizes discarding workspace data.
+	ProjectID   string
+	TaskID      string
+	WorkspaceID string
+	TaskMode    string
+	// FreshWorkspace only names a failed start (agent_start_failed). It stays set for a repeated start
+	// of the same session, so on its own it never authorizes discarding workspace data.
+	FreshWorkspace bool
 }
 
 const fatalErrorStopReason = acp.FatalErrorStopReason
 
-// Protocol code consumed by API startup-failure preservation; never deletion authority.
+// Protocol code consumed by the API's startup-failure handling. It is not deletion authority on its own:
+// on a person's own machine the API also needs priorPromptAccepted to be exactly false, and its own checks.
 const agentStartupFailedStopReason = "agent_start_failed"
 
 var safePromptTimeoutMessage = regexp.MustCompile(`^Prompt timed out after [0-9hms.µ]+$`)
@@ -63,6 +66,8 @@ type Server struct {
 	startupPreservationProcessCheck func(context.Context) error
 
 	systemProvisioning     *systemProvisioningBarrier
+	dockerModeReporter     atomic.Pointer[dockerModeReporterBox]
+	workspaceNetwork       atomic.Pointer[workspaceNetworkBox]
 	config                 *config.Config
 	httpServer             *http.Server
 	tunnelServer           *http.Server // loopback Cloudflare Tunnel ingress; nil unless enabled
@@ -91,12 +96,20 @@ type Server struct {
 	acpConfig              acp.GatewayConfig
 	sessionHostMu          sync.Mutex
 	sessionHosts           map[string]*acp.SessionHost
+	stoppingSessionHosts   map[*acp.SessionHost]string       // taken from sessionHosts, still stopping; see takeSessionHostsLocked
 	sessionRestores        map[string]*sessionRestoreAttempt // guarded by sessionHostMu
 	sessionCreations       map[string]chan struct{}          // guarded by sessionHostMu
-	rememberedSessionsMu   sync.Mutex                        // the files of session_restart_memory.go
-	sessionMcpServers      map[string][]acp.McpServerEntry   // hostKey → MCP servers for ACP injection
-	sessionProfileOvr      map[string]profileOverrides       // hostKey → model/permissionMode/effort overrides from agent profiles
-	sessionTaskCtx         map[string]taskCallbackContext    // hostKey → task callback ownership context
+	rememberedSessionsMu   sync.Mutex                        // the files of session_restart_memory.go, and agentsEnding
+	agentsEnding           atomic.Bool                       // this agent is shutting down; set while holding rememberedSessionsMu
+	unsavedSessions        map[string]rememberedSession      // records that could not be written, by chat; rememberedSessionsMu
+	queuedStartsMu         sync.Mutex
+	queuedStarts           map[string]struct{}             // queued starts under way, by workspace:session:delivery (beginQueuedStart)
+	resumingSessions       map[string]bool                 // chats session_restart_resume.go is bringing back; sessionHostMu
+	restartBegan           atomic.Int64                    // Unix ms when this agent began to bring back the chats of the previous one
+	resumes                sync.WaitGroup                  // every return of a chat, until SAM is told how it went
+	sessionMcpServers      map[string][]acp.McpServerEntry // hostKey → MCP servers for ACP injection
+	sessionProfileOvr      map[string]profileOverrides     // hostKey → model/permissionMode/effort overrides from agent profiles
+	sessionTaskCtx         map[string]taskCallbackContext  // hostKey → task callback ownership context
 	store                  *persistence.Store
 	executionRuntimeID     string
 	errorReporter          *errorreport.Reporter
@@ -118,12 +131,16 @@ type Server struct {
 	callbackToken          string
 	devcontainerCache      *cache.Store          // Stored devcontainer images; nil when the cache is off.
 	tokenRenewal           workspaceTokenRenewal // workspace callback token renewal (workspace_callback_token_renewal.go)
+	machineToken           machineTokenHandOver  // workspace credentials handed to a machine service (workspace_token_machine_handover.go)
 	mcpTokenRenewal        samMcpTokenRenewal    // SAM MCP token renewal (workspace_mcp_token_renewal.go)
 	callbacksTerminal      atomic.Bool
 	nodeCallbackMu         sync.Mutex // serializes identity transitions, never held over HTTP
 	callbackResumeC        chan struct{}
 	nodeRepairLastAt       time.Time
 	nodeRepairNow          func() time.Time
+	// turnRecordingHook runs when a prompt reaches the step that puts its turn on record, before
+	// that step takes the records' lock. Tests only: it marks the prompt as waiting on that lock.
+	turnRecordingHook func()
 	// restartCheckedHook runs after a restart passed its unlocked credential check and before the
 	// claim re-reads under nodeCallbackMu. Tests only: it lets a write land in that gap.
 	restartCheckedHook     func()
@@ -231,6 +248,7 @@ type WorkspaceRuntime struct {
 	ChatSessionID          string
 	EvictionGeneration     string // Durable fence for callbacks from a previous workspace run.
 	MetadataUnavailable    bool   // Refuse recovery when the durable eviction state could not be read.
+	PreviousAgents         bool   // An earlier run of this agent may have left coding agents in the container. workspaceMu; cleared only under the lifecycle lock.
 	TaskID                 string
 	GitUserName            string
 	GitUserEmail           string

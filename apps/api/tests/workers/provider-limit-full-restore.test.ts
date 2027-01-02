@@ -3,6 +3,7 @@
 import {
   parseProviderLimitWait,
   PROVIDER_LIMIT_CONTINUATION,
+  PROVIDER_LIMIT_POLICY,
 } from '@simple-agent-manager/scheduler-core';
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -275,6 +276,16 @@ describe('provider limit -> canonical sleep -> full restored continuation', () =
     { agentType: 'claude-code', restoreFailure: false, fixture: 0 },
     { agentType: 'openai-codex', restoreFailure: false, fixture: 2 },
     { agentType: 'claude-code', restoreFailure: true, fixture: 0 },
+    {
+      agentType: 'claude-code',
+      restoreFailure: false,
+      fixture: recorded.cases.findIndex((c) => c.name === 'Claude typed quota'),
+    },
+    {
+      agentType: 'claude-code',
+      restoreFailure: false,
+      fixture: recorded.cases.findIndex((c) => c.name === 'Claude typed quota detail'),
+    },
   ])(
     'restores $agentType safely through all steps (restore failure=$restoreFailure)',
     async ({ agentType, restoreFailure, fixture }) => {
@@ -309,6 +320,15 @@ describe('provider limit -> canonical sleep -> full restored continuation', () =
         .first<{ admission_state: string; provider_limit_wait_json: string }>();
       expect(waitRow?.admission_state).toBe('provider_limit_waiting');
       const wait = parseProviderLimitWait(waitRow!.provider_limit_wait_json)!;
+      expect(wait.resetsAt).toBe(callback.providerLimitResetsAt);
+      expect(wait.nextRetryAt).toBeGreaterThanOrEqual(
+        Number(callback.providerLimitResetsAt) + PROVIDER_LIMIT_POLICY.resetGraceMs
+      );
+      expect(wait.nextRetryAt).toBeLessThanOrEqual(
+        Number(callback.providerLimitResetsAt) +
+          PROVIDER_LIMIT_POLICY.resetGraceMs +
+          PROVIDER_LIMIT_POLICY.resetJitterMs
+      );
       expect(wait.scheduleId).toBeDefined();
       const sleep = await runSessionSleepSweep(testEnv);
       expect(sleep.slept).toBeGreaterThan(0);
@@ -329,6 +349,16 @@ describe('provider limit -> canonical sleep -> full restored continuation', () =
         mockReturnValue: (now: number) => vi.setSystemTime(now),
         mockRestore: () => vi.useRealTimers(),
       };
+      clock.mockReturnValue(Number(callback.providerLimitResetsAt) - 1);
+      await fireSchedule(f);
+      expect(
+        await sqlRows(
+          f.stub,
+          "SELECT id FROM session_inbox WHERE target_session_id=? AND source_kind='scheduled_action'",
+          f.chatSessionId
+        )
+      ).toHaveLength(0);
+      expect(calls.filter((c) => c.path.endsWith('/prompt'))).toHaveLength(0);
       clock.mockReturnValue(wait.nextRetryAt + 1);
       await readyReplacementNode(f);
       try {
@@ -834,18 +864,18 @@ describe('owner consent survives credential release and placed recovery', () => 
     ]);
   }, 30_000);
 
-  it('keeps restored owner consent valid when a real checkpoint replaces the snapshot before final authority', async () => {
+  it('keeps owner consent valid while checkpoints wait for the handoff, then replace the restored snapshot', async () => {
     let injection: RestoreInjection | undefined;
     const prepared = await approvedFixture({
       observe: async (_response, current) => {
         injection = current;
       },
     });
-    let checkpointGeneration: string | undefined;
+    let checkpointBlocked = false;
     let restoredGeneration: string | null | undefined;
     prepared.f.runnerWrites.before = async (state) => {
       if (
-        checkpointGeneration !== undefined ||
+        checkpointBlocked ||
         state.currentStep !== 'agent_session' ||
         state.stepResults.restoredSnapshotGeneration === undefined
       )
@@ -858,26 +888,32 @@ describe('owner consent survives credential release and placed recovery', () => 
         )
           .bind(prepared.f.chatSessionId)
           .first()
-      ).toEqual({ recovery_status: 'restored', sleeping_at: null });
+      ).toEqual({ recovery_status: 'restored', sleeping_at: expect.any(String) });
       restoredGeneration = state.stepResults.restoredSnapshotGeneration;
-      checkpointGeneration = await snapshot(
-        { ...prepared.f, workspaceId: injection!.workspaceId },
-        injection!.token,
-        injection!.agentSessionId
+      const checkpoint = await SELF.fetch(
+        `https://api.test.example.com/api/workspaces/${injection!.workspaceId}/session-snapshot/prepare`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${injection!.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            chatSessionId: prepared.f.chatSessionId,
+            agentSessionId: injection!.agentSessionId,
+            runtime: 'vm',
+          }),
+        }
       );
-      expect(checkpointGeneration).not.toBe(restoredGeneration);
+      expect(checkpoint.status, await checkpoint.text()).toBe(409);
+      checkpointBlocked = true;
       expect(
         await env.DATABASE.prepare(
-          'SELECT workspace_id,agent_session_id,snapshot_generation,status FROM session_snapshots WHERE chat_session_id=?'
+          'SELECT snapshot_generation FROM session_snapshots WHERE chat_session_id=?'
         )
           .bind(prepared.f.chatSessionId)
           .first()
-      ).toEqual({
-        workspace_id: injection!.workspaceId,
-        agent_session_id: injection!.agentSessionId,
-        snapshot_generation: checkpointGeneration,
-        status: 'available',
-      });
+      ).toEqual({ snapshot_generation: restoredGeneration });
       // The source account proof belongs to the retired source agent, even now
       // that the mutable snapshot row points at this replacement checkpoint.
       expect(
@@ -894,9 +930,15 @@ describe('owner consent survives credential release and placed recovery', () => 
     const response = await prepared.act();
     expect(response.status, await response.clone().text()).toBe(202);
     await driveMove(prepared.f);
-    expect(checkpointGeneration).toBeDefined();
+    expect(checkpointBlocked).toBe(true);
     expect(restoredGeneration).toBeDefined();
     expect((await taskRow(prepared.f.taskId))?.status).toBe('in_progress');
+    const checkpointGeneration = await snapshot(
+      { ...prepared.f, workspaceId: injection!.workspaceId },
+      injection!.token,
+      injection!.agentSessionId
+    );
+    expect(checkpointGeneration).not.toBe(restoredGeneration);
     expect((await intent(prepared.f)).wait.ownerOverride?.firstInjection?.agentSessionId).toBe(
       injection!.agentSessionId
     );

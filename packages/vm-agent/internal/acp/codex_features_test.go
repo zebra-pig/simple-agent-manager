@@ -311,13 +311,14 @@ case " $* " in
   *" printenv CODEX_HOME "*) exit 1 ;;
   *" id -un "*) exit 1 ;;
   *" printenv HOME "*) printf '/home/testuser\n'; exit 0 ;;
+  *NO_PROXY*) printf '%s\n' "$FAKE_NO_PROXY"; exit 0 ;;
   *" test -f /home/testuser/.codex/config.toml "*) test -f "$FAKE_CODEX_CONFIG"; exit $? ;;
   *" cat /home/testuser/.codex/config.toml "*) cat "$FAKE_CODEX_CONFIG"; exit $? ;;
   *" tee /home/testuser/.codex/config.toml "*) cat > "$FAKE_CODEX_CONFIG"; exit 0 ;;
   *) exit 0 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
+	if err := writeExecFixture(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake docker: %v", err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

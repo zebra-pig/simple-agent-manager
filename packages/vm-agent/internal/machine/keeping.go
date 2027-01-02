@@ -122,7 +122,8 @@ func (m *slotManager) keepFiles(slot *Slot) error {
 }
 
 // stripSlot deletes what belongs to the workspace and not to the chat: its agent's databases, its
-// credential helper, its sockets, and the sign-ins SAM wrote for the agent.
+// credential helper, its sockets, the sign-ins SAM wrote for the agent, and what Xcode compiled, of
+// which root has a copy (leaveBuilds).
 func stripSlot(dir string) error {
 	// The workspace could have put links here. A root never follows one out of the folder, and only
 	// the folder itself is out of the workspace's reach: "home" is not.
@@ -136,7 +137,7 @@ func stripSlot(dir string) error {
 			slog.Error("machine: sign-in of a sleeping chat not deleted", "file", name, "error", err)
 		}
 	}
-	return errors.Join(root.RemoveAll("state"), root.RemoveAll("run"), root.RemoveAll("bin"))
+	return errors.Join(root.RemoveAll("state"), root.RemoveAll("run"), root.RemoveAll("bin"), root.RemoveAll("cache"))
 }
 
 // continueFiles moves the files of the chat's last workspace into its new one, if they are here.
@@ -202,6 +203,7 @@ func (m *slotManager) giveBack(slot *Slot) error {
 	if err := m.layout.moveSlotDir(slot.WorkspaceID, slot.Continues); err != nil {
 		return err
 	}
+	m.handOverSamToolsPorts(slot.WorkspaceID, slot.Continues)
 	// The chat worked on them until now.
 	return m.change(slot.Continues, func(s *Slot) { s.KeptAt, s.KeptBytes = time.Now().UTC(), 0 })
 }
@@ -224,6 +226,7 @@ func (m *slotManager) tidy(ctx context.Context, rules keptRules) {
 		}
 	}
 	oldest := time.Now().AddDate(0, 0, -rules.Days)
+	buildCaches{m.layout}.tidy(ctx, func() bool { return m.crowded(rules.DiskPercent) })
 	for _, slot := range m.allSleeping() {
 		switch {
 		case ctx.Err() != nil:
@@ -238,17 +241,63 @@ func (m *slotManager) tidy(ctx context.Context, rules keptRules) {
 			m.measure(ctx, slot)
 		}
 	}
-	for _, step := range []func(*Slot){
-		func(slot *Slot) { m.dropCaches(ctx, slot) },
-		func(slot *Slot) { m.discard(ctx, slot, "the disk is nearly full") },
+	// On a Mac a discard that has not ended can hold the rest back, in this tidy or a later one
+	// (discarding). A launcher without a walk, on an own Linux machine, goes on to the next sleeping
+	// chat whatever the last discard did.
+	for _, step := range []func(*Slot) bool{
+		func(slot *Slot) bool { m.dropCaches(ctx, slot); return true },
+		func(slot *Slot) bool {
+			if m.discarding() {
+				return false
+			}
+			m.discard(ctx, slot, "the disk is nearly full")
+			return true
+		},
 	} {
 		for _, slot := range m.allSleeping() {
-			if ctx.Err() != nil || !m.crowded(rules.DiskPercent) {
+			if ctx.Err() != nil || !m.crowded(rules.DiskPercent) || !step(slot) {
 				return
 			}
-			step(slot)
 		}
 	}
+}
+
+// walkWaiter is a launcher whose removal of a slot can wait for a walk shared by every slot, the
+// Mac's walk for files of released accounts.
+type walkWaiter interface {
+	// waitsOnWalk says whether the removal of the workspace waits for that walk, and has for less
+	// than the bound of its list of folders.
+	waitsOnWalk(workspaceID string, now time.Time) bool
+}
+
+// stuckDiscards is how many discards that have not ended, for any reason, hold back the clean-up of
+// a full disk on a Mac. It keeps a failure of the whole machine (a clear that fails for every account)
+// from marking every sleeping chat: at most this many are given up at a time. It is not 1, because
+// one account that is stuck for good (a mount the clear cannot undo, say) must not stop all clean-up.
+// Two stuck for good do stop it, until one settles.
+const stuckDiscards = 2
+
+// discarding says whether kept files are being deleted in a way that holds back the clean-up of a full
+// disk on a Mac: a discard that waits for the walk, for up to its bound, or stuckDiscards of any kind.
+// A launcher without a walk to wait for never holds it back.
+func (m *slotManager) discarding() bool {
+	walker, ok := m.launcher.(walkWaiter)
+	if !ok {
+		return false
+	}
+	m.mu.Lock()
+	var deleting []string
+	for id, slot := range m.slots {
+		if slot.Deleting && !slot.KeptAt.IsZero() {
+			deleting = append(deleting, id)
+		}
+	}
+	m.mu.Unlock()
+	if len(deleting) >= stuckDiscards {
+		return true
+	}
+	now := time.Now()
+	return slices.ContainsFunc(deleting, func(id string) bool { return walker.waitsOnWalk(id, now) })
 }
 
 func (m *slotManager) crowded(limit float64) bool {
@@ -270,6 +319,7 @@ func (m *slotManager) asleepLocked(slot *Slot, work func() error) {
 	}
 }
 
+// discard deletes kept files.
 func (m *slotManager) discard(ctx context.Context, slot *Slot, why string) {
 	m.asleepLocked(slot, func() error {
 		if err := m.change(slot.WorkspaceID, func(s *Slot) { s.Deleting = true }); err != nil {

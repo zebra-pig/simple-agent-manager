@@ -169,20 +169,24 @@ Before a deploy applies D1 migrations, SAM records per-table counts and a time-t
 
 ### Durable Objects (Per-Project Data)
 
-| Binding                         | Scope       | Purpose                                                                                                    |
-| ------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------- |
-| `PROJECT_DATA`                  | Per project | Chat sessions, messages, activity events, ACP sessions (embedded SQLite)                                   |
-| `NODE_LIFECYCLE`                | Per node    | Warm pool state plus durable proof-bearing workspace deletion retries                                      |
-| `TASK_RUNNER`                   | Per task    | Multi-step task execution orchestration via alarm callbacks                                                |
-| `ADMIN_LOGS`                    | Singleton   | Real-time log broadcast to admin WebSocket clients                                                         |
-| `NOTIFICATION`                  | Per user    | Notification delivery and state management                                                                 |
-| `PROJECT_ORCHESTRATOR`          | Per project | Project-scoped agent orchestration                                                                         |
-| `PROJECT_AGENT`                 | Per project | AI technical-lead session for a project                                                                    |
-| `SAM_SESSION`                   | Per user    | SAM agent conversation session state                                                                       |
-| `CODEX_REFRESH_LOCK`            | Per user    | Serializes Codex OAuth token refresh of the account each run was seeded with (prevents 429 rotation races) |
-| `GITHUB_USER_ACCESS_TOKEN_LOCK` | Per user    | Serializes GitHub OAuth user-token refresh                                                                 |
-| `GITLAB_USER_ACCESS_TOKEN_LOCK` | Per user    | Serializes GitLab OAuth user-token refresh                                                                 |
-| `AI_TOKEN_BUDGET_COUNTER`       | Per user    | Atomic AI token budget accounting                                                                          |
+| Binding                         | Scope         | Purpose                                                                                                    |
+| ------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `PROJECT_DATA`                  | Per project   | Chat sessions, messages, activity events, ACP sessions (embedded SQLite)                                   |
+| `NODE_LIFECYCLE`                | Per node      | Warm pool state plus durable proof-bearing workspace deletion retries                                      |
+| `TASK_RUNNER`                   | Per task      | Multi-step task execution orchestration via alarm callbacks                                                |
+| `ADMIN_LOGS`                    | Singleton     | Real-time log broadcast to admin WebSocket clients                                                         |
+| `NOTIFICATION`                  | Per user      | Notification delivery and state management                                                                 |
+| `PROJECT_ORCHESTRATOR`          | Per project   | Project-scoped agent orchestration                                                                         |
+| `PROJECT_AGENT`                 | Per project   | AI technical-lead session for a project                                                                    |
+| `SAM_SESSION`                   | Per user      | SAM agent conversation session state                                                                       |
+| `CODEX_REFRESH_LOCK`            | Per user      | Serializes Codex OAuth token refresh of the account each run was seeded with (prevents 429 rotation races) |
+| `GITHUB_USER_ACCESS_TOKEN_LOCK` | Per user      | Serializes GitHub OAuth user-token refresh                                                                 |
+| `GITLAB_USER_ACCESS_TOKEN_LOCK` | Per user      | Serializes GitLab OAuth user-token refresh                                                                 |
+| `AI_TOKEN_BUDGET_COUNTER`       | Per user      | Atomic AI token budget accounting                                                                          |
+| `MCP_RATE_COUNTER`              | Per agent     | Atomic SAM tools request counting (from the activation cutover; see below)                                 |
+| `WORKSPACE_BOOT_LOG`            | Per workspace | Workspace boot progress log (from the activation cutover)                                                  |
+
+The SAM tools counter and the boot log switch from KV at the cutover in the reliability storage activation record, which D1 migration `0288_reliability_storage_activation_default.sql` publishes on every installation (`readStorageActivation`, `apps/api/src/services/reliability-storage.ts`; runbook `docs/architecture/reliability-c-storage-rollout.md` in the repository).
 
 The retired anonymous-trial classes (`TrialCounter`, `TrialEventBus`, `TrialOrchestrator`) are still exported as unbound tombstones (`apps/api/src/durable-objects/retired-trial.ts`), because Cloudflare refuses a deploy that drops a class an existing namespace depends on unless a storage-deleting `deleted_classes` migration is added.
 
@@ -196,7 +200,7 @@ Summary data flows back from DOs to D1 via debounced sync (e.g., `last_activity_
 
 | Service        | Binding | Purpose                                                                                                                                                                                                                                               |
 | -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **KV**         | `KV`    | Auth sessions, bootstrap tokens, boot logs, MCP tokens                                                                                                                                                                                                |
+| **KV**         | `KV`    | Auth sessions, bootstrap tokens, MCP tokens; boot logs and SAM tools request counts only before the activation cutover                                                                                                                                |
 | **R2**         | `R2`    | VM Agent binaries, private diagnostic artifacts, session snapshots, compose image artifacts, built devcontainer images (`devcontainer-cache/`), TTS audio cache, ProjectData archived tool payloads, files people sent in chats (`chat-attachments/`) |
 | **Workers AI** | `AI`    | Idea title generation, transcription, TTS, agent model calls (`run_ai_model`)                                                                                                                                                                         |
 
@@ -415,6 +419,18 @@ graph TD
 ```
 
 CI runs lint, typecheck, tests, and build on pull requests and on canonical-repository `main` pushes. A merge to `main` does not deploy production. The daily **Create Release** workflow (`release.yml`) tags the newest `main` commit whose own `main` push CI run succeeded, and every installation, SAM's production installation included, updates to a release through its installation service when its operator approves the update. Releases come on three channels, chosen per installation in its service (`apps/installer/src/service/release-channels.ts`, default Daily): **Edge**, the `edge` branch that **Advance Edge** (`edge.yml`) fast-forwards to the newest green `main` commit after each `main` CI run; **Daily**, the `vYYYY.MM.DD[.N]` tags above; and **Versioned**, `vMAJOR.MINOR.PATCH` tags with a GitHub Release that **Cut Version** (`cut-version.yml`) creates by hand from a green `main` commit, by default the newest Daily release. Every channel passes the same forward-only, installer-protocol and owner-approval checks. **Deploy Production** (`deploy.yml`) runs only when someone dispatches it by hand on `main`: it is the audited emergency path, and it deploys only the current `main` tip, which must have its own successful `main` push CI run unless an audited emergency override reason is given (`validateProductionDispatch()` in `scripts/deploy/validate-production-dispatch.ts`). Do not run it while an installation service may be updating the same installation, because both deploy the same Pulumi state. In self-host forks, `main` push CI is intentionally skipped, so a fork that has not moved to an installation service redeploys by manually running **Deploy Production** on the fork's `main`; forks no longer sync with SAM's releases after the 19 December 2026 history restart, so installations update from the installer's installation service instead. The production GitHub Environment must separately restrict deployments to the selected `main` branch so other refs cannot access its secrets with modified workflow code.
+
+### Rolling out Required OS
+
+Deploy the API and its TaskRunner together before exposing **Required OS** in the web app.
+Once a project, profile, skill, trigger or task uses this setting, keep OS enforcement in every
+release that can start or resume work. To undo a release, roll forward with a fix or use a
+revision that still enforces the OS during both selection and reservation.
+
+Tasks with an OS setting save a version 2 resource plan. A version 1 reader rejects that plan
+on retry or wake. This check alone cannot protect an alarm that resumes from the TaskRunner’s
+own saved reservation. A pre-feature runner can ignore the OS there, even if the web control
+has been hidden. Keep those runners out of service while restoring an installation.
 
 ## Key Design Decisions
 

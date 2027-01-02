@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -48,12 +49,30 @@ func run(layout Layout) error {
 	if err := layout.create(); err != nil {
 		return err
 	}
+	if err := layout.restoreNativeExecutable(ctx); err != nil {
+		// This process has already executed. An optional repair must not stop
+		// an existing machine or prevent its trial from reaching rollback.
+		slog.Error("machine: native executable label not repaired; this running version continues", "path", layout.Binary(), "error", err)
+	}
 	l, err := newLauncher(ctx, layout)
 	if err != nil {
 		return err
 	}
+	if runtime.GOOS == "darwin" && layout.signAtStart(ctx, time.Now()) {
+		// The service manager starts it again from the signed file, as after an update.
+		slog.Info("machine: starting again from the signed program")
+		return errUpdated
+	}
+	if runtime.GOOS == "darwin" {
+		if err := renewDefinition(launchdService{}.Path(), launchdService{}.Definition(layout)); err != nil {
+			slog.Error("machine: service definition not renewed", "error", err)
+		}
+	}
 	cp := newControlPlane(layout, id)
 	slots := newSlotManager(layout, cp, l)
+	if err := slots.begin(ctx); err != nil {
+		return err
+	}
 	origin := strings.TrimRight(id.ControlPlaneURL, "/")
 	unprivileged, err := nobody()
 	if err != nil {
@@ -70,15 +89,20 @@ func run(layout Layout) error {
 		context.AfterFunc(ctx, func() { _ = server.Close() })
 		go func() { failed <- server.Serve(listener) }()
 	}
-	if err := slots.adopt(); err != nil {
-		return err
-	}
 	slots.resumeToolUpdate(ctx)
-	brokerListener, err := listenForSlots(layout.BrokerSocket())
+	brokerListener, err := listenForLauncher(ctx, l, layout)
 	if err != nil {
 		return err
 	}
-	serve(brokerListener, &broker{cp: cp, slots: slots}, time.Minute)
+	forSlots := &broker{cp: cp, slots: slots, verify: verifyWorkspaceTokenWith(jwt)}
+	serve(brokerListener, forSlots, time.Minute)
+	chatListener, err := listenForChats(l, layout)
+	if err != nil {
+		return err
+	}
+	if chatListener != nil {
+		serve(chatListener, forSlots, time.Minute)
+	}
 	tunnelListener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", id.Tunnel.Port))
 	if err != nil {
 		return err
@@ -87,6 +111,7 @@ func run(layout Layout) error {
 	go prepare(ctx, l, id.ControlPlaneURL, func() { go slots.keep(ctx) }, func() { close(slots.prepared) })
 	go keepTunnel(ctx, layout, id, unprivileged)
 	go keepAwake(ctx)
+	go macDocker{layout}.keep(ctx)
 	go func() { failed <- stayRegistered(ctx, layout, cp, slots) }()
 
 	select {
@@ -97,26 +122,61 @@ func run(layout Layout) error {
 	}
 }
 
-// listenForSlots opens the broker's socket for the slots. Which slot is calling, the broker knows by
+// listenForSlotsWith opens the broker's socket for the slots. Which slot is calling, the broker knows by
 // its secret.
-func listenForSlots(path string) (net.Listener, error) {
+func listenForSlotsWith(ctx context.Context, layout Layout, listen func(string, string) (net.Listener, error)) (listener net.Listener, err error) {
+	path := layout.BrokerSocket()
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	listener, err := net.Listen("unix", path)
+	listener, err = listen("unix", path)
 	if err != nil {
 		return nil, err
 	}
+	opened := listener
+	defer func() {
+		if err != nil {
+			_ = opened.Close()
+			listener = nil
+		}
+	}()
+	// Close the listener if applying the platform-specific access controls fails.
 	if runtime.GOOS == "darwin" { // each slot is another user
-		return listener, os.Chmod(path, 0o666)
+		return listener, accountLauncher{layout}.openBroker(ctx)
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		return nil, err
 	}
-	if os.Geteuid() != 0 { // a test: slots are this same user
+	if os.Geteuid() != 0 {
 		return listener, nil
 	}
 	return listener, os.Chown(path, slotUserID, slotUserID)
+}
+
+// listenForChats opens the broker's socket for chats with user ids of their own, if there can be any.
+func listenForChats(l launcher, layout Layout) (net.Listener, error) {
+	if _, ok := l.(containerLauncher); !ok {
+		return nil, nil
+	}
+	if reserved, err := reservedChatIDs(); err != nil || reserved == 0 {
+		return nil, err
+	}
+	dir := layout.chatRun()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, filepath.Base(layout.BrokerSocket()))
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	listener, err := listenLabelled(l, func(listen listenFunc) (net.Listener, error) { return listen("unix", path) })
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o666); err != nil {
+		return nil, errors.Join(err, listener.Close())
+	}
+	return listener, nil
 }
 
 // keepTunnel runs the connector and starts it again whenever it ends. cloudflared reconnects by
@@ -177,11 +237,14 @@ func keepAwake(ctx context.Context) {
 
 // stayRegistered reports to SAM until the machine is removed or needs its new version.
 func stayRegistered(ctx context.Context, layout Layout, cp *controlPlane, slots *slotManager) error {
+	observer := newMacToolObserver(slots.tools.host)
+	defer observer.stop()
 	ready := false
 	var renewed time.Time
 	for ctx.Err() == nil {
 		if time.Since(renewed) > renewInterval {
 			err := renewAndUpdate(ctx, layout, cp, slots)
+			observer.renewed(ctx, err)
 			if err == nil || errors.Is(err, errRemoved) || errors.Is(err, errUpdated) { // SAM answered
 				slots.heard(errors.Is(err, errRemoved))
 			}
@@ -242,11 +305,12 @@ func renewAndUpdate(ctx context.Context, layout Layout, cp *controlPlane, slots 
 		return err
 	}
 	trimLog(layout.machineLog()) // nothing on a Mac does that for a service
-	layout.passTrial()           // from here on it can get the next version, whatever else is wrong with it
+	trimLog(macDocker{layout}.log())
+	layout.passTrial() // from here on it can get the next version, whatever else is wrong with it
 	go slots.tidy(ctx, want.Kept)
 	// Not while a workspace is being created: that would not survive the restart. And not while a tool
-	// is updated, so that only one thing at a time changes here.
-	if slots.startingCount() > 0 || slots.startsHeld() != nil {
+	// is updated or Docker of a Mac is switched, so that only one thing at a time changes here.
+	if slots.startingCount() > 0 || slots.startsHeld() != nil || runsApart(layout) {
 		return nil
 	}
 	updated, err := update(ctx, layout, cp, want)
@@ -282,6 +346,11 @@ func update(ctx context.Context, layout Layout, cp *controlPlane, want wanted) (
 	if err := download(ctx, agentDownloadURL(cp.id.ControlPlaneURL, want.AgentRelease), "", next, 0o755); err != nil {
 		return updated, fmt.Errorf("agent %s: %w", want.AgentRelease, err)
 	}
+	// Signed before it is run, so that the file the version check runs is the file put in place. A
+	// failure is tried again at the next renewal, as a download that does not run is.
+	if err := hardenBinary(ctx, next); err != nil {
+		return updated, fmt.Errorf("agent %s: %w", want.AgentRelease, err)
+	}
 	version, err := output(ctx, next, "machine", "version")
 	if err != nil {
 		return updated, fmt.Errorf("agent %s does not run here: %w", want.AgentRelease, err)
@@ -291,7 +360,7 @@ func update(ctx context.Context, layout Layout, cp *controlPlane, want wanted) (
 	}
 	// Nobody can add a lock between the two steps.
 	if err := layout.changeLock(func() error {
-		if err := layout.keepsLock(ctx, next); err != nil {
+		if err := errors.Join(layout.keepsLock(ctx, next), keepsChatDocker(ctx, next)); err != nil {
 			// Counts as tried, so that it is not downloaded again every few minutes.
 			_ = writeJSONFile(layout.trialFile(), trial{Version: want.AgentRelease, FailedAt: time.Now().UTC()})
 			return fmt.Errorf("agent %s: %w", want.AgentRelease, err)

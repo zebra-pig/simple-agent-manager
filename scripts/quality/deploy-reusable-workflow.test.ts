@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as TOML from '@iarna/toml';
@@ -740,7 +740,7 @@ describe('deploy reusable workflow', () => {
       expect(goflags).toContain('-buildvcs=false');
     });
 
-    it('embeds only reviewed installers, each included as a release input', () => {
+    it('embeds only reviewed scripts, each included as a release input', () => {
       const agentRoot = fileURLToPath(new URL('../../packages/vm-agent', import.meta.url));
       // Match directives only; a comment that mentions go:embed is not an embed.
       const found = spawnSync('grep', ['-rn', '--include=*.go', '^//go:embed', agentRoot], {
@@ -754,28 +754,30 @@ describe('deploy reusable workflow', () => {
         .map((line) => line.replace(`${agentRoot}/`, '').replace(/:\d+:/, ':'))
         // grep walks directories in filesystem order, which differs between machines.
         .sort();
-      // All installers live under the agent source path, which the release resolver hashes
+      // All scripts live under the agent source path, which the release resolver hashes
       // (it excludes only .claude, AGENTS.md and tests), so editing any rotates the release.
       expect(embeds).toEqual([
         'internal/acp/antigravity.go://go:embed antigravity_install.sh',
         'internal/acp/codex_runtime_distribution.go://go:embed codex_runtime_installer.sh',
+        'internal/acp/network_audit.go://go:embed network_relay.cjs',
         'internal/acp/opencode_install.go://go:embed opencode_install.sh',
         'internal/acp/uv_install.go://go:embed patch-acp-amp.py',
         'internal/acp/uv_install.go://go:embed uv_install.sh',
+        'internal/rootlessdocker/host.go://go:embed setup.sh',
       ]);
+      // Each embedded script, at its real path: the directory of the Go file that embeds it.
+      const scripts = embeds.map((embed) => {
+        const [goFile, script] = embed.split('://go:embed ');
+        return join(dirname(goFile), script);
+      });
       withAgentReleaseRepo((repo) => {
         const seen = [releaseOf(repo.directory, repo.workerOnlyCommit).release];
-        for (const installer of [
-          'codex_runtime_installer.sh',
-          'opencode_install.sh',
-          'antigravity_install.sh',
-          'uv_install.sh',
-          'patch-acp-amp.py',
-        ]) {
-          const path = join(repo.directory, 'packages/vm-agent/internal/acp', installer);
-          writeFileSync(path, '#!/bin/bash\necho installer-v2\n');
+        for (const script of scripts) {
+          const path = join(repo.directory, 'packages/vm-agent', script);
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, 'updated embedded script\n');
           execFileSync('git', ['add', '.'], { cwd: repo.directory });
-          execFileSync('git', ['commit', '-m', `embedded installer change: ${installer}`], {
+          execFileSync('git', ['commit', '-m', `embedded script change: ${script}`], {
             cwd: repo.directory,
           });
           const head = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -783,7 +785,7 @@ describe('deploy reusable workflow', () => {
             encoding: 'utf8',
           }).trim();
           const release = releaseOf(repo.directory, head).release;
-          expect(seen, installer).not.toContain(release);
+          expect(seen, script).not.toContain(release);
           seen.push(release);
         }
       });

@@ -60,7 +60,7 @@ vi.mock('../../../src/services/jwt', () => ({
 
 import { machinesRoutes } from '../../../src/routes/machines';
 import { MACHINE_SETTINGS } from '../../../src/services/admin-settings-machine-definitions';
-import { endOpenToolUpdates } from '../../../src/services/machine-tool-updates';
+import { endOpenToolUpdates, recordMachineTools } from '../../../src/services/machine-tool-updates';
 import {
   completeFactorEnrollment,
   confirmTotpSetup,
@@ -601,6 +601,17 @@ describe('a machine and its update', () => {
     ['text', 'docker'],
     ['markup in a version', [{ ...DOCKER, version: '<script>' }]],
     ['a hundred tools', Array.from({ length: 100 }, () => DOCKER)],
+    ['an invalid Apple check status', [{ ...DOCKER, checkStatus: 'secret' }]],
+    ['an invalid FileVault state', [{ ...DOCKER, fileVault: 'private' }]],
+    [
+      'too many OS offers',
+      [{ ...DOCKER, osUpdates: Array.from({ length: 21 }, () => ({ version: '27.3' })) }],
+    ],
+    ['a negative download size', [{ ...DOCKER, osUpdates: [{ version: '27.3', sizeKB: -1 }] }]],
+    [
+      'an invalid restart flag',
+      [{ ...DOCKER, osUpdates: [{ version: '27.3', restartRequired: 'yes' }] }],
+    ],
   ])('keeps its token and its last report when it reports %s', async (_what, tools) => {
     await collect(machine, tools);
     expect((await listed(machine)).tools).toMatchObject([{ id: 'docker', version: '27.3.1' }]);
@@ -638,7 +649,122 @@ describe('a machine and its update', () => {
   });
 });
 
+describe('switching the Docker of a Mac', () => {
+  const docker = (state: 'on' | 'off') => ({
+    id: 'docker',
+    version: 'unknown',
+    canUpdate: false,
+    switch: state,
+  });
+  let mac: Joined;
+  beforeEach(async () => {
+    mac = await join('Mac', [docker('off')]);
+  });
+
+  it('goes from off to on and back, and tells the owner by email each time', async () => {
+    for (const [now, next] of [
+      ['off', 'on'],
+      ['on', 'off'],
+    ] as const) {
+      expect((await listed(mac)).tools).toMatchObject([{ id: 'docker', switch: now, old: false }]);
+      pass(1_000);
+      confirm();
+      const { status, body } = await ask(mac, `docker-${next}`);
+      expect(status).toBe(202);
+      expect(await collect(mac)).toEqual({ id: body.id, tool: `docker-${next}` });
+      expect(await start(mac, body.id)).toBe(200);
+      const result = { status: 'succeeded', tools: [docker(next)] };
+      expect(await finish(mac, body.id, result)).toBe(200);
+      expect(await listed(mac)).toMatchObject({
+        tools: [{ switch: next }],
+        toolUpdate: { tool: `docker-${next}`, status: 'succeeded', fromVersion: null },
+      });
+      expect(emails.at(-1)!.subject).toContain(`switching Docker ${next}`);
+      expect(emails.at(-1)!.text).toContain('For your machine "Mac"');
+    }
+    expect(emails).toHaveLength(2);
+  });
+
+  it('refuses what the machine cannot do now', async () => {
+    const refused = async (at: Joined, ...actions: string[]) => {
+      for (const action of actions) expect((await ask(at, action)).status, action).toBe(409);
+    };
+    await refused(mac, 'docker', 'docker-off');
+    await collect(mac, [docker('on')]);
+    await refused(mac, 'docker', 'docker-on');
+    // Whatever a machine claims: SAM's own Docker of a Mac is switched, never updated from here.
+    await collect(mac, [{ ...docker('on'), canUpdate: true }]);
+    await refused(mac, 'docker');
+    // Linux has the owner's Docker, and an earlier version of SAM on a Mac says nothing about it.
+    await refused(machine, 'docker-on', 'docker-off');
+    await collect(mac, [{ id: 'macos', version: '26.7.4', canUpdate: false }]);
+    await refused(mac, 'docker-on', 'docker-off');
+    expect(updates()).toEqual([]);
+    // Control: the same confirmation counts for what it can do.
+    await collect(mac, [docker('off')]);
+    expect((await ask(mac, 'docker-on')).status).toBe(202);
+  });
+
+  it('needs a second factor that was just used, and the setting that allows it', async () => {
+    signIn('user-1', null);
+    expect((await ask(mac, 'docker-on')).status).toBe(403);
+    signIn('user-1', { method: 'totp', secondsAgo: 121 });
+    expect((await ask(mac, 'docker-on')).status).toBe(403);
+    confirm();
+    state.settings['machines.toolUpdatesEnabled'] = false;
+    expect((await ask(mac, 'docker-on')).status).toBe(403);
+    // The page still says how it is, beside the command for the Mac.
+    expect((await listed(mac)).tools).toMatchObject([{ switch: 'off' }]);
+    expect(updates()).toEqual([]);
+  });
+});
+
 describe('what a machine says about its tools', () => {
+  it('round-trips read-only Mac observations and refuses Apple update requests', async () => {
+    const tools = [
+      {
+        id: 'macos',
+        version: '26.7.4',
+        canUpdate: false,
+        checkStatus: 'available',
+        fileVault: 'on',
+        osUpdates: [
+          { version: '27.3', restartRequired: true, sizeKB: 9000000 },
+          { version: '26.7.5' },
+        ],
+      },
+      {
+        id: 'xcode',
+        version: 'unknown',
+        canUpdate: false,
+        checkStatus: 'available',
+        latest: '27.3',
+        minimumOS: '26.6',
+        selection: 'command_line_tools',
+      },
+    ];
+    const mac = await join('Test Mac', tools);
+    expect((await listed(mac)).tools).toMatchObject(tools);
+    const stored = sqlite
+      .prepare('SELECT tools_json FROM machine_enrollments WHERE node_id = ?')
+      .get(mac.id);
+    await collect(mac, tools);
+    expect(
+      sqlite.prepare('SELECT tools_json FROM machine_enrollments WHERE node_id = ?').get(mac.id)
+    ).toEqual(stored);
+    const reportJSON = (stored as { tools_json: string }).tools_json;
+    const prepare = vi.spyOn(env.DATABASE, 'prepare');
+    await recordMachineTools(env, { nodeId: mac.id, tools: reportJSON }, tools);
+    expect(prepare).not.toHaveBeenCalled();
+    prepare.mockRestore();
+    // No volatile timestamps travel in the report.
+    expect(JSON.stringify((await listed(mac)).tools)).not.toContain('checkedAt');
+    confirm();
+    expect((await ask(mac, 'macos')).status).toBe(400);
+    confirm();
+    expect((await ask(mac, 'xcode')).status).toBe(400);
+  });
+
   it.each([
     ['a version its makers dropped', { ...DOCKER, version: '28.5.0' }, true],
     ['a supported version', { ...DOCKER, version: '29.0.0' }, false],

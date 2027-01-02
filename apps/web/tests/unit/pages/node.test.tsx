@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // jsdom does not implement window.matchMedia — stub it for hooks that check media queries
 beforeAll(() => {
@@ -24,11 +24,16 @@ const mocks = vi.hoisted(() => ({
   listWorkspaces: vi.fn(),
   listNodeEvents: vi.fn(),
   stopNode: vi.fn(),
+  stopWorkspace: vi.fn(),
   deleteNode: vi.fn(),
   confirmNodeManualDeletion: vi.fn(),
   getNodeSystemInfo: vi.fn(),
   getNodeLogs: vi.fn().mockResolvedValue({ entries: [], nextCursor: null, hasMore: false }),
   getNodeLogStreamUrl: vi.fn().mockReturnValue('ws://localhost/logs/stream'),
+  listNodeContainers: vi.fn().mockResolvedValue({ containers: [] }),
+  webSocket: vi.fn(function () {
+    return { close: vi.fn() };
+  }),
   listMachines: vi.fn(),
   updateMachine: vi.fn(),
   fetchUserDefaultCapacityPools: vi.fn(),
@@ -48,11 +53,13 @@ vi.mock('../../../src/lib/api', async (importOriginal) => ({
   listWorkspaces: mocks.listWorkspaces,
   listNodeEvents: mocks.listNodeEvents,
   stopNode: mocks.stopNode,
+  stopWorkspace: mocks.stopWorkspace,
   deleteNode: mocks.deleteNode,
   confirmNodeManualDeletion: mocks.confirmNodeManualDeletion,
   getNodeSystemInfo: mocks.getNodeSystemInfo,
   getNodeLogs: mocks.getNodeLogs,
   getNodeLogStreamUrl: mocks.getNodeLogStreamUrl,
+  listNodeContainers: mocks.listNodeContainers,
 }));
 
 vi.mock('../../../src/lib/api/machines', () => ({
@@ -68,27 +75,6 @@ vi.mock('../../../src/lib/api/capacity-pools', () => ({
 
 vi.mock('../../../src/hooks/useNodeSystemInfo', () => ({
   useNodeSystemInfo: () => ({ systemInfo: null, loading: false, isRefreshing: false, error: null }),
-}));
-
-vi.mock('../../../src/hooks/useNodeLogs', () => ({
-  useNodeLogs: () => ({
-    entries: [],
-    loading: false,
-    error: null,
-    hasMore: false,
-    streaming: false,
-    paused: false,
-    containers: [],
-    containersLoading: false,
-    filter: { source: 'all', level: 'info', container: '', search: '' },
-    setSource: vi.fn(),
-    setLevel: vi.fn(),
-    setContainer: vi.fn(),
-    setSearch: vi.fn(),
-    loadMore: vi.fn(),
-    togglePause: vi.fn(),
-    refresh: vi.fn(),
-  }),
 }));
 
 vi.mock('../../../src/components/UserMenu', () => ({
@@ -114,8 +100,11 @@ function renderNode(path: string) {
 }
 
 describe('Node page', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubGlobal('WebSocket', mocks.webSocket);
     confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     mocks.getNode.mockResolvedValue({
       id: 'node-1',
@@ -185,6 +174,15 @@ describe('Node page', () => {
       expect(mocks.listNodeEvents).toHaveBeenCalled();
     });
     expect(await screen.findByText('Node started')).toBeInTheDocument();
+  });
+
+  it('keeps logs and their live connection for a running rented node', async () => {
+    const node = await mocks.getNode();
+    mocks.getNode.mockResolvedValue({ ...node, nodeClass: 'managed' });
+    renderNode('/nodes/node-1');
+    expect(await screen.findByText('Logs', { exact: true })).toBeInTheDocument();
+    await waitFor(() => expect(mocks.webSocket).toHaveBeenCalledWith('ws://localhost/logs/stream'));
+    expect(mocks.getNodeLogs).toHaveBeenCalled();
   });
 
   it('does not offer manual workspace creation from node detail', async () => {
@@ -397,6 +395,37 @@ describe('Node page', () => {
       expect(label?.nextElementSibling?.textContent ?? null).toBe(text);
     });
 
+    it.each(['darwin', 'linux'])(
+      'does not offer host logs or open a live log connection on an own machine: %s',
+      async (os) => {
+        const node = await mocks.getNode();
+        mocks.getNode.mockResolvedValue({ ...node, status: 'running' });
+        const listed = await mocks.listMachines();
+        mocks.listMachines.mockResolvedValue({ ...listed, machines: [{ ...machine, os }] });
+        renderNode('/nodes/node-1');
+        expect(await screen.findByText('All your chats')).toBeInTheDocument();
+        expect(screen.queryByText('Logs', { exact: true })).not.toBeInTheDocument();
+        expect(mocks.getNodeLogs).not.toHaveBeenCalled();
+        expect(mocks.webSocket).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(['darwin', 'linux'])(
+      'shows Docker information only for a Linux machine: %s',
+      async (os) => {
+        const node = await mocks.getNode();
+        mocks.getNode.mockResolvedValue({ ...node, status: 'running' });
+        const listed = await mocks.listMachines();
+        mocks.listMachines.mockResolvedValue({ ...listed, machines: [{ ...machine, os }] });
+        renderNode('/nodes/node-1');
+        expect(await screen.findByText('All your chats')).toBeInTheDocument();
+        await waitFor(() => expect(mocks.listMachines).toHaveBeenCalled());
+        if (os === 'linux')
+          expect(await screen.findByText('Docker info unavailable.')).toBeInTheDocument();
+        else expect(screen.queryByText('Docker info unavailable.')).not.toBeInTheDocument();
+      }
+    );
+
     it('says how many open chats an update of Docker interrupts', async () => {
       const node = await mocks.getNode();
       mocks.getNode.mockResolvedValue({
@@ -541,6 +570,69 @@ describe('Node page', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Remove machine' }));
       await waitFor(() => expect(mocks.deleteNode).toHaveBeenCalledWith('node-1'));
     });
+  });
+
+  // On a person's own machine Stop saves the chat as sleeping and starts ending the workspace;
+  // the row can still be listed (as sleeping) when the answer arrives, or already be gone.
+  const SLEEPING_STOP_ANSWER = {
+    status: 'sleeping',
+    workspaceId: 'ws-1',
+    chatSessionId: 'chat-1',
+    snapshotExpiresAt: '2026-01-08T00:00:00.000Z',
+  } as const;
+
+  it('shows a workspace whose Stop kept the chat as sleeping, and says the chat was saved', async () => {
+    mocks.stopWorkspace.mockImplementation(async () => {
+      // The deletion is queued but not done: the list still holds the row, now sleeping.
+      mocks.listWorkspaces.mockResolvedValue([
+        {
+          id: 'ws-1',
+          nodeId: 'node-1',
+          name: 'Workspace 1',
+          displayName: 'Workspace 1',
+          status: 'sleeping',
+        },
+      ]);
+      return SLEEPING_STOP_ANSWER;
+    });
+    renderNode('/nodes/node-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Workspace 1' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Stop' }));
+
+    expect(
+      await screen.findByText('Chat saved. It sleeps until you send it a message.')
+    ).toBeInTheDocument();
+    expect(mocks.stopWorkspace).toHaveBeenCalledWith('ws-1');
+    expect(await screen.findAllByText(/sleeping/i)).not.toHaveLength(0);
+    expect(screen.queryByText('Workspace stopping')).toBeNull();
+  });
+
+  it('drops the workspace once the list no longer holds it', async () => {
+    mocks.stopWorkspace.mockImplementation(async () => {
+      mocks.listWorkspaces.mockResolvedValue([]);
+      return SLEEPING_STOP_ANSWER;
+    });
+    renderNode('/nodes/node-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Workspace 1' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Stop' }));
+
+    expect(
+      await screen.findByText('Chat saved. It sleeps until you send it a message.')
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Actions for Workspace 1' })).toBeNull()
+    );
+  });
+
+  it('control: an ordinary workspace Stop still shows the workspace stopping', async () => {
+    mocks.stopWorkspace.mockResolvedValue({ status: 'stopping' });
+    renderNode('/nodes/node-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Workspace 1' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Stop' }));
+
+    expect(await screen.findByText('Workspace stopping')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Actions for Workspace 1' })).toBeInTheDocument();
+    expect(screen.queryByText(/Chat saved/)).toBeNull();
   });
 
   it('optimistically shows node as stopping when stop is clicked', async () => {

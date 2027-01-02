@@ -23,7 +23,7 @@ export interface Machine {
   tools: MachineTool[] | null;
   /** The last update of one of them that was asked for. */
   toolUpdate: MachineToolUpdate | null;
-  /** Null where nothing can be locked: the machine updates no tool, or is of an earlier release. */
+  /** Null where nothing can be locked: SAM changes no tool there, or the machine is of an earlier release. */
   lock: MachineLock | null;
   /**
    * `machine lock` runs on the machine and waits for a passkey. The SHA-256 of the id of this set-up:
@@ -36,14 +36,32 @@ export interface Machine {
 export const UPDATABLE_MACHINE_TOOLS = ['docker'] as const;
 export type UpdatableMachineTool = (typeof UPDATABLE_MACHINE_TOOLS)[number];
 
+/** All that a machine can be asked to do: update a tool, or switch the Docker of a Mac. */
+export const MACHINE_TOOL_ACTIONS = [
+  ...UPDATABLE_MACHINE_TOOLS,
+  'docker-on',
+  'docker-off',
+] as const;
+export type MachineToolAction = (typeof MACHINE_TOOL_ACTIONS)[number];
+
 export interface MachineTool {
   id: string;
   version: string;
-  /** What the machine's own package source has instead, or null when that is nothing newer. */
+  /** Newer package version, or published stable Xcode release. Null can also mean unknown; see checkStatus. */
   latest: string | null;
   /** Its makers no longer look after this version. Chats run on the machine all the same. */
   old: boolean;
   canUpdate: boolean;
+  /** Docker of a Mac, which SAM installs and its owner switches. Absent for what they installed. */
+  switch?: 'on' | 'off';
+  /** Apple discovery only; absent on older reports. No credential or installation capability. */
+  checkStatus?: 'unknown' | 'current' | 'available' | 'failed';
+  fileVault?: 'on' | 'off' | 'unknown';
+  /** Apple's machine-specific macOS offers. Absent means unknown; [] means none found. */
+  osUpdates?: { version: string; restartRequired?: boolean; sizeKB?: number }[];
+  /** Minimum macOS for the published Xcode release, not account-specific App Store eligibility. */
+  minimumOS?: string;
+  selection?: 'xcode' | 'command_line_tools' | 'unknown';
 }
 
 export type MachineToolUpdateStatus =
@@ -60,6 +78,7 @@ export type MachineToolUpdateStatus =
 
 export interface MachineToolUpdate {
   id: string;
+  /** What was asked for (`MachineToolAction`). */
   tool: string;
   status: MachineToolUpdateStatus;
   fromVersion: string | null;
@@ -73,7 +92,7 @@ export interface MachineToolUpdate {
 }
 
 export interface RequestMachineToolUpdate {
-  tool: UpdatableMachineTool;
+  tool: MachineToolAction;
   /** For a machine with a lock. */
   signature?: MachineSignature;
 }
