@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -143,6 +144,19 @@ func (s *Server) handleMcpWorkspaceInfo(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// gitHubTokenHint explains a missing GH_TOKEN on a GitHub project: SAM puts none
+// in the environment, and GitHub access works without it.
+const gitHubTokenHint = "Not kept in the environment. git works in the shell. Run gh and GitHub API calls through exec_with_secrets with github: { access: \"read\" }, or \"write\" plus an idempotencyKey for a change; that command gets a current token. A GH_TOKEN variable set for the project, profile or skill is not shown here. Do not run gh auth setup-git: it breaks git."
+
+// gitHubTokenStatusHint leaves a token the container does have (the repository's
+// own containerEnv, or an earlier vm-agent) with the ordinary description.
+func gitHubTokenStatusHint(available, gitHubProject bool) string {
+	if gitHubProject && !available {
+		return gitHubTokenHint
+	}
+	return "GitHub personal access token"
+}
+
 // handleMcpCredentialStatus checks which credentials are available inside the container.
 // GET /workspaces/{workspaceId}/mcp/credential-status
 func (s *Server) handleMcpCredentialStatus(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +196,7 @@ func (s *Server) handleMcpCredentialStatus(w http.ResponseWriter, r *http.Reques
 	}
 
 	credentials := []McpCredentialEntry{
-		{Name: "GH_TOKEN", Available: envVars["GH_TOKEN"], Hint: "GitHub personal access token"},
+		{Name: "GH_TOKEN", Available: envVars["GH_TOKEN"], Hint: gitHubTokenStatusHint(envVars["GH_TOKEN"], s.isGitHubWorkspace(workspaceID))},
 		{Name: "ANTHROPIC_API_KEY", Available: envVars["ANTHROPIC_API_KEY"], Hint: "Anthropic API key"},
 		{Name: "CLAUDE_CODE_OAUTH_TOKEN", Available: envVars["CLAUDE_CODE_OAUTH_TOKEN"], Hint: "Claude Code OAuth token"},
 		{Name: "SAM_MCP_TOKEN", Available: envVars["SAM_MCP_TOKEN"], Hint: "SAM MCP token for control plane access"},
@@ -259,7 +273,8 @@ func (s *Server) handleMcpExposePort(w http.ResponseWriter, r *http.Request) {
 	baseDomain := config.DeriveBaseDomain(s.config.ControlPlaneURL)
 	externalURL := fmt.Sprintf("https://ws-%s--%d.%s", workspaceID, req.Port, baseDomain)
 
-	// Check if port is actually listening via port scanner
+	// The scanner is off on a person's own machine and runs only now and then elsewhere, so a port it
+	// does not know is tried once.
 	listening := false
 	s.portScannerMu.RLock()
 	scanner := s.portScanners[workspaceID]
@@ -272,6 +287,9 @@ func (s *Server) handleMcpExposePort(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if !listening {
+		listening = s.workspacePortAnswers(r.Context(), workspaceID, req.Port)
+	}
 
 	writeJSON(w, http.StatusOK, McpExposePortResponse{
 		Port:        req.Port,
@@ -279,6 +297,24 @@ func (s *Server) handleMcpExposePort(w http.ResponseWriter, r *http.Request) {
 		Listening:   listening,
 		Label:       req.Label,
 	})
+}
+
+// workspacePortAnswers connects to a port at the address its link leads to (handleWorkspacePortProxy).
+// Chats on one Mac share its ports, so there the answer can come from another chat's server.
+func (s *Server) workspacePortAnswers(ctx context.Context, workspaceID string, port int) bool {
+	host, err := s.resolveWorkspaceBridgeIP(workspaceID)
+	if err != nil || s.isOwnListenerTarget(host, port) {
+		return false
+	}
+	// The address is on this machine. The link must not get lost with a slow answer.
+	ctx, cancel := context.WithTimeout(ctx, s.config.MCPShortCommandTimeout/5)
+	defer cancel()
+	conn, err := s.dialWorkspace(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // handleMcpDiffSummary returns a summary of all changes since workspace creation.

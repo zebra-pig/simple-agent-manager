@@ -198,6 +198,10 @@ beforeEach(() => {
       delete: async (key: string) => {
         tokens.delete(key);
       },
+      list: async ({ prefix }: { prefix: string }) => ({
+        keys: [...tokens.keys()].filter((key) => key.startsWith(prefix)).map((name) => ({ name })),
+        list_complete: true,
+      }),
     },
     PROJECT_DATA: { idFromName: (id: string) => id, get: () => projectData },
     NODE_LIFECYCLE: {
@@ -410,7 +414,8 @@ describe('bootstrap retains responsibility until token handoff succeeds', () => 
     expect(vm.start).toHaveBeenCalledOnce();
     const token = vm.start.mock.calls[0]?.[7][0].token as string;
     expect(await validateMcpToken(env.KV, token)).toBeNull();
-    expect(tokens.size).toBe(0);
+    // Only the chain's revocation marker remains; no token record does.
+    expect([...tokens.keys()].filter((key) => key.startsWith('mcp:'))).toEqual([]);
   });
 
   it('revokes a generated token when durable ownership persistence rejects', async () => {
@@ -660,12 +665,14 @@ describe('TaskRunner snapshot restore retry deadline', () => {
           if (!/INSERT INTO workspaces/.test(query)) return statement;
           const bind = statement.bind.bind(statement);
           statement.bind = (...values: unknown[]) => {
-            const bound = bind(...values);
-            const run = bound.run.bind(bound);
-            bound.run = async () => {
+            const bound = bind(...values) as typeof statement & { runSync: () => unknown };
+            // The INSERT runs inside the placement batch (`runPlacementEndingWarmWindow`),
+            // which executes each statement through `runSync`.
+            const runSync = bound.runSync.bind(bound);
+            bound.runSync = () => {
               raced = true;
               sqlite.exec("UPDATE session_snapshots SET recovery_attempt_id = 'attempt-3'");
-              return run();
+              return runSync();
             };
             return bound;
           };

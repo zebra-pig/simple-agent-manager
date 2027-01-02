@@ -9,12 +9,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as TOML from '@iarna/toml';
 import { describe, expect, it } from 'vitest';
 
+import { legacyCiWorkflow } from '../deploy/installer-engine-ci.js';
 import { OMITTED_WORKER_VAR_DEFAULTS } from '../deploy/worker-var-defaults.js';
 import { WORKER_VAR_OVERRIDE_NAMES } from '../deploy/worker-var-override-names.js';
 
@@ -377,6 +378,7 @@ function runVmAgentArtifactPublication(
   mkdirSync(sourceDir, { recursive: true });
   writeFileSync(join(sourceDir, 'vm-agent-linux-amd64'), 'amd64-release');
   writeFileSync(join(sourceDir, 'vm-agent-linux-arm64'), 'arm64-release');
+  writeFileSync(join(sourceDir, 'vm-agent-darwin-arm64'), 'mac-release');
 
   const pnpmPath = join(fakeBin, 'pnpm');
   writeFileSync(
@@ -386,14 +388,13 @@ set -euo pipefail
 operation="\${7:?}"
 object_path="\${8:?}"
 file_path="\${10:?}"
-architecture="\${object_path##*-}"
 if [ "$operation" = "get" ]; then
   mode="$SAM_FAKE_R2_MODE"
   if [[ "$object_path" != */agents/releases/* ]]; then
     mode="$SAM_FAKE_R2_LEGACY_MODE"
   fi
   case "$mode" in
-    identical) cp "$SAM_FAKE_SOURCE_DIR/vm-agent-linux-$architecture" "$file_path" ;;
+    identical) cp "$SAM_FAKE_SOURCE_DIR/\${object_path##*/}" "$file_path" ;;
     mismatch) printf 'different-bytes' > "$file_path" ;;
     missing) echo 'The specified key does not exist.' >&2; exit 1 ;;
     error) echo 'R2 request failed before receiving a response' >&2; exit 1 ;;
@@ -739,7 +740,7 @@ describe('deploy reusable workflow', () => {
       expect(goflags).toContain('-buildvcs=false');
     });
 
-    it('embeds only reviewed installers, each included as a release input', () => {
+    it('embeds only reviewed scripts, each included as a release input', () => {
       const agentRoot = fileURLToPath(new URL('../../packages/vm-agent', import.meta.url));
       // Match directives only; a comment that mentions go:embed is not an embed.
       const found = spawnSync('grep', ['-rn', '--include=*.go', '^//go:embed', agentRoot], {
@@ -753,24 +754,30 @@ describe('deploy reusable workflow', () => {
         .map((line) => line.replace(`${agentRoot}/`, '').replace(/:\d+:/, ':'))
         // grep walks directories in filesystem order, which differs between machines.
         .sort();
-      // All installers live under the agent source path, which the release resolver hashes
+      // All scripts live under the agent source path, which the release resolver hashes
       // (it excludes only .claude, AGENTS.md and tests), so editing any rotates the release.
       expect(embeds).toEqual([
         'internal/acp/antigravity.go://go:embed antigravity_install.sh',
         'internal/acp/codex_runtime_distribution.go://go:embed codex_runtime_installer.sh',
+        'internal/acp/network_audit.go://go:embed network_relay.cjs',
         'internal/acp/opencode_install.go://go:embed opencode_install.sh',
+        'internal/acp/uv_install.go://go:embed patch-acp-amp.py',
+        'internal/acp/uv_install.go://go:embed uv_install.sh',
+        'internal/rootlessdocker/host.go://go:embed setup.sh',
       ]);
+      // Each embedded script, at its real path: the directory of the Go file that embeds it.
+      const scripts = embeds.map((embed) => {
+        const [goFile, script] = embed.split('://go:embed ');
+        return join(dirname(goFile), script);
+      });
       withAgentReleaseRepo((repo) => {
         const seen = [releaseOf(repo.directory, repo.workerOnlyCommit).release];
-        for (const installer of [
-          'codex_runtime_installer.sh',
-          'opencode_install.sh',
-          'antigravity_install.sh',
-        ]) {
-          const path = join(repo.directory, 'packages/vm-agent/internal/acp', installer);
-          writeFileSync(path, '#!/bin/bash\necho installer-v2\n');
+        for (const script of scripts) {
+          const path = join(repo.directory, 'packages/vm-agent', script);
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, 'updated embedded script\n');
           execFileSync('git', ['add', '.'], { cwd: repo.directory });
-          execFileSync('git', ['commit', '-m', `embedded installer change: ${installer}`], {
+          execFileSync('git', ['commit', '-m', `embedded script change: ${script}`], {
             cwd: repo.directory,
           });
           const head = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -778,7 +785,7 @@ describe('deploy reusable workflow', () => {
             encoding: 'utf8',
           }).trim();
           const release = releaseOf(repo.directory, head).release;
-          expect(seen, installer).not.toContain(release);
+          expect(seen, script).not.toContain(release);
           seen.push(release);
         }
       });
@@ -936,57 +943,33 @@ describe('deploy reusable workflow', () => {
     );
   });
 
-  it('passes derived deployment identity through the shared Wrangler config sync env', () => {
-    const initialSync = stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)');
-    const firstDeployResync = stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)');
+  it('uses the same complete environment for initial sync and first-deploy re-sync', () => {
+    const steps = legacyCiWorkflow(fileURLToPath(new URL('../..', import.meta.url))).jobs.deploy
+      .steps;
+    const initial = steps.find((step) => step.name === 'Sync Wrangler Config (API + Tail Worker)');
+    const resync = steps.find(
+      (step) => step.name === 'Re-sync Wrangler Config (add tail_consumers)'
+    );
+    expect(initial?.env).toBeDefined();
+    expect(resync?.env).toEqual(initial?.env);
 
-    expect(initialSync).toContain('pnpm tsx scripts/deploy/sync-wrangler-config.ts');
-    expect(initialSync).toContain('BASE_DOMAIN: ${{ steps.deploy_resources.outputs.base_domain }}');
-    expect(initialSync).toContain('RESOURCE_PREFIX: ${{ steps.deploy_resources.outputs.prefix }}');
-    expect(initialSync).toContain(
+    const sync = stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)');
+    expect(sync).toContain('pnpm tsx scripts/deploy/sync-wrangler-config.ts');
+    expect(stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)')).toContain(
+      'pnpm tsx scripts/deploy/sync-wrangler-config.ts'
+    );
+    expect(sync).toContain(
       'VM_AGENT_REQUIRED_VERSION: ${{ steps.deploy-sha.outputs.agent_version }}'
     );
-    expect(initialSync).toContain(
-      'ARTIFACTS_BINDING_ENABLED: ${{ vars.ARTIFACTS_BINDING_ENABLED }}'
-    );
-
-    expect(firstDeployResync).toContain('pnpm tsx scripts/deploy/sync-wrangler-config.ts');
-    expect(firstDeployResync).toContain(
-      'BASE_DOMAIN: ${{ steps.deploy_resources.outputs.base_domain }}'
-    );
-    expect(firstDeployResync).toContain(
-      'RESOURCE_PREFIX: ${{ steps.deploy_resources.outputs.prefix }}'
-    );
-    expect(firstDeployResync).toContain(
-      'VM_AGENT_REQUIRED_VERSION: ${{ steps.deploy-sha.outputs.agent_version }}'
-    );
-    expect(firstDeployResync).toContain(
-      'ARTIFACTS_BINDING_ENABLED: ${{ vars.ARTIFACTS_BINDING_ENABLED }}'
-    );
-  });
-
-  it('uses one complete env mapping for every Wrangler config sync invocation', () => {
-    const initialSync = stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)');
-    const firstDeployResync = stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)');
-
-    expect(initialSync).toContain('env:');
-    expect(firstDeployResync).toContain('env:');
-
     for (const mapping of Object.values(DIRECT_SYNC_ENV_MAPPINGS)) {
-      expect(initialSync).toContain(mapping);
-      expect(firstDeployResync).toContain(mapping);
+      expect(sync).toContain(mapping);
     }
-
     for (const envVar of extractOptionalWorkerEnvVars().filter(
       (name) => name !== 'VM_AGENT_REQUIRED_VERSION'
     )) {
       // GitHub reserves GITHUB_* configuration-variable names; the Worker keeps its runtime name.
-      const githubVar = envVar.startsWith('GITHUB_TRIGGER_RECOVERY_')
-        ? envVar.replace(/^GITHUB_/, 'GH_')
-        : envVar;
-      const mapping = `${envVar}: \${{ vars.${githubVar} }}`;
-      expect(initialSync).toContain(mapping);
-      expect(firstDeployResync).toContain(mapping);
+      const githubVar = envVar.replace(/^GITHUB_TRIGGER_RECOVERY_/, 'GH_TRIGGER_RECOVERY_');
+      expect(initial?.env?.[envVar]).toBe('${{ vars.' + githubVar + ' }}');
     }
   });
 
@@ -1061,12 +1044,6 @@ describe('deploy reusable workflow', () => {
     const block = stepBlock('Configure Worker Secrets');
 
     expect(block).toContain('CF_AIG_TOKEN: ${{ secrets.CF_AIG_TOKEN }}');
-    expect(block).toContain(
-      'DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN: ${{ secrets.DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN }}'
-    );
-    expect(block).toContain(
-      'DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID }}'
-    );
   });
 
   it('allows only the intentionally gated Artifacts non-inheritance warning', () => {
@@ -1122,10 +1099,11 @@ describe('deploy reusable workflow', () => {
     expect(uploadIndex).toBeLessThan(deployIndex);
     expect(upload).toContain('bash ../scripts/deploy/publish-vm-agent-artifacts.sh');
     expect(publishVmAgentArtifacts).toContain(
-      'local object_path="$R2_BUCKET/agents/releases/$VM_AGENT_RELEASE/vm-agent-linux-$architecture"'
+      'local object_path="$R2_BUCKET/agents/releases/$VM_AGENT_RELEASE/vm-agent-$target"'
     );
-    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact amd64');
-    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact arm64');
+    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact linux-amd64');
+    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact linux-arm64');
+    expect(publishVmAgentArtifacts).toContain('publish_agent_artifact darwin-arm64');
     expect(upload).toContain('VM_AGENT_RELEASE: ${{ steps.deploy-sha.outputs.release }}');
     expect(upload).not.toContain('$R2_BUCKET/agents/vm-agent-linux-amd64');
   });
@@ -1277,42 +1255,29 @@ describe('deploy reusable workflow', () => {
 
   it('forwards deployment image-resolution limits into every wrangler config sync env', () => {
     const optionalWorkerVars = extractOptionalWorkerEnvVars();
-    const syncBlocks = [
-      stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)'),
-      stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)'),
-    ];
+    const sync = stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)');
 
     for (const name of DEPLOYMENT_IMAGE_RESOLVE_ENV_VARS) {
       expect(optionalWorkerVars).toContain(name);
-      for (const sync of syncBlocks) {
-        expect(sync).toContain(name + ': ${{ vars.' + name + ' }}');
-      }
+      expect(sync).toContain(name + ': ${{ vars.' + name + ' }}');
     }
   });
 
   it('forwards an explicit SAM model override into every config sync', () => {
     expect(extractOptionalWorkerEnvVars()).toContain('SAM_MODEL');
-    for (const sync of [
-      stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)'),
-      stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)'),
-    ]) {
-      expect(sync).toContain('SAM_MODEL: ${{ vars.SAM_MODEL }}');
-    }
+    expect(stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)')).toContain(
+      'SAM_MODEL: ${{ vars.SAM_MODEL }}'
+    );
     expect(checkedInDefault('SAM_MODEL')).toBe('@cf/deepseek-ai/deepseek-v4.1-flash-1017');
   });
 
   it('forwards ACP interaction controls into every wrangler config sync env', () => {
     const optionalWorkerVars = extractOptionalWorkerEnvVars();
-    const syncBlocks = [
-      stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)'),
-      stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)'),
-    ];
+    const sync = stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)');
 
     for (const name of ACP_INTERACTION_ENV_VARS) {
       expect(optionalWorkerVars).toContain(name);
-      for (const sync of syncBlocks) {
-        expect(sync).toContain(name + ': ${{ vars.' + name + ' }}');
-      }
+      expect(sync).toContain(name + ': ${{ vars.' + name + ' }}');
     }
     // Off unless a deployment opts in: the code default is "false" (proved by
     // apps/api/tests/unit/config/omitted-worker-var-defaults.test.ts), so wrangler.toml omits the
@@ -1336,17 +1301,12 @@ describe('deploy reusable workflow', () => {
    */
   it('forwards the archive sweep affordability tunables into every wrangler config sync env', () => {
     const optionalWorkerVars = extractOptionalWorkerEnvVars();
-    const syncBlocks = [
-      stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)'),
-      stepBlock('Re-sync Wrangler Config \\(add tail_consumers\\)'),
-    ];
+    const sync = stepBlock('Sync Wrangler Config \\(API \\+ Tail Worker\\)');
 
     for (const name of ARCHIVE_SWEEP_AFFORDABILITY_ENV_VARS) {
       expect(optionalWorkerVars).toContain(name);
       expect(checkedInDefault(name), name).toBeDefined();
-      for (const sync of syncBlocks) {
-        expect(sync).toContain(name + ': ${{ vars.' + name + ' }}');
-      }
+      expect(sync).toContain(name + ': ${{ vars.' + name + ' }}');
     }
   });
 
@@ -1365,8 +1325,10 @@ describe('deploy reusable workflow', () => {
       expect(block).toContain('BUILD_DATE="$VM_AGENT_BUILD_DATE"');
       expect(block).not.toContain('$DEPLOY_SHA');
     }
-    // Linux only: publish-vm-agent-artifacts.sh uploads linux amd64/arm64.
-    expect(build).toContain('make -C packages/vm-agent build-linux-amd64 build-linux-arm64');
+    // Exactly the targets publish-vm-agent-artifacts.sh uploads.
+    expect(build).toContain(
+      'make -C packages/vm-agent build-linux-amd64 build-linux-arm64 build-darwin-arm64 VERSION'
+    );
     expect(build).not.toContain('build-all');
     expect(build).toContain('VERSION="$VM_AGENT_RELEASE"');
   });
@@ -1379,6 +1341,12 @@ describe('deploy reusable workflow', () => {
     expect(resolve).toContain('API_WORKER_NAME: ${{ steps.deploy_resources.outputs.api_worker }}');
     expect(resolve).toContain('DEPLOY_ENV: ${{ steps.deploy_resources.outputs.environment }}');
     expect(resolve).toContain("vars.CONTAINER_IMAGE_REUSE_ENABLED != 'false'");
+    // Without all four the step has no image records and builds every image.
+    expect(resolve).toContain(
+      'PULUMI_STATE_BUCKET: ${{ steps.deploy_resources.outputs.pulumi_state_bucket }}'
+    );
+    for (const secret of ['R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'PULUMI_CONFIG_PASSPHRASE'])
+      expect(resolve).toContain(`${secret}: \${{ secrets.${secret} }}`);
     // The vm-agent image copies the prepared artifact, the generated env section
     // must exist, and the build uses the mirror-configured Docker daemon.
     for (const before of [
@@ -1424,7 +1392,7 @@ describe('deploy reusable workflow', () => {
 
     expect(result.status).toBe(0);
     expect(result.puts).toEqual([]);
-    expect(result.output.match(/Reusing identical immutable VM-agent artifact/g)).toHaveLength(2);
+    expect(result.output.match(/Reusing identical immutable VM-agent artifact/g)).toHaveLength(3);
   });
 
   it('behaviorally rejects a digest mismatch without overwriting R2', () => {
@@ -1443,13 +1411,14 @@ describe('deploy reusable workflow', () => {
     expect(result.output).toContain('Could not verify whether immutable VM-agent artifact exists');
   });
 
-  it('behaviorally uploads both architectures only after confirmed absence', () => {
+  it('behaviorally uploads every target only after confirmed absence', () => {
     const result = runVmAgentArtifactPublication('missing');
 
     expect(result.status).toBe(0);
     expect(result.puts).toEqual([
       `test-assets/agents/releases/${'a'.repeat(40)}/vm-agent-linux-amd64`,
       `test-assets/agents/releases/${'a'.repeat(40)}/vm-agent-linux-arm64`,
+      `test-assets/agents/releases/${'a'.repeat(40)}/vm-agent-darwin-arm64`,
       'test-assets/agents/vm-agent-linux-amd64',
       'test-assets/agents/vm-agent-linux-arm64',
     ]);

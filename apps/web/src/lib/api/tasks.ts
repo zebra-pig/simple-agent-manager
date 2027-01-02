@@ -1,14 +1,8 @@
 import type {
-  CreateTaskDependencyRequest,
-  CreateTaskRequest,
-  DelegateTaskRequest,
   ListTaskEventsResponse,
-  ListTasksResponse,
-  RunTaskRequest,
-  RunTaskResponse,
+  ListTaskSummariesResponse,
   SubmitTaskRequest as SharedSubmitTaskRequest,
   Task,
-  TaskDependency,
   TaskDetailResponse,
   TaskSortOrder,
   TaskStatus,
@@ -154,11 +148,12 @@ export async function closeConversationTask(
 // =============================================================================
 // Tasks (CRUD)
 // =============================================================================
+/** Lists task summaries: a page of full tasks is megabytes. Read one task for its full record. */
 export async function listProjectTasks(
   projectId: string,
   params: ListProjectTasksParams = {}
-): Promise<ListTasksResponse> {
-  const searchParams = new URLSearchParams();
+): Promise<ListTaskSummariesResponse> {
+  const searchParams = new URLSearchParams({ fields: 'summary' });
   if (params.status) {
     searchParams.set('status', params.status);
   }
@@ -175,19 +170,9 @@ export async function listProjectTasks(
     searchParams.set('cursor', params.cursor);
   }
 
-  const query = searchParams.toString();
-  const endpoint = query
-    ? `/api/projects/${projectId}/tasks?${query}`
-    : `/api/projects/${projectId}/tasks`;
-
-  return request<ListTasksResponse>(endpoint);
-}
-
-export async function createProjectTask(projectId: string, data: CreateTaskRequest): Promise<Task> {
-  return request<Task>(`/api/projects/${projectId}/tasks`, {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
+  return request<ListTaskSummariesResponse>(
+    `/api/projects/${projectId}/tasks?${searchParams.toString()}`
+  );
 }
 
 export async function getProjectTask(
@@ -208,68 +193,12 @@ export async function updateProjectTask(
   });
 }
 
-export async function deleteProjectTask(
-  projectId: string,
-  taskId: string
-): Promise<{ success: boolean }> {
-  return request<{ success: boolean }>(`/api/projects/${projectId}/tasks/${taskId}`, {
-    method: 'DELETE',
-  });
-}
-
 export async function updateProjectTaskStatus(
   projectId: string,
   taskId: string,
   data: UpdateTaskStatusRequest
 ): Promise<Task> {
   return request<Task>(`/api/projects/${projectId}/tasks/${taskId}/status`, {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function addTaskDependency(
-  projectId: string,
-  taskId: string,
-  data: CreateTaskDependencyRequest
-): Promise<TaskDependency> {
-  return request<TaskDependency>(`/api/projects/${projectId}/tasks/${taskId}/dependencies`, {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function removeTaskDependency(
-  projectId: string,
-  taskId: string,
-  dependsOnTaskId: string
-): Promise<{ success: boolean }> {
-  const query = new URLSearchParams({ dependsOnTaskId });
-  return request<{ success: boolean }>(
-    `/api/projects/${projectId}/tasks/${taskId}/dependencies?${query.toString()}`,
-    {
-      method: 'DELETE',
-    }
-  );
-}
-
-export async function delegateTask(
-  projectId: string,
-  taskId: string,
-  data: DelegateTaskRequest
-): Promise<Task> {
-  return request<Task>(`/api/projects/${projectId}/tasks/${taskId}/delegate`, {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function runProjectTask(
-  projectId: string,
-  taskId: string,
-  data: RunTaskRequest = {}
-): Promise<RunTaskResponse> {
-  return request<RunTaskResponse>(`/api/projects/${projectId}/tasks/${taskId}/run`, {
     method: 'POST',
     body: JSON.stringify(data),
   });

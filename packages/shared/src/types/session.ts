@@ -221,11 +221,11 @@ export interface UpdateAgentSessionRequest {
 // =============================================================================
 // Terminal
 // =============================================================================
-export interface TerminalTokenRequest {
+export interface WorkspaceConnectionTokenRequest {
   workspaceId: string;
 }
 
-export interface TerminalTokenResponse {
+export interface WorkspaceConnectionTokenResponse {
   token: string;
   expiresAt: string;
   workspaceUrl?: string;
@@ -235,11 +235,11 @@ export interface TerminalTokenResponse {
 // Workspace Tabs (Persisted Session State)
 // =============================================================================
 
-/** A persisted workspace tab (terminal or chat session) from the VM agent. */
+/** A persisted workspace chat tab from the VM agent. */
 export interface WorkspaceTab {
   id: string;
   workspaceId: string;
-  type: 'terminal' | 'chat';
+  type: 'chat';
   label: string;
   agentId: string;
   sortOrder: number;
@@ -377,6 +377,12 @@ export interface SessionStateSnapshot {
    * the VM agent reports it; older VM agents never do.
    */
   steeringSupported?: boolean | null;
+  /**
+   * When the VM agent began bringing the chat back after its own restart; null unless the
+   * chat is recovering from one. Every agent start reports `recovering` (a wake, a first
+   * start), so this, not the activity, is what says the agent is restarting.
+   */
+  agentRestartStartedAt?: number | null;
   /** D1-sourced recovery status from session_snapshots (sleep/wake lifecycle). */
   recoveryStatus?: 'waking' | 'restored' | 'failed' | null;
   /**

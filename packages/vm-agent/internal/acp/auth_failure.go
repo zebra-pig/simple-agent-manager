@@ -14,6 +14,10 @@ import (
 // would either miss provider failures or let untrusted metadata spoof one.
 // MCP tool errors without explicit source evidence stay generic.
 func ClassifyPromptError(err error) string {
+	var stateErr *agentStateError
+	if errors.As(err, &stateErr) {
+		return stateErr.Error()
+	}
 	// Before the provider-limit and overload checks: SAM's own limit is also a 429.
 	if isSAMUsageLimitRequestError(err) {
 		return samUsageLimitReason
@@ -26,7 +30,9 @@ func ClassifyPromptError(err error) string {
 	}
 	var requestError *acpsdk.RequestError
 	if errors.As(err, &requestError) {
-		if requestError.Code != -32603 {
+		// Quota errors without reset/plan evidence still use the typed
+		// overload/auth classification, never an untrusted message match.
+		if requestError.Code != -32603 && requestError.Code != -32003 {
 			return ""
 		}
 		var data map[string]any

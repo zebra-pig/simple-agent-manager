@@ -1,27 +1,91 @@
-import { defineConfig, type Plugin, transformWithEsbuild } from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import { defineConfig, type Plugin, transformWithEsbuild } from 'vite';
+
+/** How long a page open waits for the server before the service worker shows the saved copy. */
+const DEFAULT_SW_NAVIGATION_TIMEOUT_MS = 400;
+/** How long the saved copy may stand in for a slow server after the server last confirmed it. */
+const DEFAULT_SW_SAVED_PAGE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** `setTimeout` fires at once for anything longer. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+function readMs(raw: string | undefined, fallback: number): number {
+  const configured = Number.parseInt(raw ?? '', 10);
+  return configured >= 0 ? configured : fallback;
+}
 
 /**
  * Vite plugin that compiles src/sw.ts → dist/sw.js during build.
  * Uses Vite's built-in esbuild transform — no extra dependencies needed.
+ *
+ * It also writes the list of every file in this release, each with the files it cannot run
+ * without, and names that list in index.html. The worker uses it to get a new release's files on
+ * the device before switching to it, and to delete the files of releases nothing uses any more.
  *
  * Only runs during `vite build` (apply: 'build'). In dev mode, the service
  * worker is not served — pwa.ts registration will silently fail, which is
  * intentional since SW caching interferes with HMR during development.
  */
 function buildServiceWorker(): Plugin {
+  let navigationTimeoutMs = DEFAULT_SW_NAVIGATION_TIMEOUT_MS;
+  let savedPageMaxAgeMs = DEFAULT_SW_SAVED_PAGE_MAX_AGE_MS;
   return {
     name: 'build-service-worker',
     apply: 'build',
-    async writeBundle(options) {
+    configResolved(config) {
+      navigationTimeoutMs = Math.min(
+        readMs(config.env.VITE_SW_NAVIGATION_TIMEOUT_MS, DEFAULT_SW_NAVIGATION_TIMEOUT_MS),
+        MAX_TIMER_MS
+      );
+      savedPageMaxAgeMs = readMs(
+        config.env.VITE_SW_SAVED_PAGE_MAX_AGE_MS,
+        DEFAULT_SW_SAVED_PAGE_MAX_AGE_MS
+      );
+    },
+    async writeBundle(options, bundle) {
       const outDir = options.dir ?? path.resolve(__dirname, 'dist');
+
+      const htmlPath = path.resolve(outDir, 'index.html');
+      const html = readFileSync(htmlPath, 'utf-8');
+      const files = Object.values(bundle)
+        .filter(({ fileName }) => fileName.startsWith('assets/') && !fileName.endsWith('.map'))
+        .map((file): [string, string[]] => {
+          const needs =
+            file.type === 'chunk'
+              ? [...file.imports, ...(file.viteMetadata?.importedCss ?? [])]
+              : [];
+          // Files index.html names itself are always fetched, so they are not repeated here.
+          return [
+            `/${file.fileName}`,
+            needs.map((need) => `/${need}`).filter((need) => !html.includes(need)),
+          ];
+        })
+        .sort(([a], [b]) => a.localeCompare(b, 'en'));
+      if (!html.includes('</head>'))
+        throw new Error('index.html has no </head> to name the files in');
+      const list = JSON.stringify(Object.fromEntries(files));
+      const listFile = `assets/release-files-${createHash('sha256').update(list).digest('hex').slice(0, 8)}.json`;
+      writeFileSync(path.resolve(outDir, listFile), list);
+      writeFileSync(
+        htmlPath,
+        html.replace(
+          '</head>',
+          `  <meta name="sam-release-files" content="/${listFile}">\n  </head>`
+        )
+      );
+
       const source = readFileSync(path.resolve(__dirname, 'src/sw.ts'), 'utf-8');
       const result = await transformWithEsbuild(source, 'sw.ts', {
         minify: true,
         target: 'es2020',
+        define: {
+          __SW_NAVIGATION_TIMEOUT_MS__: String(navigationTimeoutMs),
+          __SW_SAVED_PAGE_MAX_AGE_MS__: String(savedPageMaxAgeMs),
+        },
       });
       writeFileSync(path.resolve(outDir, 'sw.js'), result.code);
     },
@@ -45,13 +109,7 @@ function buildServiceWorker(): Plugin {
  * Adding a manual group for such a library is actively harmful: a group collapses all
  * matching modules into ONE chunk regardless of which dynamic boundary they sat behind,
  * so the chunk gets attached to the entry's *static* graph and ends up in
- * `index.html`'s `modulepreload` set. Measured on this codebase:
- *
- * | groups configured                    | eager JS (raw / gzip) | notes                                       |
- * | ------------------------------------ | --------------------- | ------------------------------------------- |
- * | mermaid + charts + flow + terminal…  | 3,036 kB / 908 kB     | all three preloaded; mermaid's own per-diagram splitting collapsed into one 2.7 MB chunk |
- * | terminal + markdown + react          | 965 kB / 286 kB       | `vendor-markdown` became preloaded instead  |
- * | terminal + react (this config)       | **719 kB / 211 kB**   | no heavy library in the eager set           |
+ * `index.html`'s `modulepreload` set. Keep route-only libraries out of eager groups.
  *
  * The same trap applies to *route* groups. Co-locating the `Project` shell with
  * `project-chat` to collapse their load waterfall — which is what this task originally
@@ -70,13 +128,10 @@ function buildServiceWorker(): Plugin {
  * `recharts` and `@xyflow/react`, and pinning a shared module into one group would drag
  * that whole group into the other route's load.
  *
- * - `vendor-terminal` — `@xterm/*` is reached only from the workspace route; the group
- *   gives it a stable, separately cacheable chunk name.
  * - `vendor-react` — reachable from the entry and therefore eager by design. Splitting
  *   it out means a deploy that changes only app code does not invalidate it.
  */
 const VENDOR_CHUNK_GROUPS = [
-  { name: 'vendor-terminal', packages: ['@xterm'] },
   { name: 'vendor-react', packages: ['react', 'react-dom', 'react-router', 'scheduler'] },
 ] as const;
 
@@ -85,8 +140,7 @@ const VENDOR_CHUNK_GROUPS = [
  * layout) for any of `packages`.
  *
  * Anchoring on the separator stops `react` from also matching
- * `node_modules/react-markdown/`, and requiring the trailing separator stops `@xterm`
- * from matching a package merely prefixed with it.
+ * `node_modules/react-markdown/`, and the trailing separator prevents matching packages merely prefixed with the name.
  */
 function nodeModulesGroupTest(packages: readonly string[]): RegExp {
   const alternatives = packages.map((pkg) => pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');

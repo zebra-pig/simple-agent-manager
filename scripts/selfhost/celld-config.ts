@@ -13,6 +13,7 @@
  */
 
 import { resolveDurableObjectMigrations } from '../deploy/durable-object-migrations.js';
+import { assertMcpRateWindowMatchesActivation } from '../deploy/mcp-rate-window-guard.js';
 import type { MigrationEntry, WranglerToml } from '../deploy/types.js';
 import { appendSelfhostDurableObjects } from './selfhost-durable-objects.js';
 
@@ -24,7 +25,7 @@ export const SELFHOST_VAR_OVERRIDES: Readonly<Record<string, string>> = {
   ARTIFACTS_ENABLED: 'true',
   CF_CONTAINER_ENABLED: 'false',
   SANDBOX_ENABLED: 'false',
-  // Managed devcontainer cache uses the Cloudflare container registry API.
+  // A box has no object-store links a node can use directly, so images would pass through SAM.
   DEVCONTAINER_CACHE_ENABLED: 'false',
   // Not forced off here: task titles use the admin's OpenAI-compatible endpoint
   // and truncate without one (task-title.ts); the AI proxy without a gateway stays off until an
@@ -72,6 +73,13 @@ export function assertOperatorSecretsAllowed(
 ): void {
   for (const name of OPERATOR_FORBIDDEN_VARS) {
     if (name in secrets) throw new Error(`${secretsPath}: ${name} is generated; remove it`);
+  }
+  // secrets.env reaches the Worker as vars or sealed secrets after the config is built, so the
+  // SAM tools request window is checked here too (migration 0288 fixes it at 60 seconds).
+  try {
+    assertMcpRateWindowMatchesActivation(secrets);
+  } catch (error) {
+    throw new Error(`${secretsPath}: ${(error as Error).message}`);
   }
 }
 
@@ -292,6 +300,7 @@ const RULES: Readonly<Record<string, Rule>> = {
     reason:
       'Cloudflare log/trace collection; celld logs on the box and has no Workers Observability',
   },
+  minify: { kind: 'drop', reason: "celld's own esbuild bundles apps/api" },
   limits: { kind: 'drop', reason: 'no celld equivalent (CELLD_HANDLER_BUDGET_S is node-wide)' },
   alias: { kind: 'drop', reason: "celld's own esbuild bundles apps/api without the shim" },
   vars: {
@@ -447,6 +456,7 @@ export function buildCelldConfig(
     BASE_DOMAIN: options.baseDomain,
     ...(r2 ? { R2_BUCKET_NAME: r2.bucket_name } : {}),
   };
+  assertMcpRateWindowMatchesActivation(out.vars);
 
   if (options.assetsDirectory !== undefined) {
     out.assets = assetsConfig(options.assetsDirectory, out);

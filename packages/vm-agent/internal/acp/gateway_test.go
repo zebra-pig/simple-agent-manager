@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,7 +84,7 @@ func TestGetAgentCommandInfo_OAuthToken(t *testing.T) {
 			credentialKind: "api-key",
 			wantCommand:    "vibe-acp",
 			wantEnvVar:     "MISTRAL_API_KEY",
-			wantInstallCmd: `curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && UV_TOOL_DIR=/opt/uv-tools UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet`,
+			wantInstallCmd: uvInstallScript + "uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet\n",
 		},
 		{
 			name:           "Amp uses API key",
@@ -91,7 +92,7 @@ func TestGetAgentCommandInfo_OAuthToken(t *testing.T) {
 			credentialKind: "api-key",
 			wantCommand:    "acp-amp",
 			wantEnvVar:     "AMP_API_KEY",
-			wantInstallCmd: `curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && UV_TOOL_DIR=/opt/uv-tools UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install acp-amp==0.1.3 --with agent-client-protocol==0.7.1 --with amp-sdk==0.1.2 --with pydantic==2.12.5 --with pydantic-core==2.41.5 --with annotated-types==0.7.0 --with typing-inspection==0.4.2 --with typing-extensions==4.15.0 --python 3.12 --quiet && npm install -g @ampcode/cli@0.0.1790261352-g2ab14a`,
+			wantInstallCmd: uvInstallScript + "uv tool install --reinstall --no-cache acp-amp==0.1.3 --with agent-client-protocol==0.7.1 --with amp-sdk==0.1.2 --with pydantic==2.12.5 --with pydantic-core==2.41.5 --with annotated-types==0.7.0 --with typing-inspection==0.4.2 --with typing-extensions==4.15.0 --python 3.12 --quiet\n",
 		},
 	}
 
@@ -190,28 +191,50 @@ func TestSAMEnvFallbackMerge(t *testing.T) {
 	assertEnvContains(t, merged, "SAM_PROJECT_ID", "proj-789")
 }
 
-func TestResolveAgentEnvVarsPrefersFreshGitTokenOverStaleEnv(t *testing.T) {
+// The agent of a GitHub project sees where its token comes from, never a token,
+// and a GH_TOKEN variable of the project wins over that notice.
+func TestAgentGitHubTokenIsThePlaceholderUnlessTheUserSetsOne(t *testing.T) {
 	t.Parallel()
 
-	host := &SessionHost{
-		config: SessionHostConfig{
-			GatewayConfig: GatewayConfig{
-				WorkspaceID:    "ws-123",
-				SAMEnvFallback: []string{"GH_TOKEN=stale-static-token", "SAM_WORKSPACE_ID=ws-123"},
-				GitTokenFetcher: func(context.Context) (string, error) {
-					return "fresh-scoped-token", nil
+	placeholder := "GH_TOKEN=" + managedSecretPlaceholder("GH_TOKEN")
+	for _, tc := range []struct {
+		name          string
+		gitHubProject bool
+		assets        []RuntimeEnvVar
+		want          []string
+	}{
+		{"github project", true, nil, []string{placeholder}},
+		{"plain variable of the user", true, []RuntimeEnvVar{{Key: "GH_TOKEN", Value: "user-value"}}, []string{"GH_TOKEN=user-value"}},
+		{"secret of the user", true, []RuntimeEnvVar{{Key: "GH_TOKEN", Value: "user-secret", IsSecret: true}}, []string{placeholder}},
+		{"other repository host", false, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fallback := []string{"SAM_WORKSPACE_ID=ws-123"}
+			if tc.gitHubProject {
+				fallback = append(fallback, "GH_TOKEN=token-from-an-earlier-build")
+			}
+			host := NewSessionHost(SessionHostConfig{
+				GatewayConfig: GatewayConfig{
+					SessionID: "session", WorkspaceID: "ws-123", ContainerWorkDir: t.TempDir(),
+					ProcessLauncher: LocalLauncher{}, SAMEnvFallback: fallback, GitHubProject: tc.gitHubProject,
 				},
-			},
-		},
-	}
-
-	envVars := host.resolveAgentEnvVars(context.Background(), "missing-container")
-
-	if hasEnvEntry(envVars, "GH_TOKEN=stale-static-token") {
-		t.Fatalf("stale static GH_TOKEN should not be preserved: %v", envVars)
-	}
-	if !hasEnvEntry(envVars, "GH_TOKEN=fresh-scoped-token") {
-		t.Fatalf("fresh runtime GH_TOKEN missing: %v", envVars)
+				RuntimeAssetsProvider: func(context.Context) (RuntimeAssets, error) { return RuntimeAssets{EnvVars: tc.assets}, nil },
+			})
+			defer host.Stop()
+			startup, err := host.prepareAgentStartup(context.Background(), "claude-code", &agentCredential{
+				credential: "agent-key", credentialKind: "api-key",
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := envEntriesWithKey(startup.envVars, "GH_TOKEN"); !slices.Equal(got, tc.want) {
+				t.Fatalf("agent GH_TOKEN = %v, want %v", got, tc.want)
+			}
+			if !hasEnvEntry(startup.envVars, "SAM_WORKSPACE_ID=ws-123") {
+				t.Fatalf("agent environment was not assembled: %v", startup.envVars)
+			}
+		})
 	}
 }
 
@@ -383,7 +406,7 @@ func TestCodexInstalledCheckRequiresExactAdapterAndCLI(t *testing.T) {
 		t.Helper()
 		path := filepath.Join(tmpDir, name)
 		script := "#!/bin/sh\nprintf '%s\\n' '" + output + "'\n"
-		if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		if err := writeExecFixture(path, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake %s: %v", name, err)
 		}
 	}
@@ -462,7 +485,7 @@ func TestGetAgentCommandInfoMistralVibe(t *testing.T) {
 	if info.envVarName != "MISTRAL_API_KEY" {
 		t.Fatalf("envVarName=%q, want %q", info.envVarName, "MISTRAL_API_KEY")
 	}
-	wantInstall := `curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh && UV_TOOL_DIR=/opt/uv-tools UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_TOOL_BIN_DIR=/usr/local/bin uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet`
+	wantInstall := uvInstallScript + "uv tool install mistral-vibe==2.25.8 --python 3.12 --quiet\n"
 	if info.installCmd != wantInstall {
 		t.Fatalf("installCmd=%q, want %q", info.installCmd, wantInstall)
 	}
@@ -506,11 +529,9 @@ func TestGetAgentCommandInfoAmp(t *testing.T) {
 	}
 	// Verify key parts of installCmd rather than exact match (it includes post-install patches)
 	for _, want := range []string{
-		"uv tool install acp-amp==0.1.3",
+		"uv tool install --reinstall --no-cache acp-amp==0.1.3",
 		"--with amp-sdk==0.1.2",
 		"npm install -g @ampcode/cli@0.0.1790261352-g2ab14a",
-		"Patched acp-amp: error handling + MCP config wrapping",
-		"visibility default to private",
 	} {
 		if !strings.Contains(info.installCmd, want) {
 			t.Fatalf("installCmd missing %q, got %q", want, info.installCmd)
@@ -554,7 +575,7 @@ func TestAgentInstallScriptAmpIncludesNodeBootstrap(t *testing.T) {
 		t.Fatalf("agentInstallScript did not inject Node.js bootstrap for amp")
 	}
 	// The original install command must still be present after the preamble.
-	if !strings.Contains(script, "uv tool install acp-amp") {
+	if !strings.Contains(script, "uv tool install --reinstall --no-cache acp-amp") {
 		t.Fatalf("agentInstallScript lost the uv install portion")
 	}
 	if !strings.Contains(script, "npm install -g @ampcode/cli@0.0.1790261352-g2ab14a") {
@@ -1844,7 +1865,7 @@ case " $* " in
   *) exit 0 ;;
 esac
 `
-	if err := os.WriteFile(fakeDocker, []byte(script), 0o700); err != nil {
+	if err := writeExecFixture(fakeDocker, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake docker: %v", err)
 	}
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1946,7 +1967,7 @@ case " $* " in
   *) exit 0 ;;
 esac
 `
-				if err := os.WriteFile(fakeDocker, []byte(script), 0o700); err != nil {
+				if err := writeExecFixture(fakeDocker, []byte(script), 0o700); err != nil {
 					t.Fatalf("write fake docker: %v", err)
 				}
 				t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -2024,7 +2045,7 @@ case " $* " in
   *) exit 0 ;;
 esac
 `
-				if err := os.WriteFile(fakeDocker, []byte(script), 0o700); err != nil {
+				if err := writeExecFixture(fakeDocker, []byte(script), 0o700); err != nil {
 					t.Fatalf("write fake docker: %v", err)
 				}
 				t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))

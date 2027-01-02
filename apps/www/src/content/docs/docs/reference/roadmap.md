@@ -16,14 +16,13 @@ Workspace management with GitHub OAuth:
 - Persist data in Cloudflare D1.
 - Store user cloud credentials encrypted.
 
-## Complete: Browser Terminal & Agent Chat
+## Complete: Agent Chat
 
-Browser-based terminal and structured agent interaction:
+Structured agent interaction:
 
-- Go VM agent with WebSocket terminal support.
-- JWT-based terminal authentication.
+- Go VM agent with WebSocket agent-chat support.
+- JWT-based workspace connection authentication.
 - Idle detection and heartbeat system.
-- xterm.js terminal UI.
 - Secure bootstrap token credential delivery.
 - Workspace ownership validation.
 - Multi-agent ACP protocol support.
@@ -61,6 +60,7 @@ Multiple cloud providers and UX improvements:
 - Voice input and text-to-speech playback.
 - Conversation forking.
 - Warm node pooling for fast workspace reuse.
+- [Your own Linux computers and Macs](/docs/guides/own-machines/) as machines for chats.
 - Provider-native [compute pools](/docs/guides/compute-pools/) with per-pool placement strategy and exhaustion policy.
 - Custom devcontainer support.
 - File browsing, upload, and download.

@@ -3,6 +3,7 @@ package resourcehistory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,7 @@ func TestResolveCgroupPathFindsDockerScopeAndReadsCounters(t *testing.T) {
 	if resolved != path {
 		t.Fatalf("resolved path = %q, want %q", resolved, path)
 	}
-	counters, err := readCgroupCounters(resolved)
+	counters, err := ReadCgroupCounters(resolved)
 	if err != nil {
 		t.Fatalf("read counters: %v", err)
 	}
@@ -103,9 +104,9 @@ func TestReadCgroupCountersWorkingSetMemory(t *testing.T) {
 				writeFile(t, filepath.Join(path, "memory.stat"), *test.memoryStat)
 			}
 
-			counters, err := readCgroupCounters(path)
+			counters, err := ReadCgroupCounters(path)
 			if err != nil {
-				t.Fatalf("readCgroupCounters: %v", err)
+				t.Fatalf("ReadCgroupCounters: %v", err)
 			}
 			if test.want == nil {
 				if counters.MemoryWorkingSet != nil {
@@ -117,6 +118,75 @@ func TestReadCgroupCountersWorkingSetMemory(t *testing.T) {
 				t.Fatalf("working set = %v, want %d", counters.MemoryWorkingSet, *test.want)
 			}
 		})
+	}
+}
+
+func TestReadCgroupCountersFailsWithoutMemory(t *testing.T) {
+	path := t.TempDir()
+	writeFile(t, filepath.Join(path, "cpu.stat"), "usage_usec 1\n")
+	if counters, err := ReadCgroupCounters(path); err == nil {
+		t.Errorf("a missing number was read as %+v", counters)
+	}
+}
+
+// A sample without an answer says nothing about what the workspace used.
+func TestSummarizeLeavesOutSamplesWithoutAnAnswer(t *testing.T) {
+	missed := Sample{T: 1, Unsupported: "no answer"}
+	if got := summarize([]Sample{missed, missed}, time.Second); got.CPUMeanMillis != nil || got.CPUPeakMillis != nil || got.MemoryMeanBytes != nil ||
+		got.MemoryPeakBytes != nil || got.MemoryKernelPeakBytes != nil || got.IOReadBytes != nil || got.IOWriteBytes != nil || got.OOMCount != nil {
+		t.Errorf("nothing was measured: %+v", got)
+	}
+	first := Sample{T: 2, MemoryBytes: 100}
+	got := summarize([]Sample{missed, first, {T: 3, IntervalMillis: 1000, CPUMillis: 50, MemoryBytes: 300, IOReadBytes: 7}, missed}, time.Second)
+	if got.CPUMeanMillis == nil || *got.CPUMeanMillis != 50 || *got.MemoryMeanBytes != 200 || *got.MemoryPeakBytes != 300 || *got.IOReadBytes != 7 {
+		t.Errorf("%+v", got)
+	}
+	// One sample alone knows the memory, but no processor time yet.
+	if got := summarize([]Sample{first}, time.Second); got.CPUMeanMillis != nil || got.MemoryMeanBytes == nil {
+		t.Errorf("one sample: %+v", got)
+	}
+}
+
+// Every chunk says for itself whether it was measured, and whether the disk could be.
+func TestAChunkDescribesItsOwnSamples(t *testing.T) {
+	now := time.Unix(100, 0)
+	var failure error
+	noDisk := false
+	collector := New(Config{ControlPlaneURL: "http://127.0.0.1:9", ProjectID: "p", WorkspaceID: "w", SpoolDir: t.TempDir(),
+		SampleInterval: time.Second, Now: func() time.Time { return now },
+		ReadCounters: func(context.Context) (Counters, error) {
+			return Counters{MemoryCurrent: 9, DiskUnmeasured: noDisk}, failure
+		}})
+	for _, step := range []struct {
+		name                string
+		answers             []error
+		noDisk              bool
+		status, unsupported string
+	}{
+		{"all answered", []error{nil, nil}, false, "complete", ""},
+		{"one missed, then answered again", []error{errors.New("restarting"), nil}, false, "partial", ""},
+		{"the next one is whole", []error{nil}, false, "complete", ""},
+		{"never answered", []error{errors.New("gone"), errors.New("gone")}, false, "partial", "gone"},
+		{"a machine that cannot tell", []error{nil, nil}, true, "complete", ""},
+	} {
+		noDisk = step.noDisk
+		for _, failure = range step.answers {
+			now = now.Add(time.Second)
+			collector.sample(context.Background())
+		}
+		body, _ := collector.buildUploads(false)
+		if body == nil {
+			t.Fatal("expected resource upload")
+		}
+		if body.Completeness["status"] != step.status || body.Completeness["unsupported"] != step.unsupported {
+			t.Errorf("%s: %+v", step.name, body.Completeness)
+		}
+		if told := body.Completeness["diskUnmeasured"] == true; told != step.noDisk {
+			t.Errorf("%s: disk %+v", step.name, body.Completeness)
+		}
+		if hasDisk := body.Summary.IOReadBytes != nil && body.Summary.IOWriteBytes != nil; hasDisk == (step.noDisk || step.unsupported != "") {
+			t.Errorf("%s: disk in the summary: %v", step.name, hasDisk)
+		}
 	}
 }
 
@@ -174,6 +244,45 @@ func TestResolveCgroupPathFindsNestedSystemdScopeWithShortContainerID(t *testing
 	}
 	if resolved != path {
 		t.Fatalf("resolved path = %q, want %q", resolved, path)
+	}
+}
+
+// A user-owned Docker daemon puts container scopes under the user's systemd manager. The bounded
+// walk visits system.slice first, so on a busy host it can stop before user.slice; the direct
+// candidate must still find the scope.
+func TestResolveCgroupPathFindsUserDaemonScopeBehindABusySystemSlice(t *testing.T) {
+	root := t.TempDir()
+	fullID := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	busy := filepath.Join(root, "system.slice")
+	if err := os.MkdirAll(busy, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	for i := 0; i < 5100; i++ {
+		if err := os.WriteFile(filepath.Join(busy, "f"+strconv.Itoa(i)), nil, 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	path := filepath.Join(root, "user.slice", "user-1001.slice", "user@1001.service", "user.slice", "docker-"+fullID+".scope")
+	writeFile(t, filepath.Join(path, "cpu.stat"), "usage_usec 42\n")
+	writeFile(t, filepath.Join(path, "memory.current"), "4096\n")
+
+	for _, id := range []string{fullID, fullID[:12]} {
+		resolved, err := ResolveCgroupPath(context.Background(), root, t.TempDir(), id)
+		if err != nil {
+			t.Fatalf("ResolveCgroupPath(%s): %v", id, err)
+		}
+		if resolved != path {
+			t.Fatalf("resolved path for %s = %q, want %q", id, resolved, path)
+		}
+	}
+}
+
+// Control: an ID that is not hex is never used as a glob pattern.
+func TestUserDaemonCgroupCandidatesIgnoreNonHexIDs(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "user.slice", "user-1.slice", "user@1.service", "user.slice", "docker-abc.scope", "cpu.stat"), "usage_usec 1\n")
+	if got := userDaemonCgroupPathCandidates(root, "*", "*"); len(got) != 0 {
+		t.Fatalf("candidates for a pattern ID = %v, want none", got)
 	}
 }
 
@@ -403,7 +512,7 @@ func BenchmarkReadCgroupCounters(b *testing.B) {
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := readCgroupCounters(path); err != nil {
+		if _, err := ReadCgroupCounters(path); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -426,11 +535,11 @@ func TestConcurrentSpoolRetriesUploadOnce(t *testing.T) {
 				SpoolDir: t.TempDir(), CallbackToken: func() string { return "test-token" }, UploadTimeout: time.Second}
 			collector := New(cfg)
 			collector.samples = []Sample{{T: 1, CPUMillis: 1}}
-			body, ok := collector.buildUpload(true)
-			if !ok {
+			body, _ := collector.buildUploads(true)
+			if body == nil {
 				t.Fatal("final upload missing")
 			}
-			if err := collector.writeSpool(body); err != nil {
+			if err := collector.writeSpool(*body); err != nil {
 				t.Fatal(err)
 			}
 			firstDone := make(chan struct{})

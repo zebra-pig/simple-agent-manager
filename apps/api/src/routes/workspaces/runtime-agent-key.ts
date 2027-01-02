@@ -40,7 +40,9 @@ import {
   persistAgentCredentialAttribution,
   platformProxyAttribution,
 } from './agent-credential-attribution';
+import { assertAgentKeyMatchesSessionAgentType } from './agent-key-session-binding';
 import { callbackJsonWithJit } from './runtime-callback-response';
+import { resolveNamedDispatchAgentKey } from './runtime-named-account';
 function getProxyCapability(agentType: string) {
   const capability = HARNESS_CAPABILITIES.find((entry) => entry.agentType === agentType);
   if (!capability?.proxyRouteSegment || !capability.proxyProviderTag) return null;
@@ -90,6 +92,13 @@ runtimeRoutes.post('/:id/agent-key', jsonValidator(AgentTypeBodySchema), async (
   const db = drizzle(c.env.DATABASE, { schema });
 
   const workspace = await assertWorkspaceCallbackResourceById(c.env, workspaceId, 'agent_key');
+  // Before any credential is read: the key is only for the agent type the session runs.
+  await assertAgentKeyMatchesSessionAgentType(c.env, {
+    workspaceId,
+    userId: workspace.userId,
+    agentType: body.agentType,
+    agentSessionId: body.agentSessionId,
+  });
 
   // OpenCode always uses a user-supplied credential (zen/go/custom). It never
   // routes through the SAM platform proxy, so it always requires a dedicated key.
@@ -102,14 +111,21 @@ runtimeRoutes.post('/:id/agent-key', jsonValidator(AgentTypeBodySchema), async (
     workspaceId,
     agentSessionId: body.agentSessionId,
   });
-  let credentialData = await getDecryptedAgentKey(
-    db,
-    workspace.userId,
-    body.agentType,
+  const namedCredential = await resolveNamedDispatchAgentKey(c.env, db, workspace, {
+    configurationId: profile?.runConfigurationId,
+    agentType: body.agentType,
     encryptionKey,
-    workspace.projectId,
-    profile
-  );
+  });
+  let credentialData =
+    namedCredential ??
+    (await getDecryptedAgentKey(
+      db,
+      workspace.userId,
+      body.agentType,
+      encryptionKey,
+      workspace.projectId,
+      profile
+    ));
   let credentialProviderMode = 'direct';
 
   const persistAttribution = (

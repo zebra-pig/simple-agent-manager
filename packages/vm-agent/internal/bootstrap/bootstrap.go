@@ -119,11 +119,13 @@ type ProvisionState struct {
 	RepoProvider           string
 	CloneURL               string
 	RepositoryHost         string
+	InternalGitURL         string
 	RepositoryPath         string
 	ProjectEnvVars         []ProjectRuntimeEnvVar
 	ProjectFiles           []ProjectRuntimeFile
-	Lightweight            bool   // Skip devcontainer build, use fallback image for faster startup
-	DevcontainerConfigName string // Named devcontainer config (subdirectory under .devcontainer/)
+	Lightweight            bool         // Skip devcontainer build, use fallback image for faster startup
+	DevcontainerConfigName string       // Named devcontainer config (subdirectory under .devcontainer/)
+	DevcontainerCache      *cache.Store // Stored devcontainer images; nil builds without them
 }
 
 // Run redeems bootstrap credentials (if configured), prepares the workspace, and signals ready.
@@ -211,9 +213,8 @@ func Run(ctx context.Context, cfg *config.Config, reporter *bootlog.Reporter) er
 	// bootstrapState (from redeemBootstrapToken) does not carry it. Named
 	// devcontainer configs are only supported via the control-plane POST /workspaces
 	// flow (PrepareWorkspace), which threads state.DevcontainerConfigName directly.
-	// The bootstrap-token path does not support caching (no DevcontainerConfigName,
-	// limited token context). Pass empty cacheRef to disable.
-	usedFallback, err := ensureDevcontainerReady(ctx, cfg, volumeName, credHelperHostPath, "", "")
+	// The bootstrap-token path does not use the devcontainer cache.
+	usedFallback, err := ensureDevcontainerReady(ctx, cfg, volumeName, credHelperHostPath, "", nil, reporter)
 	if err != nil {
 		reporter.Log("devcontainer_up", "failed", "Devcontainer build failed", err.Error())
 		return err
@@ -233,14 +234,12 @@ func Run(ctx context.Context, cfg *config.Config, reporter *bootlog.Reporter) er
 		slog.Debug("Could not find devcontainer for apt config injection (non-fatal)", "error", findErr)
 	}
 
-	// Ensure gh CLI is available (install if missing from custom devcontainers).
-	// Non-fatal: workspace still works without gh, just can't create PRs.
-	reporter.Log("gh_cli", "started", "Checking GitHub CLI availability")
-	if err := ensureGitHubCLI(ctx, cfg); err != nil {
-		reporter.Log("gh_cli", "failed", "GitHub CLI install failed (non-fatal)", err.Error())
-		slog.Warn("GitHub CLI install failed (non-fatal)", "error", err)
-	} else {
-		reporter.Log("gh_cli", "completed", "GitHub CLI available")
+	// The GitHub CLI is installed after setup, in the background (EnsureGitHubCLI, started by
+	// the server's startGitHubCLIInstall), so it never delays the agent starting.
+
+	if err := ensureContainerGitCanUseClone(ctx, cfg, state); err != nil {
+		reporter.Log("git_clone", "failed", "Repository clone failed", err.Error())
+		return err
 	}
 
 	reporter.Log("git_creds", "started", "Configuring git credentials")
@@ -258,7 +257,7 @@ func Run(ctx context.Context, cfg *config.Config, reporter *bootlog.Reporter) er
 	reporter.Log("git_identity", "completed", "Git identity configured")
 
 	reporter.Log("sam_env", "started", "Configuring SAM environment")
-	if err := ensureSAMEnvironment(ctx, cfg, state.GitHubToken); err != nil {
+	if err := ensureSAMEnvironment(ctx, cfg); err != nil {
 		reporter.Log("sam_env", "failed", "SAM environment setup failed", err.Error())
 		slog.Warn("SAM environment setup failed (non-fatal)", "error", err)
 	} else {
@@ -317,6 +316,7 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 	cfg.RepoProvider = strings.TrimSpace(state.RepoProvider)
 	cfg.CloneURL = strings.TrimSpace(state.CloneURL)
 	cfg.RepositoryHost = strings.TrimSpace(state.RepositoryHost)
+	cfg.InternalGitURL = strings.TrimSpace(state.InternalGitURL)
 	cfg.RepositoryPath = strings.TrimSpace(state.RepositoryPath)
 
 	// Create a named Docker volume for container-mode workspaces.
@@ -340,7 +340,12 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 	reporter.Log("git_clone", "completed", "Repository cloned")
 
 	repoHasDevcontainerConfig := hasDevcontainerConfig(cfg.WorkspaceDir)
-	effectiveWorkspaceProfile := ""
+	// Reported on /ready every time, "full" included: the control plane counts a
+	// later restart of this workspace as a queued build from this value, and the
+	// agent's build-slot gate reads the same on-disk fact
+	// (ClonedRepositoryHasNoDevcontainerConfig). Omitting "full" would leave an
+	// earlier "lightweight" in place after the repository gains a config.
+	effectiveWorkspaceProfile := "full"
 	if state.Lightweight || (state.DevcontainerConfigName == "" && !repoHasDevcontainerConfig) {
 		effectiveWorkspaceProfile = "lightweight"
 	}
@@ -361,19 +366,9 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 		}()
 	}
 
-	// Resolve devcontainer cache ref (best-effort, only for non-lightweight workspaces).
-	cacheRef := ""
-	if cfg.DevcontainerCacheEnabled && !state.Lightweight && repoHasDevcontainerConfig {
-		reporter.Log("devcontainer_cache", "started", "Preparing devcontainer cache")
-		var cacheErr error
-		cacheRef, cacheErr = prepareDevcontainerCache(ctx, cfg, bootstrap.GitHubToken, state.DevcontainerConfigName)
-		if cacheErr != nil {
-			reporter.Log("devcontainer_cache", "failed", "Devcontainer cache preparation failed")
-			slog.Warn("Cache registry login failed (caching disabled for this build)", "registry", cfg.DevcontainerCacheRegistry, "error", cacheErr)
-			cacheRef = ""
-		} else {
-			reporter.Log("devcontainer_cache", "completed", "Devcontainer cache prepared")
-		}
+	var cacheBuild *cache.Build
+	if !state.Lightweight && repoHasDevcontainerConfig {
+		cacheBuild = restoreDevcontainerCache(ctx, cfg, state, reporter)
 	}
 
 	var usedFallback bool
@@ -393,7 +388,7 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 	} else {
 		reporter.Log("devcontainer_up", "started", "Building devcontainer")
 		var devErr error
-		usedFallback, devErr = ensureDevcontainerReady(ctx, cfg, volumeName, credHelperHostPath, state.DevcontainerConfigName, cacheRef)
+		usedFallback, devErr = ensureDevcontainerReady(ctx, cfg, volumeName, credHelperHostPath, state.DevcontainerConfigName, cacheBuild, reporter)
 		if devErr != nil {
 			reporter.Log("devcontainer_up", "failed", "Devcontainer build failed", devErr.Error())
 			return false, devErr
@@ -421,13 +416,12 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 		slog.Debug("Could not find devcontainer for apt config injection (non-fatal)", "error", findErr)
 	}
 
-	// Ensure gh CLI is available (install if missing from custom devcontainers).
-	reporter.Log("gh_cli", "started", "Checking GitHub CLI availability")
-	if err := ensureGitHubCLI(ctx, cfg); err != nil {
-		reporter.Log("gh_cli", "failed", "GitHub CLI install failed (non-fatal)", err.Error())
-		slog.Warn("GitHub CLI install failed (non-fatal)", "error", err)
-	} else {
-		reporter.Log("gh_cli", "completed", "GitHub CLI available")
+	// The GitHub CLI is installed after setup, in the background (EnsureGitHubCLI, started by
+	// the server's startGitHubCLIInstall), so it never delays the agent starting.
+
+	if err := ensureContainerGitCanUseClone(ctx, cfg, bootstrap); err != nil {
+		reporter.Log("git_clone", "failed", "Repository clone failed", err.Error())
+		return recoveryMode, err
 	}
 
 	reporter.Log("git_creds", "started", "Configuring git credentials")
@@ -445,7 +439,7 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 	reporter.Log("git_identity", "completed", "Git identity configured")
 
 	reporter.Log("sam_env", "started", "Configuring SAM environment")
-	if err := ensureSAMEnvironment(ctx, cfg, bootstrap.GitHubToken); err != nil {
+	if err := ensureSAMEnvironment(ctx, cfg); err != nil {
 		reporter.Log("sam_env", "failed", "SAM environment setup failed", err.Error())
 		slog.Warn("SAM environment setup failed (non-fatal)", "error", err)
 	} else {
@@ -475,34 +469,6 @@ func PrepareWorkspace(ctx context.Context, cfg *config.Config, state ProvisionSt
 	reporter.Log("workspace_ready", "completed", "Workspace is ready")
 
 	return recoveryMode, nil
-}
-
-func prepareDevcontainerCache(ctx context.Context, cfg *config.Config, githubToken, devcontainerConfigName string) (string, error) {
-	if cfg.DevcontainerCacheRef != "" {
-		if cfg.DevcontainerCachePassword == "" {
-			return "", fmt.Errorf("cache password is required when DEVCONTAINER_CACHE_REF is set")
-		}
-		if err := cache.DockerLogin(ctx, cfg.DevcontainerCacheRegistry, cfg.DevcontainerCacheUsername, cfg.DevcontainerCachePassword); err != nil {
-			return "", err
-		}
-		return cfg.DevcontainerCacheRef, nil
-	}
-
-	githubToken = strings.TrimSpace(githubToken)
-	if githubToken == "" {
-		return "", nil
-	}
-	owner, repo, ok := cache.ParseGitHubRepo(cfg.Repository)
-	if !ok {
-		slog.Info("Devcontainer caching disabled: not a GitHub repository", "repository", cfg.Repository)
-		return "", nil
-	}
-
-	cacheRef := cache.CacheRef(cfg.DevcontainerCacheRegistry, owner, repo, devcontainerConfigName)
-	if err := cache.DockerLogin(ctx, cfg.DevcontainerCacheRegistry, "x-access-token", githubToken); err != nil {
-		return "", err
-	}
-	return cacheRef, nil
 }
 
 // ensureVolumeReady creates a Docker named volume for the workspace if it doesn't
@@ -563,8 +529,21 @@ func hasBuildErrorMarker(cfg *config.Config) (bool, error) {
 
 func writeBuildErrorToHost(workspaceDir string, output []byte) error {
 	errorLogPath := buildErrorLogPath(workspaceDir)
-	if err := os.WriteFile(errorLogPath, output, 0o644); err != nil {
+	// The clone decides what is at this path, so replace whatever is there with a new file
+	// rather than writing through it.
+	if err := os.Remove(errorLogPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to replace devcontainer build error log at %s: %w", errorLogPath, err)
+	}
+	f, err := os.OpenFile(errorLogPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
 		return fmt.Errorf("failed to write devcontainer build error log to %s: %w", errorLogPath, err)
+	}
+	_, writeErr := f.Write(output)
+	if closeErr := f.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		return fmt.Errorf("failed to write devcontainer build error log to %s: %w", errorLogPath, writeErr)
 	}
 	return nil
 }
@@ -826,11 +805,17 @@ func ensureRepositoryReady(ctx context.Context, cfg *config.Config, state *boots
 	// Always clone to the host filesystem. The devcontainer CLI needs the project
 	// on the host to discover .devcontainer/ configs and resolve Dockerfile paths.
 	gitDir := filepath.Join(cfg.WorkspaceDir, ".git")
-	if _, err := os.Stat(gitDir); err == nil {
+	unfinished := unfinishedCloneFile(cfg.WorkspaceDir)
+	_, gitErr := os.Stat(gitDir)
+	_, unfinishedErr := os.Lstat(unfinished)
+	if gitErr == nil && os.IsNotExist(unfinishedErr) {
 		slog.Info("Repository already present, skipping clone", "workspaceDir", cfg.WorkspaceDir)
 	} else {
 		if err := os.MkdirAll(filepath.Dir(cfg.WorkspaceDir), 0o755); err != nil {
 			return fmt.Errorf("failed to create workspace parent directory: %w", err)
+		}
+		if err := os.WriteFile(unfinished, nil, 0o600); err != nil {
+			return fmt.Errorf("failed to note that the clone has begun: %w", err)
 		}
 
 		if err := clearWorkspaceDirForClone(cfg.WorkspaceDir); err != nil {
@@ -838,25 +823,18 @@ func ensureRepositoryReady(ctx context.Context, cfg *config.Config, state *boots
 		}
 
 		slog.Info("Cloning repository", "repository", cfg.Repository, "branch", cloneBranch, "checkoutBranch", branch, "workspaceDir", cfg.WorkspaceDir)
-		// Never add --single-branch: a single-branch clone has no
-		// refs/remotes/origin/HEAD, which session snapshots use to leave
-		// default-branch history out of the WIP bundle
-		// (internal/server/session_snapshot_bundle.go).
-		cmd := exec.CommandContext(ctx, gitBinaryPath, "clone", "--branch", cloneBranch, cloneURL, cfg.WorkspaceDir)
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("git clone failed: %w: %s", err, redactSecret(strings.TrimSpace(string(output)), cloneToken))
-		}
-
-		// Persist origin without embedded credentials.
-		cmd = exec.CommandContext(ctx, gitBinaryPath, "-C", cfg.WorkspaceDir, "remote", "set-url", "origin", repoURL)
-		output, err = cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("failed to sanitize repository origin URL: %w: %s", err, strings.TrimSpace(string(output)))
-		}
-
-		if err := createCheckoutBranch(ctx, cfg.WorkspaceDir, cloneBranch, branch); err != nil {
+		if err := cloneWorkspaceRepository(ctx, cfg, repoURL, cloneURL, cloneToken, cloneBranch, branch); err != nil {
+			// A filtered clone downloads file contents in a second request, so a
+			// dropped connection can leave .git without its files. The check above
+			// would take that for a finished clone on the next attempt.
+			if clearErr := clearWorkspaceDirForClone(cfg.WorkspaceDir); clearErr != nil {
+				slog.Warn("Failed to clear workspace directory after clone failure", "workspaceDir", cfg.WorkspaceDir, "error", clearErr)
+			}
 			return err
+		}
+		// Left behind, it would have the next start clone over the work done until then.
+		if err := os.Remove(unfinished); err != nil {
+			return fmt.Errorf("failed to note that the clone has finished: %w", err)
 		}
 
 		// Initialize same-org GitHub submodules using the multi-repo scoped token.
@@ -864,6 +842,8 @@ func ensureRepositoryReady(ctx context.Context, cfg *config.Config, state *boots
 		// selection, so failures here must not block the primary clone.
 		initSubmodules(ctx, cfg.WorkspaceDir, cloneToken)
 	}
+
+	gitrepo.ConfigureInternalRemote(ctx, cfg.WorkspaceDir, cfg.InternalGitURL)
 
 	// When using a Docker volume, populate it from the host clone. The host clone
 	// stays for devcontainer CLI config discovery; the volume copy is what the
@@ -956,10 +936,10 @@ func ensureDevcontainerFallback(ctx context.Context, cfg *config.Config, volumeN
 // host/container permission mismatches because the container user owns everything
 // inside the volume.
 //
-// cacheRef is an optional container image reference for cache-from. When non-empty,
-// it is injected into override configs as a cacheFrom source and the built image
-// is pushed to this ref asynchronously after a successful build.
-func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName, credHelperHostPath, devcontainerConfigName, cacheRef string) (bool, error) {
+// cacheBuild is the devcontainer cache for this build, or nil. Its image feeds the
+// build, and the built image is stored in the background after a successful build.
+func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName, credHelperHostPath, devcontainerConfigName string, cacheBuild *cache.Build, reporter *bootlog.Reporter) (bool, error) {
+	defer cacheBuild.Release()
 	if _, err := findDevcontainerID(ctx, cfg); err == nil {
 		slog.Info("Devcontainer already running", "labelKey", cfg.ContainerLabelKey, "labelValue", cfg.ContainerLabelValue)
 		ensureContainerUserResolved(ctx, cfg, devcontainerConfigName)
@@ -988,23 +968,6 @@ func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName
 
 	slog.Info("Starting devcontainer for workspace", "workspaceDir", cfg.WorkspaceDir)
 
-	// Best-effort cache pull: try to pull the cached image so Docker can use
-	// its layers during the build. Failures are non-fatal.
-	cacheImagePulled := false
-	if cacheRef != "" {
-		if pullErr := cache.PullCacheImage(ctx, cacheRef); pullErr != nil {
-			slog.Info("No cache image available (building from scratch)", "ref", cacheRef, "reason", pullErr)
-		} else {
-			slog.Info("Cache hit: pulled devcontainer cache image", "ref", cacheRef)
-			cacheImagePulled = true
-		}
-	}
-	// Only inject cacheFrom if we actually pulled the image.
-	effectiveCacheRef := ""
-	if cacheImagePulled {
-		effectiveCacheRef = cacheRef
-	}
-
 	hasConfig := hasDevcontainerConfig(cfg.WorkspaceDir)
 	usedFallback := false
 
@@ -1015,9 +978,10 @@ func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName
 		// merged config so required fields (image/dockerFile/dockerComposeFile)
 		// remain intact.
 		var overridePath string
+		var runsInitializeCommand bool
 		if volumeName != "" {
 			var mountErr error
-			overridePath, mountErr = writeMountOverrideConfig(ctx, cfg, volumeName, credHelperHostPath, devcontainerConfigName, effectiveCacheRef)
+			overridePath, runsInitializeCommand, mountErr = writeMountOverrideConfig(ctx, cfg, volumeName, credHelperHostPath, devcontainerConfigName)
 			if mountErr != nil {
 				slog.Warn("Failed to prepare repo mount override config, falling back to default image", "error", mountErr)
 				fallbackOutput := []byte(fmt.Sprintf("failed to prepare repo devcontainer mount override: %v\n", mountErr))
@@ -1031,7 +995,13 @@ func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName
 		} else if credHelperHostPath != "" {
 			// Repo has config but no volume — use a credential-only override.
 			var credErr error
-			overridePath, credErr = writeCredentialOverrideConfig(credHelperHostPath, effectiveCacheRef)
+			overridePath, credErr = writeCredentialOverrideConfig(credHelperHostPath)
+			if credErr == nil {
+				if credErr = grantToDevcontainerUser(cfg, overridePath); credErr != nil {
+					os.Remove(overridePath)
+					overridePath = ""
+				}
+			}
 			if credErr != nil {
 				slog.Warn("Failed to write credential override config", "error", credErr)
 				// Non-fatal: continue without pre-mounted credential helper.
@@ -1039,32 +1009,30 @@ func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName
 			if overridePath != "" {
 				defer os.Remove(overridePath)
 			}
-		} else if effectiveCacheRef != "" {
-			// No volume, no credential helper, but we have a cache ref —
-			// write a cache-only override config.
-			var cacheErr error
-			overridePath, cacheErr = writeCacheOnlyOverrideConfig(effectiveCacheRef)
-			if cacheErr != nil {
-				slog.Warn("Failed to write cache override config", "error", cacheErr)
-			}
-			if overridePath != "" {
-				defer os.Remove(overridePath)
-			}
 		}
 
 		if !usedFallback {
+			if runsInitializeCommand && cfg.Docker.Rootless() {
+				slog.Info("Repository initializeCommand runs as the Docker user", "workspaceID", cfg.WorkspaceID, "user", cfg.Docker.RootlessUser)
+				reporter.Log("devcontainer_cli_user", "completed", devcontainerUserNotice)
+			}
 			args := devcontainerUpArgs(cfg, overridePath, devcontainerConfigName)
+			args = append(args, devcontainerLockfileArgs(cfg, repoDevcontainerLockfilePath(cfg.WorkspaceDir, devcontainerConfigName))...)
 			if cfg.AdditionalFeatures != "" {
 				slog.Info("Repo has its own devcontainer config, skipping additional-features injection")
 			}
 
-			buildCtx, buildCancel := devcontainerBuildContext(ctx, cfg)
-			cmd := exec.CommandContext(buildCtx, "devcontainer", args...)
-			output, err := cmd.CombinedOutput()
-			buildCancel() // Release timer immediately; fallback uses parent ctx.
+			output, timedOut, err := runRepoDevcontainerUp(ctx, cfg, args, cacheBuild)
+			if err != nil && runsInitializeCommand && cfg.Docker.Rootless() {
+				// The build error is what the recovery workspace shows, so a write the
+				// initializeCommand was refused is explained where the person looks.
+				output = append([]byte(devcontainerUserNotice+"\n\n"), output...)
+				// And if the default image fails too, the workspace's error says it as well.
+				err = fmt.Errorf("%s: %w", devcontainerUserNotice, err)
+			}
 			if err != nil {
 				// Repo config failed — log the error and fall back to default image.
-				slog.Warn("Devcontainer build failed with repo config, falling back to default image", "error", err, "output", strings.TrimSpace(string(output)), "timedOut", buildCtx.Err() == context.DeadlineExceeded)
+				slog.Warn("Devcontainer build failed with repo config, falling back to default image", "error", err, "output", strings.TrimSpace(string(output)), "timedOut", timedOut)
 				var fallbackErr error
 				usedFallback, fallbackErr = fallbackToDefaultDevcontainer(ctx, cfg, volumeName, credHelperHostPath, err, output)
 				if fallbackErr != nil {
@@ -1089,22 +1057,9 @@ func ensureDevcontainerReady(ctx context.Context, cfg *config.Config, volumeName
 		clearBuildErrorArtifacts(ctx, cfg, volumeName)
 	}
 
-	// Best-effort async cache push: tag and push the built image in the background.
-	// Only push when the build succeeded with the repo's own config (not fallback).
-	if cacheRef != "" && !usedFallback && hasConfig {
-		labelKey := cfg.ContainerLabelKey
-		labelValue := cfg.ContainerLabelValue
-		cachePushTimeout := cfg.DevcontainerCachePushTimeout
-		if cachePushTimeout <= 0 {
-			cachePushTimeout = config.DefaultDevcontainerCachePushTimeout
-		}
-		go func() {
-			pushCtx, pushCancel := context.WithTimeout(context.Background(), cachePushTimeout)
-			defer pushCancel()
-			if pushErr := cache.PushCacheImage(pushCtx, labelKey, labelValue, cacheRef); pushErr != nil {
-				slog.Warn("Cache image push failed (non-fatal)", "ref", cacheRef, "error", pushErr)
-			}
-		}()
+	// Only an image built from the repo's own config belongs in the cache.
+	if !usedFallback && hasConfig {
+		saveDevcontainerCache(cfg, cacheBuild)
 	}
 
 	ensureContainerUserResolved(ctx, cfg, devcontainerConfigName)
@@ -1126,12 +1081,17 @@ func devcontainerBuildContext(parent context.Context, cfg *config.Config) (conte
 	return context.WithCancel(parent)
 }
 
+// aptRetryConfigScript writes the container's apt retry and lock settings. DPkg::Lock::Timeout
+// makes apt-get install wait for the dpkg lock instead of failing at once: the GitHub CLI
+// install runs in the background while the agent, or the user, may already use apt. It does
+// not cover apt-get update's lists lock; SAM's own apt runs share aptlock for that.
+const aptRetryConfigScript = `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nDPkg::Lock::Timeout "120";\n' > /etc/apt/apt.conf.d/80-retries`
+
 // injectAptRetryConfig injects apt retry and timeout configuration into a running container.
 // This makes apt operations resilient to transient network failures regardless of cloud provider.
 // Non-fatal: if injection fails, apt will use default settings (no retries).
 func injectAptRetryConfig(ctx context.Context, containerID string) {
-	retryScript := `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' > /etc/apt/apt.conf.d/80-retries`
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-u", "root", containerID, "sh", "-c", retryScript)
+	cmd := exec.CommandContext(ctx, container.DockerCLIPath(), "exec", "-u", "root", containerID, "sh", "-c", aptRetryConfigScript)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		slog.Warn("Failed to inject apt retry config into container (non-fatal)", "error", err, "output", strings.TrimSpace(string(output)))
@@ -1433,7 +1393,8 @@ const (
 	containerUserSourceExecFallback      = "docker exec id -un fallback"
 )
 
-func runReadConfiguration(ctx context.Context, workspaceDir, devcontainerConfigName string) (*devcontainerReadConfigurationResult, error) {
+func runReadConfiguration(ctx context.Context, cfg *config.Config, devcontainerConfigName string) (*devcontainerReadConfigurationResult, error) {
+	workspaceDir := cfg.WorkspaceDir
 	args := []string{
 		containerUserSourceReadConfiguration,
 		"--workspace-folder", workspaceDir,
@@ -1443,7 +1404,10 @@ func runReadConfiguration(ctx context.Context, workspaceDir, devcontainerConfigN
 		configPath := namedDevcontainerConfigPath(workspaceDir, devcontainerConfigName)
 		args = append(args, "--config", configPath)
 	}
-	cmd := exec.CommandContext(ctx, "devcontainer", args...)
+	cmd, err := devcontainerCLI(ctx, cfg, args...)
+	if err != nil {
+		return nil, err
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("devcontainer read-configuration failed: %w: %s", err, strings.TrimSpace(string(output)))
@@ -1504,7 +1468,7 @@ func extractContainerUserFromMetadataLabel(raw string) string {
 }
 
 func detectContainerUserFromReadConfiguration(ctx context.Context, cfg *config.Config, devcontainerConfigName string) string {
-	readResult, err := runReadConfiguration(ctx, cfg.WorkspaceDir, devcontainerConfigName)
+	readResult, err := runReadConfiguration(ctx, cfg, devcontainerConfigName)
 	if err != nil {
 		slog.Warn("Container user detection: read-configuration unavailable", "error", err)
 		return ""
@@ -1745,22 +1709,21 @@ func statContainerPathOwnership(ctx context.Context, containerID, path string) (
 // writeMountOverrideConfig resolves the repo devcontainer configuration via
 // `devcontainer read-configuration` and writes a full override config that
 // includes workspaceMount/workspaceFolder for named-volume workspaces.
-// When cacheFrom is non-empty, it is injected as a cacheFrom source for the build.
-func writeMountOverrideConfig(ctx context.Context, cfg *config.Config, volumeName, credHelperHostPath, devcontainerConfigName, cacheFrom string) (string, error) {
+func writeMountOverrideConfig(ctx context.Context, cfg *config.Config, volumeName, credHelperHostPath, devcontainerConfigName string) (string, bool, error) {
 	repoDirName := config.DeriveRepoDirName(cfg.Repository)
 	if repoDirName == "" {
 		repoDirName = filepath.Base(cfg.WorkspaceDir)
 	}
 
-	readResult, err := runReadConfiguration(ctx, cfg.WorkspaceDir, devcontainerConfigName)
+	readResult, err := runReadConfiguration(ctx, cfg, devcontainerConfigName)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(readResult.MergedConfiguration) == 0 {
-		return "", errors.New("devcontainer read-configuration returned empty mergedConfiguration")
+		return "", false, errors.New("devcontainer read-configuration returned empty mergedConfiguration")
 	}
 	if !hasMergedRuntimeSource(readResult.MergedConfiguration) {
-		return "", errors.New("devcontainer read-configuration mergedConfiguration missing image/dockerFile/dockerComposeFile")
+		return "", false, errors.New("devcontainer read-configuration mergedConfiguration missing image/dockerFile/dockerComposeFile")
 	}
 
 	normalizeMergedLifecycleCommands(readResult.MergedConfiguration)
@@ -1794,34 +1757,34 @@ func writeMountOverrideConfig(ctx context.Context, cfg *config.Config, volumeNam
 		}
 	}
 
-	// Inject cache-from source if available.
-	if cacheFrom != "" {
-		readResult.MergedConfiguration["cacheFrom"] = []string{cacheFrom}
-	}
-
 	configJSON, err := json.MarshalIndent(readResult.MergedConfiguration, "", "  ")
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal merged mount override config: %w", err)
+		return "", false, fmt.Errorf("failed to marshal merged mount override config: %w", err)
 	}
 	configJSON = append(configJSON, '\n')
 
 	tmpFile, err := os.CreateTemp("", "devcontainer-mount-override-*.json")
 	if err != nil {
-		return "", fmt.Errorf("failed to create mount override config: %w", err)
+		return "", false, fmt.Errorf("failed to create mount override config: %w", err)
 	}
 
 	if _, err := tmpFile.Write(configJSON); err != nil {
 		_ = tmpFile.Close()
 		os.Remove(tmpFile.Name())
-		return "", fmt.Errorf("failed to write mount override config: %w", err)
+		return "", false, fmt.Errorf("failed to write mount override config: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
 		os.Remove(tmpFile.Name())
-		return "", fmt.Errorf("failed to finalize mount override config: %w", err)
+		return "", false, fmt.Errorf("failed to finalize mount override config: %w", err)
 	}
 
-	slog.Info("Wrote mount override config", "path", tmpFile.Name(), "volume", volumeName, "workspaceFolder", "/workspaces/"+repoDirName, "cacheFrom", cacheFrom)
-	return tmpFile.Name(), nil
+	if err := grantToDevcontainerUser(cfg, tmpFile.Name()); err != nil {
+		os.Remove(tmpFile.Name())
+		return "", false, err
+	}
+
+	slog.Info("Wrote mount override config", "path", tmpFile.Name(), "volume", volumeName, "workspaceFolder", "/workspaces/"+repoDirName)
+	return tmpFile.Name(), hasInitializeCommand(readResult.MergedConfiguration), nil
 }
 
 // runDevcontainerWithDefault writes a default devcontainer config and runs devcontainer up
@@ -1834,12 +1797,16 @@ func runDevcontainerWithDefault(ctx context.Context, cfg *config.Config, volumeN
 	slog.Info("Using default devcontainer config", "configPath", configPath, "image", cfg.DefaultDevcontainerImage)
 
 	args := devcontainerUpArgs(cfg, configPath, "") // fallback uses default config, not named
+	args = append(args, devcontainerLockfileArgs(cfg, "")...)
 	if cfg.AdditionalFeatures != "" {
 		slog.Info("Injecting additional devcontainer features", "features", cfg.AdditionalFeatures)
 		args = append(args, "--additional-features", cfg.AdditionalFeatures)
 	}
 
-	cmd := exec.CommandContext(ctx, "devcontainer", args...)
+	cmd, err := devcontainerCLI(ctx, cfg, args...)
+	if err != nil {
+		return false, err
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("devcontainer up failed: %w: %s", err, strings.TrimSpace(string(output)))
@@ -1859,7 +1826,11 @@ func runLightweightDevcontainerWithDefault(ctx context.Context, cfg *config.Conf
 	slog.Info("Using lightweight default devcontainer config", "configPath", configPath, "image", cfg.DefaultDevcontainerImage)
 
 	args := devcontainerUpArgs(cfg, configPath, "")
-	cmd := exec.CommandContext(ctx, "devcontainer", args...)
+	args = append(args, devcontainerLockfileArgs(cfg, "")...)
+	cmd, err := devcontainerCLI(ctx, cfg, args...)
+	if err != nil {
+		return false, err
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("devcontainer up failed: %w: %s", err, strings.TrimSpace(string(output)))
@@ -1892,8 +1863,8 @@ func removeStaleContainers(ctx context.Context, cfg *config.Config) {
 	}
 }
 
-// writeDefaultDevcontainerConfig writes a default devcontainer.json to the configured
-// path (DefaultDevcontainerConfigPath) and returns the path. The config uses the image
+// writeDefaultDevcontainerConfig writes a default devcontainer.json to the
+// workspace's own path (defaultDevcontainerConfigPathFor) and returns the path. The config uses the image
 // specified by DefaultDevcontainerImage. This is only used when a repo has no devcontainer
 // config of its own.
 //
@@ -1908,10 +1879,7 @@ func writeDefaultDevcontainerConfig(cfg *config.Config, volumeName, credHelperHo
 }
 
 func writeDefaultDevcontainerConfigForMode(cfg *config.Config, volumeName, credHelperHostPath string, includeDefaultFeatures bool) (string, error) {
-	configPath := cfg.DefaultDevcontainerConfigPath
-	if configPath == "" {
-		configPath = config.DefaultDevcontainerConfigPath
-	}
+	configPath := defaultDevcontainerConfigPathFor(cfg)
 
 	// Create parent directory if needed
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -2040,65 +2008,17 @@ func waitForCommand(ctx context.Context, name string) error {
 	}
 }
 
-// ensureGitHubCLI checks whether the gh CLI is available inside the devcontainer.
-// If it isn't (common for repos with custom devcontainer configs that don't include
-// the github-cli feature), it installs gh via the official install script.
-// This is non-fatal — if installation fails the workspace still works, just without gh.
-func ensureGitHubCLI(ctx context.Context, cfg *config.Config) error {
-	if cfg.Repository == "" {
-		return nil
+// containerRepositoryGit runs git in the workspace repository with the container's own git.
+func containerRepositoryGit(ctx context.Context, cfg *config.Config, containerID string) func(...string) (string, error) {
+	return func(args ...string) (string, error) {
+		cmd := []string{"exec"}
+		if cfg.ContainerUser != "" {
+			cmd = append(cmd, "--user", cfg.ContainerUser)
+		}
+		cmd = append(cmd, "--workdir", cfg.ContainerWorkDir, containerID, "git")
+		out, err := exec.CommandContext(ctx, dockerBinaryPath, append(cmd, args...)...).Output()
+		return string(out), err
 	}
-	if !gitrepo.IsGitHubRepo(cfg.Repository) {
-		return nil
-	}
-
-	containerID, err := findDevcontainerID(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("failed to locate devcontainer for gh CLI check: %w", err)
-	}
-
-	// Check if gh is already available
-	checkCmd := exec.CommandContext(ctx, "docker", "exec", containerID, "which", "gh")
-	if err := checkCmd.Run(); err == nil {
-		slog.Info("gh CLI already available in devcontainer", "containerID", containerID)
-		return nil
-	}
-
-	slog.Info("gh CLI not found in devcontainer, installing", "containerID", containerID)
-
-	// Install gh using the official method: add the apt repo and install.
-	// This works on Debian/Ubuntu-based images (the vast majority of devcontainers).
-	// For Alpine or other distros, we fall back to a direct binary download.
-	installScript := `set -e
-cleanup_github_cli_apt() {
-  rm -f /etc/apt/sources.list.d/github-cli.list /etc/apt/keyrings/githubcli-archive-keyring.gpg
-}
-trap 'status=$?; if [ "$status" -ne 0 ]; then cleanup_github_cli_apt; fi; exit "$status"' EXIT
-# Try apt-based install first (Debian/Ubuntu)
-if command -v apt-get >/dev/null 2>&1; then
-  cleanup_github_cli_apt
-  (type -p wget >/dev/null || (apt-get update && apt-get install -y wget)) && \
-  mkdir -p -m 755 /etc/apt/keyrings && \
-  wget -qO- https://cli.github.com/packages/githubcli-archive-keyring.gpg | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null && \
-  chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg && \
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | tee /etc/apt/sources.list.d/github-cli.list > /dev/null && \
-  apt-get update && apt-get install -y gh
-# Try apk (Alpine)
-elif command -v apk >/dev/null 2>&1; then
-  apk add --no-cache github-cli
-else
-  echo "Unsupported package manager, skipping gh CLI install" >&2
-  exit 0
-fi
-`
-	installCmd := exec.CommandContext(ctx, "docker", "exec", "-u", "root", containerID, "sh", "-c", installScript)
-	output, err := installCmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to install gh CLI in devcontainer: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-
-	slog.Info("gh CLI installed in devcontainer", "containerID", containerID)
-	return nil
 }
 
 func ensureGitCredentialHelper(ctx context.Context, cfg *config.Config) error {
@@ -2116,6 +2036,10 @@ func ensureGitCredentialHelper(ctx context.Context, cfg *config.Config) error {
 	containerID, err := findDevcontainerID(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("failed to locate devcontainer for credential helper setup: %w", err)
+	}
+
+	if cfg.InternalGitURL != "" && cfg.ContainerWorkDir != "" {
+		gitrepo.ConfigureInternalRemoteWith(cfg.InternalGitURL, containerRepositoryGit(ctx, cfg, containerID))
 	}
 
 	// The host helper is the canonical carrier of the workspace's exchange
@@ -2136,17 +2060,11 @@ func ensureGitCredentialHelper(ctx context.Context, cfg *config.Config) error {
 	installPath := credentialHelperContainerPath
 	if inContainerHelperAccepted(ctx, cfg, containerID, installPath) {
 		slog.Info("Git credential helper already present with a current exchange bearer, skipping post-build copy", "containerID", containerID)
-		// Still configure git to use the helper (belt-and-suspenders with containerEnv)
-		// and install the gh wrapper.
+		// Still configure git to use the helper (belt-and-suspenders with containerEnv).
 		if err := configureGitCredentialHelper(ctx, containerID, installPath); err != nil {
 			return err
 		}
 		slog.Info("Configured git credential helper in devcontainer", "containerID", containerID)
-		if gitrepo.IsGitHubRepo(cfg.Repository) {
-			if err := installGhWrapper(ctx, cfg, containerID); err != nil {
-				slog.Warn("gh wrapper install failed (non-fatal)", "error", err)
-			}
-		}
 		return nil
 	}
 
@@ -2186,18 +2104,6 @@ func ensureGitCredentialHelper(ctx context.Context, cfg *config.Config) error {
 	}
 
 	slog.Info("Configured git credential helper in devcontainer", "containerID", containerID)
-
-	// Install gh wrapper script that refreshes GH_TOKEN before every gh invocation.
-	// This ensures gh CLI works even for sessions longer than 1 hour when the
-	// initial GH_TOKEN has expired. The wrapper fetches a fresh token from the
-	// git credential helper (which calls back to the VM agent for a new token).
-	if gitrepo.IsGitHubRepo(cfg.Repository) {
-		if err := installGhWrapper(ctx, cfg, containerID); err != nil {
-			// Non-fatal: git clone/fetch still use the credential helper. Direct gh
-			// invocations may lack GH_TOKEN until shell startup fallback runs.
-			slog.Warn("gh wrapper install failed (non-fatal)", "error", err)
-		}
-	}
 	return nil
 }
 
@@ -2225,59 +2131,6 @@ func inContainerHelperAccepted(ctx context.Context, cfg *config.Config, containe
 	slog.Warn("Git credential helper in devcontainer has no current exchange bearer; reinstalling",
 		"workspaceID", cfg.WorkspaceID, "containerID", containerID)
 	return false
-}
-
-// installGhWrapper moves the real gh binary to gh.real and installs a wrapper
-// script that refreshes GH_TOKEN via git credential fill before every invocation.
-func installGhWrapper(ctx context.Context, cfg *config.Config, containerID string) error {
-	// Find where gh is installed
-	whichCmd := exec.CommandContext(ctx, "docker", "exec", containerID, "which", "gh")
-	whichOutput, err := whichCmd.Output()
-	if err != nil {
-		return fmt.Errorf("gh not found in container: %w", err)
-	}
-	ghPath := strings.TrimSpace(string(whichOutput))
-	if ghPath == "" {
-		return fmt.Errorf("gh path is empty")
-	}
-	ghRealPath := ghPath + ".real"
-
-	// Check if wrapper is already installed (gh.real exists)
-	checkCmd := exec.CommandContext(ctx, "docker", "exec", containerID, "test", "-f", ghRealPath)
-	if checkCmd.Run() == nil {
-		slog.Info("gh wrapper already installed", "containerID", containerID)
-		return nil
-	}
-
-	// Move real gh to gh.real
-	moveCmd := exec.CommandContext(ctx, "docker", "exec", "-u", "root", containerID, "mv", ghPath, ghRealPath)
-	if output, err := moveCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to move gh to gh.real: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-
-	// Write wrapper script
-	wrapperScript := fmt.Sprintf(`#!/bin/sh
-# gh wrapper — refreshes GH_TOKEN from git credential helper before each invocation.
-# This ensures gh CLI works for sessions longer than 1 hour.
-_token=$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill 2>/dev/null | sed -n 's/^password=//p')
-if [ -n "$_token" ]; then
-  export GH_TOKEN="$_token"
-fi
-exec "%s" "$@"
-`, ghRealPath)
-
-	writeCmd := exec.CommandContext(ctx, "docker", "exec", "-u", "root", "-i", containerID, "sh", "-c",
-		fmt.Sprintf("cat > %s && chmod 0755 %s", ghPath, ghPath))
-	writeCmd.Stdin = strings.NewReader(wrapperScript)
-	if output, err := writeCmd.CombinedOutput(); err != nil {
-		// Restore original gh on failure
-		restoreCmd := exec.CommandContext(ctx, "docker", "exec", "-u", "root", containerID, "mv", ghRealPath, ghPath)
-		_ = restoreCmd.Run()
-		return fmt.Errorf("failed to write gh wrapper script: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-
-	slog.Info("gh wrapper installed", "containerID", containerID, "ghPath", ghPath, "ghRealPath", ghRealPath)
-	return nil
 }
 
 func renderGitCredentialHelperScript(cfg *config.Config, exchangeToken string) (string, error) {
@@ -2316,7 +2169,7 @@ func renderGitCredentialHelperScript(cfg *config.Config, exchangeToken string) (
 	// Hosted Artifacts authority checks have one owner: the authenticated local
 	// exchange validates both the workspace binding and the resolved credential.
 	// Forward the raw host rather than duplicating Go's port parser in POSIX sh.
-	delegateHostedArtifacts := isBoundHostedArtifactsHost(cfg, cfg.RepositoryHost)
+	delegateHostedArtifacts := isBoundHostedArtifactsHost(cfg, cfg.RepositoryHost) || cfg.InternalGitURL != ""
 
 	// When TLS is enabled on the VM agent, the credential helper must use https://
 	// with -k (skip cert verification) because the TLS cert is issued for the
@@ -2658,21 +2511,14 @@ func credentialHelperContainerEnv() map[string]string {
 // writeCredentialOverrideConfig writes a minimal devcontainer override config that
 // only adds the credential helper bind mount and containerEnv. This is used when
 // the repo has its own devcontainer config but no volume mount override is needed.
-// When cacheFrom is non-empty, it is included as a cacheFrom source.
-func writeCredentialOverrideConfig(credHelperHostPath, cacheFrom string) (string, error) {
-	if credHelperHostPath == "" && cacheFrom == "" {
+func writeCredentialOverrideConfig(credHelperHostPath string) (string, error) {
+	if credHelperHostPath == "" {
 		return "", nil
 	}
 
-	overrideCfg := map[string]interface{}{}
-
-	if credHelperHostPath != "" {
-		overrideCfg["mounts"] = []string{credentialHelperMountEntry(credHelperHostPath)}
-		overrideCfg["containerEnv"] = credentialHelperContainerEnv()
-	}
-
-	if cacheFrom != "" {
-		overrideCfg["cacheFrom"] = []string{cacheFrom}
+	overrideCfg := map[string]interface{}{
+		"mounts":       []string{credentialHelperMountEntry(credHelperHostPath)},
+		"containerEnv": credentialHelperContainerEnv(),
 	}
 
 	configJSON, err := json.MarshalIndent(overrideCfg, "", "  ")
@@ -2696,39 +2542,7 @@ func writeCredentialOverrideConfig(credHelperHostPath, cacheFrom string) (string
 		return "", fmt.Errorf("failed to finalize credential override config: %w", err)
 	}
 
-	slog.Info("Wrote credential override config", "path", tmpFile.Name(), "cacheFrom", cacheFrom)
-	return tmpFile.Name(), nil
-}
-
-// writeCacheOnlyOverrideConfig writes a minimal devcontainer override config that
-// only includes a cacheFrom source. Used when no volume or credential override is needed.
-func writeCacheOnlyOverrideConfig(cacheFrom string) (string, error) {
-	overrideCfg := map[string]interface{}{
-		"cacheFrom": []string{cacheFrom},
-	}
-
-	configJSON, err := json.MarshalIndent(overrideCfg, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal cache override config: %w", err)
-	}
-	configJSON = append(configJSON, '\n')
-
-	tmpFile, err := os.CreateTemp("", "devcontainer-cache-override-*.json")
-	if err != nil {
-		return "", fmt.Errorf("failed to create cache override config: %w", err)
-	}
-
-	if _, err := tmpFile.Write(configJSON); err != nil {
-		_ = tmpFile.Close()
-		os.Remove(tmpFile.Name())
-		return "", fmt.Errorf("failed to write cache override config: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		os.Remove(tmpFile.Name())
-		return "", fmt.Errorf("failed to finalize cache override config: %w", err)
-	}
-
-	slog.Info("Wrote cache-only override config", "path", tmpFile.Name(), "cacheFrom", cacheFrom)
+	slog.Info("Wrote credential override config", "path", tmpFile.Name())
 	return tmpFile.Name(), nil
 }
 
@@ -2979,6 +2793,12 @@ func resolveGitIdentity(state *bootstrapState) (name string, email string, ok bo
 	return "workspace-user", email, true
 }
 
+// GitIdentity is the author that commits of a person's workspace carry, for a workspace that has no
+// devcontainer. ok is false when nothing is known about them.
+func GitIdentity(userName, userEmail, githubID string) (name, email string, ok bool) {
+	return resolveGitIdentity(&bootstrapState{GitUserName: userName, GitUserEmail: userEmail, GitHubID: githubID})
+}
+
 func ensureGitIdentity(ctx context.Context, cfg *config.Config, state *bootstrapState) error {
 	gitUserName, gitUserEmail, ok := resolveGitIdentity(state)
 	if !ok {
@@ -3007,11 +2827,12 @@ func ensureGitIdentity(ctx context.Context, cfg *config.Config, state *bootstrap
 	return nil
 }
 
-// buildSAMEnvScript generates a shell script that exports SAM platform metadata
-// as environment variables. Only non-empty values are included.
-// GitHub credentials are intentionally resolved on demand via the credential
-// helper/gh wrapper rather than persisted as static GH_TOKEN exports.
-func buildSAMEnvScript(cfg *config.Config, _ string) string {
+// buildSAMEnvScript generates the SAM platform metadata as `export KEY='value'`
+// lines. Only non-empty values are included. Login shells source it, and
+// ReadContainerEnvFiles parses it for ACP sessions, so it holds nothing but such
+// lines. It never names a GitHub token: git asks the credential helper, and a
+// command that needs a token gets its own through exec_with_secrets.
+func buildSAMEnvScript(cfg *config.Config) string {
 	baseDomain := config.DeriveBaseDomain(cfg.ControlPlaneURL)
 
 	type envEntry struct {
@@ -3041,97 +2862,25 @@ func buildSAMEnvScript(cfg *config.Config, _ string) string {
 			sb.WriteString(fmt.Sprintf("export %s=%s\n", e.key, shellSingleQuote(e.value)))
 		}
 	}
-
-	if gitrepo.IsGitHubRepo(cfg.Repository) {
-		// Dynamic GH_TOKEN fallback: if the static value was empty (e.g. token
-		// wasn't available at provisioning time), fetch a fresh one from the git
-		// credential helper on shell startup. This ensures PTY sessions always
-		// have a working GH_TOKEN for GitHub-backed projects.
-		sb.WriteString("\n# Dynamic GH_TOKEN fallback — fetch from credential helper if not set\n")
-		sb.WriteString("if [ -z \"$GH_TOKEN\" ] && command -v git >/dev/null 2>&1; then\n")
-		sb.WriteString("  _gh_token=$(printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill 2>/dev/null | sed -n 's/^password=//p')\n")
-		sb.WriteString("  if [ -n \"$_gh_token\" ]; then\n")
-		sb.WriteString("    export GH_TOKEN=\"$_gh_token\"\n")
-		sb.WriteString("  fi\n")
-		sb.WriteString("  unset _gh_token\n")
-		sb.WriteString("fi\n")
-	}
-
-	return sb.String()
-}
-
-// buildSAMStaticEnv returns a shell-quoted env file (POSIX single-quoting via
-// shellSingleQuote) for /etc/sam/env. Format: export KEY='value'.
-// Parsed by ReadContainerEnvFiles (parseEnvExportLines) for ACP sessions.
-// GH_TOKEN is excluded so ACP sessions fetch a fresh scoped token at startup.
-func buildSAMStaticEnv(cfg *config.Config, _ string) string {
-	baseDomain := config.DeriveBaseDomain(cfg.ControlPlaneURL)
-
-	type envEntry struct {
-		key, value string
-	}
-	entries := []envEntry{
-		{"SAM_API_URL", strings.TrimRight(cfg.ControlPlaneURL, "/")},
-		{"SAM_BRANCH", cfg.Branch},
-		{"SAM_NODE_ID", cfg.NodeID},
-		{"SAM_PROJECT_ID", cfg.ProjectID},
-		{"SAM_CHAT_SESSION_ID", cfg.ChatSessionID},
-		{"SAM_TASK_ID", cfg.TaskID},
-		{"SAM_REPOSITORY", cfg.Repository},
-		{"SAM_WORKSPACE_ID", cfg.WorkspaceID},
-	}
-	if baseDomain != "" && cfg.WorkspaceID != "" {
-		entries = append(entries, envEntry{"SAM_WORKSPACE_URL", fmt.Sprintf("https://ws-%s.%s", cfg.WorkspaceID, baseDomain)})
-	}
-
-	var sb strings.Builder
-	sb.WriteString("# SAM workspace environment variables (auto-generated)\n")
-	for _, e := range entries {
-		if e.value != "" {
-			// Use single-quoted values to prevent shell expansion of $(), backticks, etc.
-			// Matches the safer pattern used by buildSAMEnvScript. See INJ-VULN-02.
-			sb.WriteString(fmt.Sprintf("export %s=%s\n", e.key, shellSingleQuote(e.value)))
-		}
-	}
 	return sb.String()
 }
 
 // ensureSAMEnvironment injects SAM platform metadata as environment variables into
 // the devcontainer. Variables are written to /etc/profile.d/sam-env.sh (sourced by
 // login/interactive shells) and /etc/sam/env (for non-shell consumers).
-// GitHub tokens are resolved on demand; githubToken is accepted for legacy call
-// sites but is not persisted into either environment file.
-func ensureSAMEnvironment(ctx context.Context, cfg *config.Config, githubToken string) error {
+func ensureSAMEnvironment(ctx context.Context, cfg *config.Config) error {
 	containerID, err := findDevcontainerID(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("failed to locate devcontainer for SAM environment setup: %w", err)
 	}
 
-	shellScript := buildSAMEnvScript(cfg, githubToken)
-
-	// Write /etc/profile.d/sam-env.sh (sourced by login shells, includes
-	// dynamic GH_TOKEN fallback) and /etc/sam/env (static KEY=VALUE only,
-	// parsed by ReadContainerEnvFiles for ACP sessions).
-	// The two files are written separately because /etc/sam/env must be a
-	// simple parseable format without shell command substitution.
 	writeCmd := exec.CommandContext(
 		ctx, "docker", "exec", "-u", "root", "-i", containerID,
-		"sh", "-c", "mkdir -p /etc/sam && cat > /etc/profile.d/sam-env.sh",
+		"sh", "-c", "mkdir -p /etc/sam && cat > /etc/profile.d/sam-env.sh && cp /etc/profile.d/sam-env.sh /etc/sam/env",
 	)
-	writeCmd.Stdin = strings.NewReader(shellScript)
+	writeCmd.Stdin = strings.NewReader(buildSAMEnvScript(cfg))
 	if output, err := writeCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to write SAM shell script: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-
-	// Write static-only env file (strip the dynamic fallback block).
-	staticEnv := buildSAMStaticEnv(cfg, githubToken)
-	writeEnvCmd := exec.CommandContext(
-		ctx, "docker", "exec", "-u", "root", "-i", containerID,
-		"sh", "-c", "cat > /etc/sam/env",
-	)
-	writeEnvCmd.Stdin = strings.NewReader(staticEnv)
-	if output, err := writeEnvCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to write SAM env file: %w: %s", err, strings.TrimSpace(string(output)))
+		return fmt.Errorf("failed to write SAM environment files: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 
 	slog.Info("Configured SAM environment in devcontainer", "containerID", containerID)
@@ -3244,6 +2993,10 @@ func ensureProjectRuntimeAssets(
 		if baseDir == "" {
 			return fmt.Errorf("container workdir is required to inject project runtime files")
 		}
+		locations, homeErr := resolveRuntimeFileLocations(ctx, cfg, containerID, envVars)
+		if homeErr != nil {
+			return homeErr
+		}
 
 		for _, file := range files {
 			normalizedPath, normalizeErr := normalizeProjectRuntimeFilePath(file.Path)
@@ -3251,23 +3004,8 @@ func ensureProjectRuntimeAssets(
 				return normalizeErr
 			}
 
-			var targetPath string
-			if strings.HasPrefix(normalizedPath, "/") || strings.HasPrefix(normalizedPath, "~/") {
-				// Absolute or home-relative path: use as-is inside the container
-				targetPath = normalizedPath
-			} else {
-				// Relative path: resolve against container work directory
-				targetPath = filepath.ToSlash(filepath.Join(baseDir, normalizedPath))
-			}
-			targetDir := filepath.ToSlash(filepath.Dir(targetPath))
-
-			writeCmd := exec.CommandContext(
-				ctx, "docker", "exec", "-u", "root", "-i", containerID,
-				"sh", "-c", fmt.Sprintf("mkdir -p %s && cat > %s", shellSingleQuote(targetDir), shellSingleQuote(targetPath)),
-			)
-			writeCmd.Stdin = strings.NewReader(file.Content)
-			if output, writeErr := writeCmd.CombinedOutput(); writeErr != nil {
-				return fmt.Errorf("failed to write project runtime file %s: %w: %s", normalizedPath, writeErr, strings.TrimSpace(string(output)))
+			if err := writeProjectRuntimeFile(ctx, cfg, containerID, baseDir, locations, normalizedPath, file.Content); err != nil {
+				return err
 			}
 		}
 	}
@@ -3332,14 +3070,18 @@ func markWorkspaceReady(ctx context.Context, cfg *config.Config, status, workspa
 	})
 }
 
-func createCheckoutBranch(ctx context.Context, workspaceDir, cloneBranch, checkoutBranch string) error {
+// createCheckoutBranch checks out checkoutBranch, tracking origin's copy when one
+// exists. In a filtered clone that checkout downloads the branch's files, and
+// origin no longer carries credentials, so cloneURL stands in for repoURL for
+// that one command.
+func createCheckoutBranch(ctx context.Context, workspaceDir, cloneBranch, checkoutBranch, repoURL, cloneURL string) error {
 	if cloneBranch == checkoutBranch {
 		return nil
 	}
 	remoteRef := "refs/remotes/origin/" + checkoutBranch
 	cmd := exec.CommandContext(ctx, gitBinaryPath, "-C", workspaceDir, "show-ref", "--verify", "--quiet", remoteRef)
 	if err := cmd.Run(); err == nil {
-		cmd = exec.CommandContext(ctx, gitBinaryPath, "-C", workspaceDir, "checkout", "--track", "-b", checkoutBranch, "origin/"+checkoutBranch)
+		cmd = authenticatedGitCommand(ctx, repoURL, cloneURL, "-C", workspaceDir, "checkout", "--track", "-b", checkoutBranch, "origin/"+checkoutBranch)
 		output, checkoutErr := cmd.CombinedOutput()
 		if checkoutErr != nil {
 			return fmt.Errorf("failed to check out existing remote branch %q: %w: %s", checkoutBranch, checkoutErr, strings.TrimSpace(string(output)))

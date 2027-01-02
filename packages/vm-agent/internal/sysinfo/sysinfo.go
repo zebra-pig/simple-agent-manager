@@ -8,7 +8,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -91,17 +90,9 @@ type SoftwareInfo struct {
 	DevcontainerCLI string `json:"devcontainerCliVersion"`
 }
 
-// AgentInfo holds VM agent process information.
-type AgentInfo struct {
-	Version    string `json:"version"`
-	BuildDate  string `json:"buildDate"`
-	GoRuntime  string `json:"goRuntime"`
-	Goroutines int    `json:"goroutines"`
-	HeapBytes  uint64 `json:"heapBytes"`
-}
-
 // CollectorConfig holds configurable timeouts for the Collector.
 type CollectorConfig struct {
+	NoDocker           bool          // The computer runs without Docker: it is never asked
 	DockerTimeout      time.Duration // Timeout for Docker CLI commands (default: 10s) — used for version check
 	DockerListTimeout  time.Duration // Timeout for docker ps (default: 10s)
 	DockerStatsTimeout time.Duration // Timeout for docker stats (default: 10s)
@@ -240,7 +231,10 @@ func (c *Collector) Collect() (*SystemInfo, error) {
 	}
 	network := c.collectNetwork()
 	uptime := c.collectUptime()
-	docker := c.collectDocker()
+	docker := DockerInfo{ContainerList: []ContainerInfo{}}
+	if !c.config.NoDocker {
+		docker = c.collectDocker()
+	}
 	software := c.collectSoftware()
 	agent := c.collectAgent()
 
@@ -456,10 +450,12 @@ func (c *Collector) collectSoftware() SoftwareInfo {
 		info.NodeVersion = strings.TrimSpace(string(out))
 	}
 
-	ctx2, cancel2 := context.WithTimeout(context.Background(), c.config.VersionTimeout)
-	defer cancel2()
-	if out, err := exec.CommandContext(ctx2, "docker", "version", "--format", "{{.Server.Version}}").Output(); err == nil {
-		info.DockerVersion = strings.TrimSpace(string(out))
+	if !c.config.NoDocker {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), c.config.VersionTimeout)
+		defer cancel2()
+		if out, err := exec.CommandContext(ctx2, "docker", "version", "--format", "{{.Server.Version}}").Output(); err == nil {
+			info.DockerVersion = strings.TrimSpace(string(out))
+		}
 	}
 
 	ctx3, cancel3 := context.WithTimeout(context.Background(), c.config.VersionTimeout)
@@ -469,53 +465,4 @@ func (c *Collector) collectSoftware() SoftwareInfo {
 	}
 
 	return info
-}
-
-// collectAgent returns VM agent process info.
-func (c *Collector) collectAgent() AgentInfo {
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
-
-	return AgentInfo{
-		Version:    Version,
-		BuildDate:  BuildDate,
-		GoRuntime:  GoVersionBuild,
-		Goroutines: runtime.NumGoroutine(),
-		HeapBytes:  memStats.HeapAlloc,
-	}
-}
-
-// ParsePercentString strips a trailing "%" and parses to float64.
-func ParsePercentString(s string) float64 {
-	s = strings.TrimSuffix(strings.TrimSpace(s), "%")
-	v, _ := strconv.ParseFloat(s, 64)
-	return v
-}
-
-func parsePercentString(s string) float64 {
-	return ParsePercentString(s)
-}
-
-// formatUptime formats seconds into a human-readable string like "2d 5h 32m".
-func formatUptime(totalSeconds float64) string {
-	secs := int(totalSeconds)
-	days := secs / 86400
-	secs %= 86400
-	hours := secs / 3600
-	secs %= 3600
-	minutes := secs / 60
-
-	if days > 0 {
-		return fmt.Sprintf("%dd %dh %dm", days, hours, minutes)
-	}
-	if hours > 0 {
-		return fmt.Sprintf("%dh %dm", hours, minutes)
-	}
-	return fmt.Sprintf("%dm", minutes)
-}
-
-// roundTo rounds a float64 to n decimal places.
-func roundTo(val float64, places int) float64 {
-	pow := math.Pow(10, float64(places))
-	return math.Round(val*pow) / pow
 }

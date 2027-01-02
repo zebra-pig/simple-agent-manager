@@ -30,8 +30,8 @@ export interface ReusableNodeSelection {
   /**
    * The node's startup backlog when it was ranked above at least one other admitted host. The
    * final reservation refuses if the backlog has grown since, so the run reselects and can take
-   * the other host (`maxStartupBacklog`). A warm claim is always guarded at 0, because it was
-   * taken as an empty node. Null or absent when there was no alternative, and for pinned nodes.
+   * the other host (`maxStartupBacklog`). A warm claim is guarded at 0, because it was
+   * taken as an empty node (a lightweight run carries no guard; `resolveStartupBacklogGuard`). Null or absent when there was no alternative, and for pinned nodes.
    */
   observedStartupBacklog?: number | null;
 }
@@ -178,8 +178,17 @@ function offeringSatisfiesReservation(
 }
 
 export function getTaskReservation(state: TaskRunnerState): ResolvedResourceReservation {
+  const savedOs = state.config.resolvedReservation?.requiredOs;
   if (isResolvedResourceReservation(state.config.resolvedReservation)) {
     return state.config.resolvedReservation;
+  }
+
+  // The legacy input is just the first authored layer. Rebuilding from that alone
+  // could drop the required OS inherited from a skill, profile or project.
+  if (savedOs !== undefined) {
+    throw Object.assign(new Error('Invalid saved resource reservation. Start a new chat.'), {
+      permanent: true,
+    });
   }
 
   return resolveResourceReservation(

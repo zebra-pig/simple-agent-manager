@@ -39,38 +39,39 @@ func (s *Server) sessionHostGatewayConfig(workspaceID, sessionID string, session
 	cfg.OnPromptComplete = nil
 	cfg.OnPromptCompleteWithContext = nil
 
-	cfg.GitTokenFetcher = s.gitHubTokenFetcherForWorkspace(workspaceID)
+	cfg.GitHubProject = s.isGitHubWorkspace(workspaceID)
 
 	chatSessionID := session.RoutedChatSessionID()
 	if chatSessionID == "" && runtime != nil {
 		chatSessionID = runtime.ChatSessionID
 	}
 	// Use per-workspace message reporter to prevent cross-workspace contamination.
-	// Lock ordering: sessionHostMu → messageReportersMu → Reporter.mu
+	// Lock ordering: sessionHostMu → nodeCallbackMu → messageReportersMu → Reporter.mu
 	// and: callbackTokenMu → messageReportersMu → Reporter.mu
 	// Never acquire sessionHostMu while holding messageReportersMu.
-	if !s.controlPlaneCallbacksStopped() {
-		s.messageReportersMu.Lock()
-		if r, ok := s.messageReporters[workspaceID]; ok {
-			boundChat, bindErr := r.BindProducer(sessionID, chatSessionID)
-			cfg.MessageReporter = &messageReporterAdapter{r: r, chatSessionID: boundChat, bindingError: bindErr}
+	s.nodeCallbackMu.Lock()
+	s.messageReportersMu.Lock()
+	if r, ok := s.messageReporters[workspaceID]; ok {
+		if s.controlPlaneCallbacksStopped() {
+			r.PauseNodeCallbacks()
 		}
-		s.messageReportersMu.Unlock()
-	} else {
-		s.messageReportersMu.RLock()
-		r, ok := s.messageReporters[workspaceID]
-		s.messageReportersMu.RUnlock()
-		if ok {
-			r.MarkTerminal(terminalControlPlaneCallbackReason)
-		}
+		boundChat, bindErr := r.BindProducer(sessionID, chatSessionID)
+		// A restored tab can still belong to an older chat. Keep its relay
+		// bound to the same persisted identity as its messages.
+		chatSessionID = boundChat
+		cfg.MessageReporter = &messageReporterAdapter{r: r, chatSessionID: boundChat, bindingError: bindErr}
 	}
+	s.messageReportersMu.Unlock()
+	s.nodeCallbackMu.Unlock()
 	cfg.SessionManager = s.agentSessions
 	cfg.TabStore = s.store
 	cfg.TabLastPromptStore = s.store
 	cfg.SessionLastPromptManager = s.agentSessions
 	cfg.EventAppender = &serverEventAppender{server: s}
 	cfg.CredentialSyncer = s
-	cfg.ToolLifecycleObserver = s.resourceHistoryObserverForWorkspace(workspaceID)
+	cfg.ToolLifecycleObserver = resourceHistoryObserver{
+		server: s, workspaceID: strings.TrimSpace(workspaceID), chatSessionID: strings.TrimSpace(chatSessionID),
+	}
 	// Disable auto-suspend for both conversation and task mode. Viewer presence
 	// is not the right lifecycle signal — the correct shutdown mechanisms are:
 	// 1. 15-min DO alarm after last agent activity (control-plane side)
@@ -148,12 +149,12 @@ func (s *Server) configureSessionHostRuntime(cfg *acp.GatewayConfig, workspaceID
 		cfg.ContainerWorkDir = *options.resumeWorkDir
 	}
 	s.configureLegacySessionHostWorktree(cfg, workspaceID, requestedWorktree)
-	if resolver := s.ptyManagerContainerResolverForLabel(runtime.ContainerLabelValue); resolver != nil {
+	if resolver := s.containerResolverForLabel(runtime.ContainerLabelValue); resolver != nil {
 		cfg.ContainerResolver = resolver
 	}
-	// Standalone sessions apply all runtime assets. VM devcontainers still get
-	// their normal assets at bootstrap; they fetch only the per-session Codex
-	// candidate selector from this provider, bound to sessionID above.
+	// Every fresh agent process gets the current project/profile/skill env,
+	// including on existing VM containers. VM runtime files remain bootstrap-only.
+	// Bind the provider to this session so profile selection stays per-session.
 	if s.config != nil {
 		runtimeAssetsProvider = s.runtimeAssetsProviderForWorkspaceSession(workspaceID, sessionID)
 	}
@@ -209,7 +210,7 @@ func (s *Server) recoverSessionHostContainer(ctx context.Context, runtime *Works
 	if options.restoreOwner || options.resumeWorkDir != nil {
 		return
 	}
-	if resolver := s.ptyManagerContainerResolverForLabelContext(runtime.ContainerLabelValue); resolver != nil {
+	if resolver := s.containerResolverForLabelContext(runtime.ContainerLabelValue); resolver != nil {
 		if _, resolveErr := resolver(ctx); isContainerUnavailableError(resolveErr) {
 			slog.Warn("SessionHost detected unavailable container, attempting recovery", "workspace", workspaceID, "error", resolveErr)
 			if recoverErr := s.recoverWorkspaceRuntimeLocked(ctx, runtime); recoverErr != nil {
@@ -217,6 +218,52 @@ func (s *Server) recoverSessionHostContainer(ctx context.Context, runtime *Works
 			}
 		}
 	}
+}
+
+// endPreviousAgents runs before the first coding agent this process starts in a workspace that was
+// there before it. The caller owns the workspace lifecycle lock, and no agent of this process runs in
+// the container yet. Two agents must never work in the same files, so an error means: not now.
+func (s *Server) endPreviousAgents(ctx context.Context, runtime *WorkspaceRuntime) error {
+	// The flag is read and cleared under workspaceMu, because sleep, eviction and resource history
+	// copy the whole workspace under it. The lifecycle lock keeps two sweeps from overlapping.
+	s.workspaceMu.RLock()
+	previous := runtime.PreviousAgents
+	s.workspaceMu.RUnlock()
+	if !previous {
+		return nil
+	}
+	// Host setup restarts Docker, which would cut off both this and the new agent.
+	if err := s.waitForSystemProvisioning(ctx); err != nil {
+		return err
+	}
+	containerID, err := previousAgentsContainer(ctx, s, runtime)
+	if err != nil || containerID == "" {
+		return err
+	}
+	ended, err := endPreviousContainerAgents(ctx, containerID)
+	if err != nil {
+		return err
+	}
+	s.workspaceMu.Lock()
+	runtime.PreviousAgents = false
+	s.workspaceMu.Unlock()
+	if ended > 0 {
+		slog.Info("Ended the coding agent an earlier run left in the workspace", "workspace", runtime.ID, "processes", ended)
+	}
+	return nil
+}
+
+// previousAgentsContainer is the workspace's container, or none when agents do not run in one.
+var previousAgentsContainer = func(ctx context.Context, s *Server, runtime *WorkspaceRuntime) (string, error) {
+	resolver := s.containerResolverForLabelContext(runtime.ContainerLabelValue)
+	if resolver == nil {
+		return "", nil
+	}
+	return resolver(ctx)
+}
+
+var endPreviousContainerAgents = func(ctx context.Context, containerID string) (int, error) {
+	return acp.EndPreviousContainerAgents(ctx, "", containerID, 0)
 }
 
 func (s *Server) configureLegacySessionHostWorktree(cfg *acp.GatewayConfig, workspaceID, requestedWorktree string) {

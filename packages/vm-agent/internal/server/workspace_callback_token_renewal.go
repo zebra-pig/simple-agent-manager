@@ -27,7 +27,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	neturl "net/url"
@@ -36,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/workspace/vm-agent/internal/callbackresponse"
 	"github.com/workspace/vm-agent/internal/messagereport"
 )
 
@@ -168,6 +168,15 @@ func callbackTokenRenewalDue(token string, now time.Time, ratio float64) bool {
 	return !now.Before(issuedAt.Add(time.Duration(float64(lifetime) * ratio)))
 }
 
+// callbackTokenRenewalDueAt is when token falls due for renewal, for logs; empty if unreadable.
+func callbackTokenRenewalDueAt(token string, ratio float64) string {
+	issuedAt, expiresAt, ok := callbackTokenLifetime(token)
+	if !ok {
+		return ""
+	}
+	return issuedAt.Add(time.Duration(float64(expiresAt.Sub(issuedAt)) * ratio)).UTC().Format(time.RFC3339)
+}
+
 // callbackTokenClaims are the claims the agent reads from a workspace callback
 // token it holds or is offered.
 type callbackTokenClaims struct {
@@ -229,13 +238,16 @@ func (s *Server) renewWorkspaceCallbackToken(candidate workspaceTokenRenewalCand
 	switch outcome {
 	case renewalSucceeded:
 		if s.replaceRenewedWorkspaceCallbackToken(candidate.workspaceID, candidate.token, renewed) {
-			slog.Info("Workspace callback token renewed", "workspace", candidate.workspaceID)
+			slog.Info("Workspace callback token renewed", "workspace", candidate.workspaceID,
+				"nextRenewalDueAt", callbackTokenRenewalDueAt(renewed, s.config.WorkspaceCallbackTokenRefreshRatio))
 		} else {
 			slog.Info("Discarded renewed workspace callback token; the workspace token changed during renewal",
 				"workspace", candidate.workspaceID)
 		}
 		s.setWorkspaceTokenRenewalState(candidate.workspaceID, workspaceTokenRenewalState{})
 	case renewalNotDue:
+		slog.Info("Workspace callback token renewal not due yet by the control plane's clock; will ask again",
+			"workspace", candidate.workspaceID, "retryIn", s.config.WorkspaceCallbackTokenRenewalRetryMax.String())
 		s.setWorkspaceTokenRenewalState(candidate.workspaceID, workspaceTokenRenewalState{
 			token:       candidate.token,
 			nextAttempt: now.Add(s.config.WorkspaceCallbackTokenRenewalRetryMax),
@@ -300,7 +312,7 @@ func (s *Server) requestWorkspaceCallbackTokenRenewal(
 	candidate workspaceTokenRenewalCandidate,
 	nodeToken string,
 ) (outcome workspaceTokenRenewalOutcome, renewed string, detail string) {
-	endpoint := strings.TrimRight(s.config.ControlPlaneURL, "/") +
+	endpoint := s.nodeControlPlaneURL() +
 		"/api/workspaces/" + neturl.PathEscape(candidate.workspaceID) + "/callback-token/renew"
 	body, err := json.Marshal(map[string]string{"nodeId": s.config.NodeID, "nodeToken": nodeToken})
 	if err != nil {
@@ -321,19 +333,27 @@ func (s *Server) requestWorkspaceCallbackTokenRenewal(
 		return renewalTransientFailure, "", "request failed: " + err.Error()
 	}
 	defer resp.Body.Close()
-	payload, _ := io.ReadAll(io.LimitReader(resp.Body, renewalResponseMaxBytes))
+	answer, readErr := callbackresponse.ReadAnswer(resp, renewalResponseMaxBytes)
+	if readErr != nil {
+		return renewalTransientFailure, "", "status " + resp.Status + ": read response: " + readErr.Error()
+	}
 
 	var parsed struct {
 		Renewed bool   `json:"renewed"`
 		Token   string `json:"token"`
 		Error   string `json:"error"`
 	}
-	parseErr := json.Unmarshal(payload, &parsed)
+	parseErr := json.Unmarshal(answer.Body, &parsed)
+	nodeCredentialRefused := isRenewalNodeCredentialRefusal(resp.StatusCode, parsed.Error)
 	detail = "status " + resp.Status
-	if parsed.Error != "" {
+	switch {
+	case answer.SAMRefusal || nodeCredentialRefused:
 		detail += " " + parsed.Error
+	case resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests:
+		// Never log the body: an intermediary's page may reflect request data.
+		detail += " (answer not recognised as SAM's)"
 	}
-	outcome = classifyWorkspaceTokenRenewal(resp.StatusCode, parsed.Renewed, parsed.Token, parsed.Error, parseErr)
+	outcome = classifyWorkspaceTokenRenewal(resp.StatusCode, parsed.Renewed, parsed.Token, answer.SAMRefusal, parseErr)
 	renewed = strings.TrimSpace(parsed.Token)
 	if outcome == renewalSucceeded && callbackTokenNamesOtherWorkspace(renewed, candidate.workspaceID) {
 		return renewalTransientFailure, "", detail + " (renewed token is not this workspace's token)"
@@ -341,7 +361,25 @@ func (s *Server) requestWorkspaceCallbackTokenRenewal(
 	return outcome, renewed, detail
 }
 
-func classifyWorkspaceTokenRenewal(status int, renewed bool, token, errorCode string, parseErr error) workspaceTokenRenewalOutcome {
+// isRenewalNodeCredentialRefusal reports the renewal route's own refusal of the
+// node credential (NODE_CALLBACK_UNAUTHORIZED/FORBIDDEN), so the log names it.
+// It is not a verdict on the workspace token: those codes are outside the set
+// ReadAnswer recognises as a refusal, so renewal retries them.
+func isRenewalNodeCredentialRefusal(status int, errorCode string) bool {
+	return (status == http.StatusUnauthorized && errorCode == renewalNodeCallbackUnauthorized) ||
+		(status == http.StatusForbidden && errorCode == renewalNodeCallbackForbidden)
+}
+
+// classifyWorkspaceTokenRenewal maps one renewal answer to an outcome. samRefusal
+// is callbackresponse.ReadAnswer's verdict that SAM itself refused the request;
+// a 4xx without it came from something in front of SAM and is retried.
+func classifyWorkspaceTokenRenewal(
+	status int,
+	renewed bool,
+	token string,
+	samRefusal bool,
+	parseErr error,
+) workspaceTokenRenewalOutcome {
 	switch {
 	case status == http.StatusOK && parseErr == nil && renewed && strings.TrimSpace(token) != "":
 		return renewalSucceeded
@@ -349,16 +387,16 @@ func classifyWorkspaceTokenRenewal(status int, renewed bool, token, errorCode st
 		return renewalNotDue
 	case status == http.StatusOK:
 		return renewalTransientFailure // malformed success body
-	case errorCode == renewalNodeCallbackUnauthorized || errorCode == renewalNodeCallbackForbidden:
-		return renewalTransientFailure // the node token, not the workspace token, was refused
 	case status == http.StatusTooManyRequests || status >= 500:
 		return renewalTransientFailure
-	case status >= 400:
-		// 400/401/403/404/410: the workspace token was refused, the workspace is
-		// gone or no longer bound to this node, or the request can never succeed.
-		// Stop presenting this token (rule 54.13); a new token resets the latch.
+	case status >= 400 && samRefusal:
+		// SAM refused: the workspace token was refused, the workspace is gone or
+		// no longer bound to this node, or the request can never succeed. Stop
+		// presenting this token (rule 54.13); a new token resets the latch.
 		return renewalRejected
 	default:
+		// Includes a 4xx that is not SAM's answer (an edge challenge page, an
+		// unrelated JSON error, an empty 401): retry with back-off.
 		return renewalTransientFailure
 	}
 }
@@ -442,6 +480,7 @@ func (s *Server) propagateWorkspaceCallbackToken(workspaceID, token string) {
 		}
 	}
 	s.sessionHostMu.Unlock()
+	go s.handOverWorkspaceTokensToMachineOnce()
 }
 
 // reportMessagePersistencePaused surfaces a message reporter that has held chat

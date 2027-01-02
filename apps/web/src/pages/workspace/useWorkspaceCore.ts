@@ -5,14 +5,16 @@ import type {
   WorkspaceResponse,
 } from '@simple-agent-manager/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router';
 
 import { useBootLogStream } from '../../hooks/useBootLogStream';
 import { useTokenRefresh } from '../../hooks/useTokenRefresh';
 import { useVisibilityAwarePoll } from '../../hooks/useVisibilityAwarePoll';
 import { useWorkspacePorts } from '../../hooks/useWorkspacePorts';
 import {
-  getTerminalToken,
   getWorkspace,
+  getWorkspaceConnectionToken,
+  isStopKeptChatSleeping,
   listAgentSessions,
   listAgentSessionsLive,
   listWorkspaceEvents,
@@ -21,8 +23,9 @@ import {
   stopWorkspace,
   updateWorkspace,
 } from '../../lib/api';
+import { ApiClientError } from '../../lib/api/client';
+import { endedWorkspaceNavigationState } from '../../lib/ended-workspace-navigation';
 import { WORKSPACE_EVENTS_POLL_MS, WORKSPACE_STATE_POLL_MS } from '../../lib/poll-intervals';
-import { getAuthEpoch, isAuthRevoked, registerTerminalCleanup } from '../../lib/terminal-cleanup';
 import { isWorkspaceOperational } from '../../lib/workspace-status-utils';
 
 export interface UseWorkspaceCoreResult {
@@ -30,115 +33,135 @@ export interface UseWorkspaceCoreResult {
   loading: boolean;
   error: string | null;
   setError: React.Dispatch<React.SetStateAction<string | null>>;
+  /** Shows an error that the next successful workspace read clears (session actions use it). */
+  showPassingError: (message: string | null) => void;
   actionLoading: boolean;
-  wsUrl: string | null;
-  terminalError: string | null;
-  terminalToken: string | null;
-  terminalLoading: boolean;
+  connectionToken: string | null;
+  connectionError: string | null;
+  connectionLoading: boolean;
+  refreshConnectionToken: () => Promise<void>;
   displayNameInput: string;
   setDisplayNameInput: React.Dispatch<React.SetStateAction<string>>;
   renaming: boolean;
   workspaceEvents: Event[];
   isRunning: boolean;
+  /**
+   * True while Stop waits for its answer. The page makes no background reads of the workspace on
+   * its machine then (ports, events, git status, worktrees), keeps what it shows, and reads again
+   * at once if Stop is refused. On a person's own machine Stop ends the chat's processes before it
+   * answers, so a read in that window would fail. The node's health figures go on: they come from
+   * the machine's agent, which Stop does not end.
+   */
+  machineReadsPaused: boolean;
   streamedBootLogs: import('@simple-agent-manager/shared').BootLogEntry[];
   detectedPorts: DetectedPort[];
   agentSessions: AgentSession[];
   setAgentSessions: React.Dispatch<React.SetStateAction<AgentSession[]>>;
   loadWorkspaceState: () => Promise<void>;
-  resolveTerminalWsUrl: () => Promise<string | null>;
-  refreshTerminalToken: () => Promise<void>;
   handleStop: () => Promise<void>;
   handleRestart: () => Promise<void>;
   handleRebuild: () => Promise<void>;
   handleRename: () => Promise<void>;
-  buildTerminalWsUrl: (token: string) => string | null;
-  terminalWsUrlCacheRef: React.RefObject<{ url: string; resolvedAt: number } | null>;
 }
 
-export function useWorkspaceCore(
-  id: string | undefined,
-  multiTerminalEnabled: boolean
-): UseWorkspaceCoreResult {
+export function useWorkspaceCore(id: string | undefined): UseWorkspaceCoreResult {
   const [workspace, setWorkspace] = useState<WorkspaceResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
-  const [wsUrl, setWsUrl] = useState<string | null>(null);
-  const [terminalError, setTerminalError] = useState<string | null>(null);
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [workspaceEvents, setWorkspaceEvents] = useState<Event[]>([]);
   const [agentSessions, setAgentSessions] = useState<AgentSession[]>([]);
-
-  const terminalWsUrlCacheRef = useRef<{ url: string; resolvedAt: number } | null>(null);
-  const wsUrlSetRef = useRef(false);
 
   // Refs for polling effect — break the feedback loop where loadWorkspaceState
   // and workspace?.status in deps cause the effect to re-run on every state update.
   // The polling interval reads current values via refs instead of depending on them.
   const loadWorkspaceStateRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const workspaceStatusRef = useRef<string | undefined>(undefined);
+  // Set while a Stop request is in flight. On a person's own machine Stop ends the workspace
+  // while it answers, so a poll in that window can read a 404 and show it as an error.
+  const stopInFlightRef = useRef(false);
+  // The same, as state, for the reads that go to the machine itself (`machineReadsPaused`).
+  const [stopInFlight, setStopInFlight] = useState(false);
+  // True when `error` came from a failed read, which the next successful read may clear.
+  const errorFromLoadRef = useRef(false);
+  // The message on screen, for reads that must not replace an action's message (a refused Stop).
+  const errorRef = useRef(error);
+  errorRef.current = error;
+  const navigate = useNavigate();
+
+  const showActionError = useCallback((err: unknown, fallback: string) => {
+    const message = err instanceof Error ? err.message : fallback;
+    errorFromLoadRef.current = false;
+    // Now, not at the next render: a read can fail before the page has drawn the message.
+    errorRef.current = message;
+    setError(message);
+  }, []);
+  // An action that starts again clears the message its last attempt left.
+  const clearActionError = useCallback(() => {
+    errorFromLoadRef.current = false;
+    setError(null);
+  }, []);
+  const showPassingError = useCallback((message: string | null) => {
+    errorFromLoadRef.current = message !== null;
+    setError(message);
+  }, []);
 
   const isRunning = isWorkspaceOperational(workspace?.status);
 
   // Proactive token refresh
   const tokenRefreshFetchToken = useCallback(async () => {
     if (!id) throw new Error('No workspace ID');
-    return getTerminalToken(id);
+    return getWorkspaceConnectionToken(id);
   }, [id]);
 
   const {
-    token: terminalToken,
-    loading: terminalLoading,
-    error: tokenRefreshError,
-    refresh: refreshTerminalToken,
+    token: connectionToken,
+    error: connectionError,
+    loading: connectionLoading,
+    refresh: refreshConnectionToken,
   } = useTokenRefresh({
     fetchToken: tokenRefreshFetchToken,
     enabled: isRunning && !!id,
   });
 
-  // Propagate token refresh errors
-  useEffect(() => {
-    if (tokenRefreshError) {
-      setTerminalError(tokenRefreshError);
-    }
-  }, [tokenRefreshError]);
-
   // Boot log streaming
   const { logs: streamedBootLogs } = useBootLogStream(id, workspace?.url, workspace?.status);
 
-  // Register cleanup for the WS URL cache so logout clears any cached
-  // bearer-bearing URL and the derived wsUrl state.
-  useEffect(() => {
-    return registerTerminalCleanup(() => {
-      terminalWsUrlCacheRef.current = null;
-      setWsUrl(null);
-      wsUrlSetRef.current = false;
-    });
-  }, []);
-
-  // Ref for terminalToken so loadWorkspaceState doesn't need it as a dependency.
+  // Ref for connectionToken so loadWorkspaceState doesn't need it as a dependency.
   // This prevents token refreshes from invalidating the callback and cascading
   // into the polling effect (the core cause of React error #185).
-  const terminalTokenRef = useRef(terminalToken);
-  terminalTokenRef.current = terminalToken;
+  const connectionTokenRef = useRef(connectionToken);
+  connectionTokenRef.current = connectionToken;
 
   // Load workspace state — depends only on `id` (stable).
-  // Reads terminalToken from ref to avoid callback identity changes on token refresh.
+  // Reads connectionToken from ref to avoid callback identity changes on token refresh.
   const loadWorkspaceState = useCallback(async () => {
     if (!id) return;
 
     try {
-      setError(null);
       const workspaceData = await getWorkspace(id);
+      // A successful read clears only an error an earlier read (or a session action) showed. A
+      // workspace action's error (a refused Stop says why and what to do instead) stays until
+      // the person dismisses it or starts an action again, or the 5 s poll would erase it
+      // before it can be read.
+      if (errorFromLoadRef.current) {
+        errorFromLoadRef.current = false;
+        // Now, not at the next render: another read can fail before the page has drawn this.
+        errorRef.current = null;
+        setError(null);
+      }
       setWorkspace(workspaceData);
       workspaceStatusRef.current = workspaceData.status;
       setDisplayNameInput(workspaceData.displayName || workspaceData.name);
 
-      const currentToken = terminalTokenRef.current;
+      const currentToken = connectionTokenRef.current;
       const wsRunning = isWorkspaceOperational(workspaceData.status);
       let sessionsData: AgentSession[] = [];
-      if (wsRunning && workspaceData.url && currentToken) {
+      // A read that was already waiting when Stop was pressed must not go on to the machine:
+      // while Stop waits, only SAM's own record of the sessions is read.
+      if (wsRunning && workspaceData.url && currentToken && !stopInFlightRef.current) {
         try {
           const [liveSessions, cpSessions] = await Promise.all([
             listAgentSessionsLive(workspaceData.url, id, currentToken),
@@ -157,6 +180,15 @@ export function useWorkspaceCore(
       }
       setAgentSessions(sessionsData || []);
     } catch (err) {
+      // A read that lands while Stop is ending the workspace can see it already deleted; Stop's
+      // own answer decides what the page shows next.
+      if (stopInFlightRef.current) return;
+      // A failed read does not replace an action's message (a refused Stop says what to do
+      // instead); the next read tries again, and the person dismisses the message themselves.
+      // A workspace that is gone does replace it: the message no longer applies.
+      const gone = err instanceof ApiClientError && err.status === 404;
+      if (errorRef.current !== null && !errorFromLoadRef.current && !gone) return;
+      errorFromLoadRef.current = true;
       setError(err instanceof Error ? err.message : 'Failed to load workspace');
     } finally {
       setLoading(false);
@@ -170,20 +202,22 @@ export function useWorkspaceCore(
   // (line where workspaceStatusRef.current = workspaceData.status), so it's always
   // current before the next interval tick. No separate sync effect needed.
 
-  // Reload once when terminal token first becomes available.
+  // Reload once when connection token first becomes available.
   // The initial load (from the polling effect) may run before the token is ready,
   // causing it to fall back to CP-only sessions. This ensures live sessions are
   // fetched once the token arrives, without re-triggering on every token refresh.
+  // A token that arrives while Stop waits is used once Stop is answered, and only if the
+  // workspace is still running (a refused Stop): that read goes to the machine itself.
   const hasLoadedWithTokenRef = useRef(false);
   useEffect(() => {
-    if (terminalToken && !hasLoadedWithTokenRef.current) {
-      hasLoadedWithTokenRef.current = true;
-      void loadWorkspaceStateRef.current();
-    }
-    if (!terminalToken) {
+    if (!connectionToken) {
       hasLoadedWithTokenRef.current = false;
+      return;
     }
-  }, [terminalToken]);
+    if (hasLoadedWithTokenRef.current || stopInFlight || !isRunning) return;
+    hasLoadedWithTokenRef.current = true;
+    void loadWorkspaceStateRef.current();
+  }, [connectionToken, stopInFlight, isRunning]);
 
   // Load/reload workspace — depends ONLY on `id`.
   // The polling interval reads workspace status and loadWorkspaceState from refs,
@@ -199,6 +233,7 @@ export function useWorkspaceCore(
   // feedback loop here is preserved.
   useVisibilityAwarePoll(
     () => {
+      if (stopInFlightRef.current) return;
       const status = workspaceStatusRef.current;
       if (
         status === 'creating' ||
@@ -213,94 +248,33 @@ export function useWorkspaceCore(
     { enabled: Boolean(id) }
   );
 
-  // Build terminal WebSocket URL
-  const buildTerminalWsUrl = useCallback(
-    (token: string): string | null => {
-      if (!workspace?.url) return null;
-      try {
-        const url = new URL(workspace.url);
-        const wsProtocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsPath = multiTerminalEnabled ? '/terminal/ws/multi' : '/terminal/ws';
-        return `${wsProtocol}//${url.host}${wsPath}?token=${encodeURIComponent(token)}`;
-      } catch {
-        return null;
-      }
-    },
-    [workspace?.url, multiTerminalEnabled]
-  );
-
-  // Clear cache when URL changes
-  useEffect(() => {
-    terminalWsUrlCacheRef.current = null;
-  }, [workspace?.url, id, multiTerminalEnabled]);
-
-  // Resolve terminal WS URL (cached)
-  const resolveTerminalWsUrl = useCallback(async (): Promise<string | null> => {
-    if (!id || isAuthRevoked()) return null;
-
-    const cached = terminalWsUrlCacheRef.current;
-    if (cached && Date.now() - cached.resolvedAt < 15_000) {
-      return cached.url;
-    }
-
-    const epochAtStart = getAuthEpoch();
-    const { token } = await getTerminalToken(id);
-    if (isAuthRevoked() || getAuthEpoch() !== epochAtStart) return null;
-    const resolvedUrl = buildTerminalWsUrl(token);
-    if (!resolvedUrl) {
-      throw new Error('Invalid workspace URL');
-    }
-    terminalWsUrlCacheRef.current = { url: resolvedUrl, resolvedAt: Date.now() };
-    return resolvedUrl;
-  }, [id, buildTerminalWsUrl]);
-
-  // Derive WebSocket URL from token (initial set only)
-  useEffect(() => {
-    if (!workspace?.url || !terminalToken || !isRunning) {
-      setWsUrl(null);
-      wsUrlSetRef.current = false;
-      return;
-    }
-
-    if (wsUrlSetRef.current) return;
-
-    const nextUrl = buildTerminalWsUrl(terminalToken);
-    if (!nextUrl) {
-      setWsUrl(null);
-      setTerminalError('Invalid workspace URL');
-      return;
-    }
-
-    setWsUrl(nextUrl);
-    terminalWsUrlCacheRef.current = { url: nextUrl, resolvedAt: Date.now() };
-    setTerminalError(null);
-    wsUrlSetRef.current = true;
-  }, [workspace?.url, terminalToken, isRunning, buildTerminalWsUrl]);
-
   // Poll detected ports
   const { ports: detectedPorts } = useWorkspacePorts(
     workspace?.url ?? undefined,
     id,
-    terminalToken ?? undefined,
-    workspace?.status
+    connectionToken ?? undefined,
+    workspace?.status,
+    stopInFlight
   );
 
   // Fetch workspace events from VM Agent.
-  // Depends on terminalToken directly (safe — this effect only reads state, it does
-  // not set any state that feeds back into terminalToken, so no feedback loop).
-  // The terminalToken dep ensures events are fetched once the token arrives.
+  // Depends on connectionToken directly (safe — this effect only reads state, it does
+  // not set any state that feeds back into connectionToken, so no feedback loop).
+  // The connectionToken dep ensures events are fetched once the token arrives.
   const workspaceUrl = workspace?.url;
-  const eventsEnabled = Boolean(id && workspaceUrl && terminalToken && isRunning);
+  const eventsEnabled = Boolean(
+    id && workspaceUrl && connectionToken && isRunning && !stopInFlight
+  );
 
   const fetchWorkspaceEvents = useCallback(async () => {
-    if (!id || !workspaceUrl || !terminalToken) return;
+    if (!id || !workspaceUrl || !connectionToken) return;
     try {
-      const data = await listWorkspaceEvents(workspaceUrl, id, terminalToken, 50);
+      const data = await listWorkspaceEvents(workspaceUrl, id, connectionToken, 50);
       setWorkspaceEvents(data.events || []);
     } catch {
       // Events are secondary — polling retries
     }
-  }, [id, workspaceUrl, terminalToken]);
+  }, [id, workspaceUrl, connectionToken]);
 
   useEffect(() => {
     if (!eventsEnabled) return;
@@ -315,13 +289,33 @@ export function useWorkspaceCore(
   // Workspace actions
   const handleStop = async () => {
     if (!id) return;
+    const projectId = workspace?.projectId ?? null;
     try {
+      clearActionError();
       setActionLoading(true);
-      await stopWorkspace(id);
+      stopInFlightRef.current = true;
+      setStopInFlight(true);
+      const result = await stopWorkspace(id);
+      if (isStopKeptChatSleeping(result)) {
+        // The chat was saved as sleeping and its workspace is being ended, so this page has
+        // nothing left to show and must not poll the row, which is about to be deleted. Continue
+        // in the chat, which shows it as sleeping; the next message there wakes it.
+        workspaceStatusRef.current = 'sleeping';
+        setWorkspace((prev) => (prev ? { ...prev, status: 'sleeping' } : null));
+        navigate(
+          projectId
+            ? `/projects/${encodeURIComponent(projectId)}/chat/${encodeURIComponent(result.chatSessionId)}`
+            : '/dashboard',
+          { replace: true, state: endedWorkspaceNavigationState(id) }
+        );
+        return;
+      }
       setWorkspace((prev) => (prev ? { ...prev, status: 'stopping' } : null));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to stop workspace');
+      showActionError(err, 'Failed to stop workspace');
     } finally {
+      stopInFlightRef.current = false;
+      setStopInFlight(false);
       setActionLoading(false);
     }
   };
@@ -329,13 +323,14 @@ export function useWorkspaceCore(
   const handleRestart = async () => {
     if (!id) return;
     try {
+      clearActionError();
       setActionLoading(true);
       await restartWorkspace(id);
       setWorkspace((prev) =>
         prev ? { ...prev, status: 'creating', errorMessage: null, bootLogs: [] } : null
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to restart workspace');
+      showActionError(err, 'Failed to restart workspace');
     } finally {
       setActionLoading(false);
     }
@@ -343,18 +338,17 @@ export function useWorkspaceCore(
 
   const handleRebuild = async () => {
     if (!id) return;
-    const confirmed = window.confirm(
-      'This will rebuild the devcontainer from scratch. Any unsaved terminal state will be lost. Continue?'
-    );
+    const confirmed = window.confirm('This will rebuild the devcontainer from scratch. Continue?');
     if (!confirmed) return;
     try {
+      clearActionError();
       setActionLoading(true);
       await rebuildWorkspace(id);
       setWorkspace((prev) =>
         prev ? { ...prev, status: 'creating', errorMessage: null, bootLogs: [] } : null
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to rebuild workspace');
+      showActionError(err, 'Failed to rebuild workspace');
     } finally {
       setActionLoading(false);
     }
@@ -363,12 +357,13 @@ export function useWorkspaceCore(
   const handleRename = async () => {
     if (!id || !displayNameInput.trim()) return;
     try {
+      clearActionError();
       setRenaming(true);
       const updated = await updateWorkspace(id, { displayName: displayNameInput.trim() });
       setWorkspace(updated);
       setDisplayNameInput(updated.displayName || updated.name);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to rename workspace');
+      showActionError(err, 'Failed to rename workspace');
     } finally {
       setRenaming(false);
     }
@@ -379,28 +374,26 @@ export function useWorkspaceCore(
     loading,
     error,
     setError,
+    showPassingError,
     actionLoading,
-    wsUrl,
-    terminalError,
-    terminalToken,
-    terminalLoading,
+    connectionToken,
+    connectionError,
+    connectionLoading,
+    refreshConnectionToken,
     displayNameInput,
     setDisplayNameInput,
     renaming,
     workspaceEvents,
     isRunning,
+    machineReadsPaused: stopInFlight,
     streamedBootLogs,
     detectedPorts,
     agentSessions,
     setAgentSessions,
     loadWorkspaceState,
-    resolveTerminalWsUrl,
-    refreshTerminalToken,
     handleStop,
     handleRestart,
     handleRebuild,
     handleRename,
-    buildTerminalWsUrl,
-    terminalWsUrlCacheRef,
   };
 }

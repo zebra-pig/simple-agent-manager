@@ -14,15 +14,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockGetSession = vi.fn();
-const mockVerifyTerminalToken = vi.fn();
-const mockSignTerminalToken = vi.fn();
+const mockVerifyWorkspaceConnectionToken = vi.fn();
+const mockSignWorkspaceConnectionToken = vi.fn();
+// The token forwarded to the node is re-signed without the session claim.
+const mockSignWorkspaceConnectionTokenForNode = vi.fn(async () => 'node-connection-token');
 const mockVerifyPortAccessToken = vi.fn();
 let workspaceResult: {
   nodeId: string;
   status: string;
   userId?: string;
   portsPublicEnabled?: boolean;
+  projectId?: string | null;
 } | null = null;
+let agentVersion: string | null = null;
 let nodeRuntime: 'vm' | 'cf-container' = 'cf-container';
 const terminalSessionResult = {
   sessionId: 'session-1',
@@ -37,8 +41,9 @@ vi.mock('../../src/auth', () => ({
 }));
 
 vi.mock('../../src/services/jwt', () => ({
-  verifyTerminalToken: mockVerifyTerminalToken,
-  signTerminalToken: mockSignTerminalToken,
+  verifyWorkspaceConnectionToken: mockVerifyWorkspaceConnectionToken,
+  signWorkspaceConnectionToken: mockSignWorkspaceConnectionToken,
+  signWorkspaceConnectionTokenForNode: mockSignWorkspaceConnectionTokenForNode,
   verifyPortAccessToken: mockVerifyPortAccessToken,
 }));
 
@@ -55,7 +60,7 @@ vi.mock('drizzle-orm/d1', () => ({
   drizzle: vi.fn(() => ({
     select: vi.fn((selection?: Record<string, unknown>) => {
       const getResult = async () => {
-        if (selection && 'runtime' in selection) return { runtime: nodeRuntime };
+        if (selection && 'runtime' in selection) return { runtime: nodeRuntime, agentVersion };
         if (selection && 'sessionId' in selection) return terminalSessionResult;
         if (selection && 'value' in selection) return null;
         return workspaceResult;
@@ -109,6 +114,7 @@ describe('cf-container workspace port routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     nodeRuntime = 'cf-container';
+    agentVersion = null;
     workspaceResult = {
       nodeId: 'node-1',
       status: 'running',
@@ -116,8 +122,8 @@ describe('cf-container workspace port routes', () => {
       portsPublicEnabled: true,
     };
     mockGetSession.mockResolvedValue(null);
-    mockVerifyTerminalToken.mockRejectedValue(new Error('Invalid token'));
-    mockSignTerminalToken.mockResolvedValue({
+    mockVerifyWorkspaceConnectionToken.mockRejectedValue(new Error('Invalid token'));
+    mockSignWorkspaceConnectionToken.mockResolvedValue({
       token: 'backend-port-token',
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
@@ -221,7 +227,7 @@ describe('cf-container workspace port routes', () => {
     const body = (await response.json()) as { error: string };
     expect(body.error).toBe('PORT_RESERVED');
     expect(proxyHttp).not.toHaveBeenCalled();
-    expect(mockSignTerminalToken).not.toHaveBeenCalled();
+    expect(mockSignWorkspaceConnectionToken).not.toHaveBeenCalled();
   });
 
   it('derives the reserved port from the container config', async () => {
@@ -299,7 +305,7 @@ describe('cf-container workspace port routes', () => {
   });
 
   it('marks non-port container routes as relayed too', async () => {
-    mockVerifyTerminalToken.mockResolvedValue({
+    mockVerifyWorkspaceConnectionToken.mockResolvedValue({
       workspace: WORKSPACE_ID,
       subject: 'user-1',
       sessionToken: 'token-session-1',
@@ -320,6 +326,81 @@ describe('cf-container workspace port routes', () => {
     expect(forwarded.headers.get('X-SAM-Proxied-Request')).toBe('1');
   });
 
+  // Rule 61: the Instant runtime gets the same narrowing as the VM path
+  // (tests/workers/workspace-token-reach.test.ts covers the VM path end to end).
+  it('hands an Instant container a re-signed token and none of the control-plane credentials', async () => {
+    const verified = {
+      workspace: WORKSPACE_ID,
+      subject: 'user-1',
+      sessionToken: 'token-session-1',
+      expiresAtSeconds: Math.floor(Date.now() / 1000) + 600,
+    };
+    mockVerifyWorkspaceConnectionToken.mockResolvedValue(verified);
+
+    const response = await worker.default.fetch(
+      new Request(
+        `https://ws-${WORKSPACE_ID.toLowerCase()}.workspaces.example.com/agent/ws?token=terminal-jwt&sessionId=s1`,
+        {
+          headers: {
+            cookie:
+              '__Secure-better-auth.session_token=cp; sam_port_access=port; vm_session_ws=agent-session; theme=dark',
+            authorization: 'Bearer terminal-jwt',
+          },
+        }
+      ),
+      containerEnv()
+    );
+
+    expect(response.status).toBe(200);
+    const [forwarded] = proxyHttp.mock.calls[0] as [Request, number];
+    const url = new URL(forwarded.url);
+    expect(url.searchParams.getAll('token')).toEqual(['node-connection-token']);
+    expect(url.searchParams.get('sessionId')).toBe('s1');
+    expect(mockSignWorkspaceConnectionTokenForNode).toHaveBeenCalledWith(
+      verified,
+      expect.anything()
+    );
+    expect(forwarded.headers.get('cookie')).toBe('vm_session_ws=agent-session; theme=dark');
+    expect(forwarded.headers.get('authorization')).toBeNull();
+  });
+
+  it("keeps a port app's own Authorization header on an Instant port route", async () => {
+    const response = await worker.default.fetch(
+      new Request(`https://ws-${WORKSPACE_ID.toLowerCase()}--3000.workspaces.example.com/api`, {
+        headers: { authorization: 'Bearer app-own-token' },
+      }),
+      containerEnv()
+    );
+
+    expect(response.status).toBe(200);
+    const [forwarded] = proxyHttp.mock.calls[0] as [Request, number];
+    expect(forwarded.headers.get('authorization')).toBe('Bearer app-own-token');
+  });
+
+  it.each([
+    [null, 'current', 'current', null],
+    ['project-1', 'current', 'current', 'FR'],
+    ['project-1', 'old', 'current', null],
+    ['project-1', null, 'current', null],
+    ['project-1', 'old', '', null],
+  ] as const)(
+    'takes preview country only from the edge for project %s on agent %s with required version %s',
+    async (projectId, version, required, expected) => {
+      agentVersion = version;
+      nodeRuntime = 'vm';
+      workspaceResult!.projectId = projectId;
+      const request = publicPortRequest(3000);
+      request.headers.set('X-SAM-Preview-Country', 'XX');
+      Object.defineProperty(request, 'cf', { value: { country: 'FR' } });
+      const response = await worker.default.fetch(
+        request,
+        containerEnv({ VM_AGENT_REQUIRED_VERSION: required })
+      );
+      expect(response.status).toBe(200);
+      expect(forwardedRequest('vm').headers.get('X-SAM-Preview-Country')).toEqual(expected);
+    }
+  );
+
   it('leaves VM runtime port routing unchanged for the same port number', async () => {
     nodeRuntime = 'vm';
 
@@ -335,4 +416,39 @@ describe('cf-container workspace port routes', () => {
     expect(target.host).toBe('node-1.vm.workspaces.example.com:8443');
     expect(target.pathname).toBe(`/workspaces/${WORKSPACE_ID}/ports/8080`);
   });
+  it.each([
+    ['vm', 'workspace'],
+    ['vm', 'port'],
+    ['cf-container', 'workspace'],
+    ['cf-container', 'port'],
+  ] as const)(
+    '%s %s route: a signing failure answers 500 and forwards nothing',
+    async (runtime, kind) => {
+      nodeRuntime = runtime;
+      mockVerifyWorkspaceConnectionToken.mockResolvedValue({
+        workspace: WORKSPACE_ID,
+        subject: 'user-1',
+        sessionToken: 'token-session-1',
+        expiresAtSeconds: Math.floor(Date.now() / 1000) + 600,
+      });
+      const failing =
+        kind === 'port'
+          ? mockSignWorkspaceConnectionToken
+          : mockSignWorkspaceConnectionTokenForNode;
+      failing.mockRejectedValueOnce(new Error('signing key unavailable'));
+      const request =
+        kind === 'port'
+          ? publicPortRequest(3000, '/')
+          : new Request(
+              `https://ws-${WORKSPACE_ID.toLowerCase()}.workspaces.example.com/agent/ws?token=terminal-jwt`
+            );
+
+      const response = await worker.default.fetch(request, containerEnv());
+
+      expect(response.status).toBe(500);
+      expect(((await response.json()) as { error: string }).error).toBe('TOKEN_ERROR');
+      expect(proxyHttp).not.toHaveBeenCalled();
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    }
+  );
 });

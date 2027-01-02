@@ -1,10 +1,8 @@
 package server
 
 import (
-	"context"
 	"log/slog"
 	"net/http"
-	"os/exec"
 	"strings"
 
 	"github.com/workspace/vm-agent/internal/acp"
@@ -24,6 +22,9 @@ type sendPromptRequest struct {
 	DeliveryID      string `json:"deliveryId,omitempty"`
 	Prompt          string `json:"prompt"`
 	MessageID       string `json:"messageId"`
+	// Housekeeping marks SAM's own question about the session (apps/api, sleep_question). However its
+	// turn ends, it says nothing about the task.
+	Housekeeping bool `json:"housekeeping,omitempty"`
 }
 
 func validExecutionProtocolID(value string, maxLength int) bool {
@@ -64,41 +65,6 @@ func (s *Server) stopSessionHost(workspaceID, sessionID string) {
 	}
 }
 
-// removeWorkspaceContainer stops and removes the Docker container associated with
-// a workspace. This must be called before removing the workspace's Docker volume
-// (Docker won't remove a volume that's in use by a container).
-func (s *Server) removeWorkspaceContainer(workspaceID string) {
-	runtime, ok := s.getWorkspaceRuntime(workspaceID)
-	if !ok {
-		return
-	}
-
-	labelValue := strings.TrimSpace(runtime.ContainerLabelValue)
-	if labelValue == "" {
-		return
-	}
-
-	filter := "label=" + s.config.ContainerLabelKey + "=" + labelValue
-	ctx := context.Background()
-
-	// Find all containers (running or stopped) matching the label.
-	cmd := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", filter)
-	output, err := cmd.Output()
-	if err != nil {
-		slog.Warn("Failed to list containers for workspace", "workspace", workspaceID, "error", err)
-		return
-	}
-
-	containers := strings.Fields(string(output))
-	for _, id := range containers {
-		slog.Info("Removing container", "containerId", id, "workspace", workspaceID)
-		rmCmd := exec.CommandContext(ctx, "docker", "rm", "-f", id)
-		if rmOutput, rmErr := rmCmd.CombinedOutput(); rmErr != nil {
-			slog.Warn("Failed to remove container", "containerId", id, "error", rmErr, "output", strings.TrimSpace(string(rmOutput)))
-		}
-	}
-}
-
 func (s *Server) stopSessionHostsForWorkspace(workspaceID string) {
 	s.stopSessionHostsForWorkspaceWith(workspaceID, (*acp.SessionHost).Stop)
 }
@@ -112,16 +78,19 @@ func (s *Server) stopSessionHostsForWorkspaceEviction(workspaceID string) {
 
 func (s *Server) stopSessionHostsForWorkspaceWith(workspaceID string, stop func(*acp.SessionHost)) {
 	s.cancelSecretExecutionsForOwner(workspaceID, "")
+	s.cancelGitHubCLIInstall(workspaceID) // deletion, eviction and shutdown
 	prefix := workspaceID + ":"
 
-	var hosts []*acp.SessionHost
+	var keys []string
 	s.sessionHostMu.Lock()
-	for key, host := range s.sessionHosts {
+	hosts := s.takeSessionHostsLocked(func(key string) bool {
 		if !strings.HasPrefix(key, prefix) {
-			continue
+			return false
 		}
-		hosts = append(hosts, host)
-		delete(s.sessionHosts, key)
+		keys = append(keys, key)
+		return true
+	})
+	for _, key := range keys {
 		delete(s.sessionMcpServers, key)
 		delete(s.sessionProfileOvr, key)
 		delete(s.sessionTaskCtx, key)
@@ -130,6 +99,7 @@ func (s *Server) stopSessionHostsForWorkspaceWith(workspaceID string, stop func(
 	s.sessionHostMu.Unlock()
 	for _, host := range hosts {
 		stop(host)
+		s.stoppedSessionHost(host)
 	}
 
 	// Clean up all persisted MCP servers for this workspace (best-effort).
@@ -195,7 +165,6 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		Status     string `json:"status"`
 		CreatedAt  string `json:"createdAt"`
 		UpdatedAt  string `json:"updatedAt"`
-		Sessions   int    `json:"sessions"`
 	}
 
 	result := make([]workspaceSummary, 0, len(s.workspaces))
@@ -207,7 +176,6 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 			Status:     runtime.Status,
 			CreatedAt:  runtime.CreatedAt.Format(timeRFC3339),
 			UpdatedAt:  runtime.UpdatedAt.Format(timeRFC3339),
-			Sessions:   runtime.PTY.SessionCount(),
 		})
 	}
 

@@ -6,15 +6,17 @@ import {
 import { log } from '../../lib/logger';
 import { isNodeAgentVersionCompatible } from '../../services/node-agent-compatibility';
 import {
+  NODE_DOCKER_MODE_COLUMNS_SQL,
+  nodeDockerModeRefusal,
+  type NodeDockerModeState,
+} from '../../services/node-docker-mode';
+import {
   pastLifetimeAdmissionCutoffColumnSql,
   resolvePlacementAdmissionPolicy,
 } from '../../services/node-lifetime-admission';
-import {
-  trustedWorkspaceNodeCapacityColumnsSql,
-} from '../../services/workspace-admission-sql';
-import {
-  loadActiveWorkspaceReservationUsage,
-} from '../../services/workspace-reservation-usage';
+import { requiredOsConditionSql } from '../../services/required-os';
+import { trustedWorkspaceNodeCapacityColumnsSql } from '../../services/workspace-admission-sql';
+import { loadActiveWorkspaceReservationUsage } from '../../services/workspace-reservation-usage';
 import { evaluateReusableNodeCandidate, type RankedReusableNode } from './node-placement-candidate';
 import {
   currentReusableNodeIds,
@@ -40,8 +42,9 @@ export { releaseClaimedWarmNode, tryClaimWarmNode } from './warm-node-claim';
 /**
  * The best admitted running node for this run, or null when none can admit it.
  *
- * A node that is building another workspace is NOT refused: it queues this start behind its
- * single build slot, and the ranking prefers the shorter queue (`compareReusableHosts`). Only
+ * A node that is building another workspace is NOT refused: a full start queues behind its
+ * build slot (a lightweight start skips it), and the ranking prefers the shorter queue
+ * (`compareReusableHosts`). Only
  * capacity, telemetry, identity, authority, version and lifetime checks refuse a node, so a
  * busy-but-sufficient node never sends a run to provisioning.
  */
@@ -93,54 +96,62 @@ export async function findNodeWithCapacity(
        last_metrics AS lastMetrics,
        last_heartbeat_at AS lastHeartbeatAt,
        agent_version AS agentVersion,
+       ${NODE_DOCKER_MODE_COLUMNS_SQL},
        ${lifetimeCutoff.sql}
      FROM nodes
      WHERE user_id = ? AND status = 'running' AND health_status != 'unhealthy' AND node_role = 'workspace'
-       AND (runtime IS NULL OR runtime != 'cf-container')`
+       AND (runtime IS NULL OR runtime != 'cf-container')
+       AND ${requiredOsConditionSql(requestedReservation.requiredOs)}`
   )
     .bind(...lifetimeCutoff.binds, state.userId)
-    .all<{
-      id: string;
-      vmSize: string;
-      vmLocation: string;
-      cloudProvider: string | null;
-      capacityPoolId: string | null;
-      capacityPoolScope: string | null;
-      capacityPoolRevision: number | null;
-      capacitySourceId: string | null;
-      capacityPoolCandidateId: string | null;
-      placementCredentialSource: string | null;
-      placementCredentialReference: string | null;
-      placementCredentialVersion: number | null;
-      capacityPoolProjectId: string | null;
-      workloadRole: string | null;
-      nodeClass: string | null;
-      providerInstanceId: string | null;
-      observedProviderInstanceType: string | null;
-      observedProviderInstanceVcpuCount: number | null;
-      observedProviderInstanceMemoryMb: number | null;
-      observedProviderInstanceDiskGb: number | null;
-      observedHardwareSource: string | null;
-      providerInstanceType: string | null;
-      providerInstanceVcpuCount: number | null;
-      providerInstanceMemoryMb: number | null;
-      providerInstanceDiskGb: number | null;
-      providerInstanceBootDiskSizeGb: number | null;
-      providerInstanceImage: string | null;
-      providerInstanceArchitecture: string | null;
-      providerInstancePriceDisplay: string | null;
-      providerInstancePriceCurrency: string | null;
-      providerInstancePriceMonthlyCents: number | null;
-      providerInstancePriceHourlyMicros: number | null;
-      placementExplanationJson: string | null;
-      healthStatus: string;
-      lastMetrics: string | null;
-      lastHeartbeatAt: string | null;
-      agentVersion: string | null;
-      pastLifetimeAdmissionCutoff: number;
-    }>();
+    .all<
+      NodeDockerModeState & {
+        id: string;
+        vmSize: string;
+        vmLocation: string;
+        cloudProvider: string | null;
+        capacityPoolId: string | null;
+        capacityPoolScope: string | null;
+        capacityPoolRevision: number | null;
+        capacitySourceId: string | null;
+        capacityPoolCandidateId: string | null;
+        placementCredentialSource: string | null;
+        placementCredentialReference: string | null;
+        placementCredentialVersion: number | null;
+        capacityPoolProjectId: string | null;
+        workloadRole: string | null;
+        nodeClass: string | null;
+        providerInstanceId: string | null;
+        observedProviderInstanceType: string | null;
+        observedProviderInstanceVcpuCount: number | null;
+        observedProviderInstanceMemoryMb: number | null;
+        observedProviderInstanceDiskGb: number | null;
+        observedHardwareSource: string | null;
+        providerInstanceType: string | null;
+        providerInstanceVcpuCount: number | null;
+        providerInstanceMemoryMb: number | null;
+        providerInstanceDiskGb: number | null;
+        providerInstanceBootDiskSizeGb: number | null;
+        providerInstanceImage: string | null;
+        providerInstanceArchitecture: string | null;
+        providerInstancePriceDisplay: string | null;
+        providerInstancePriceCurrency: string | null;
+        providerInstancePriceMonthlyCents: number | null;
+        providerInstancePriceHourlyMicros: number | null;
+        placementExplanationJson: string | null;
+        healthStatus: string;
+        lastMetrics: string | null;
+        lastHeartbeatAt: string | null;
+        agentVersion: string | null;
+        pastLifetimeAdmissionCutoff: number;
+      }
+    >();
 
-  if (!nodes.results.length) return null;
+  if (!nodes.results.length) {
+    // What an earlier look found is gone, and must not explain this one.
+    updatePlacementDiagnostics(state, { hosts: [] });
+    return null;
+  }
 
   const authoritativeNodes = await currentReusableNodeIds(state, rc, nodes.results);
 
@@ -163,6 +174,7 @@ export async function findNodeWithCapacity(
         node.agentVersion,
         rc.env.VM_AGENT_REQUIRED_VERSION
       ),
+      dockerModeRefusal: nodeDockerModeRefusal(node),
       satisfiesTaskResources: nodeSatisfiesTaskResources(node, state),
       authoritative: authoritativeNodes.has(node.id),
       pastLifetimeAdmissionCutoff: node.pastLifetimeAdmissionCutoff === 1,
@@ -183,7 +195,13 @@ export async function findNodeWithCapacity(
     return null;
   }
 
-  candidates.sort((a, b) => compareReusableHosts(state, a, b));
+  // The machine where this chat slept still has its files: no other host is as quick or as complete.
+  const hasItsFiles = (host: RankedReusableNode) =>
+    host.id === state.config.sleptIn?.nodeId &&
+    host.capacityPlacementSnapshot?.nodeClass === 'user-owned';
+  candidates.sort(
+    (a, b) => Number(hasItsFiles(b)) - Number(hasItsFiles(a)) || compareReusableHosts(state, a, b)
+  );
 
   const best = candidates[0];
   if (!best) {

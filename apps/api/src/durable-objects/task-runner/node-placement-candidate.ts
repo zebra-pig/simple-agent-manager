@@ -7,11 +7,16 @@ import {
   type PlacementHostDiagnosticInput,
   type PlacementHostSignals,
   resolveTrustedWorkspaceNodeCapacity,
+  STALE_TELEMETRY_REASON,
   usableMemoryMb,
   type WorkspaceAdmissionPolicy,
 } from '@simple-agent-manager/scheduler-core';
 import { type ResolvedResourceReservation } from '@simple-agent-manager/shared';
 
+import {
+  describeNodeDockerModeRefusal,
+  type NodeDockerModeRefusal,
+} from '../../services/node-docker-mode';
 import { LIFETIME_ADMISSION_CUTOFF_REASON } from '../../services/node-lifetime-admission';
 import type { NodePlacementFields, ReusableNodeSelection } from './node-selection-shared';
 
@@ -22,6 +27,9 @@ export type RankedReusableNode = {
     import('@simple-agent-manager/shared').CapacityPlacementSnapshot | null;
   signals: PlacementHostSignals;
 };
+
+export const OUTSIDE_POOL_REASON = 'Host is outside the current pool allocation authority';
+export const INCOMPATIBLE_AGENT_REASON = 'Host agent version is incompatible';
 
 type ReusableNodeCandidateEvaluation = {
   diagnosticHost: PlacementHostDiagnosticInput;
@@ -36,6 +44,8 @@ type ReusableNodeCandidateInput = {
   usage: ActiveWorkspaceReservationUsage | undefined;
   requestedReservation: ResolvedResourceReservation;
   agentCompatible: boolean;
+  /** Why the node's Docker daemon bars new work (`node-docker-mode.ts`), or null. */
+  dockerModeRefusal: NodeDockerModeRefusal | null;
   satisfiesTaskResources: boolean;
   authoritative: boolean;
   /**
@@ -55,9 +65,21 @@ function candidateSignals(input: ReusableNodeCandidateInput): PlacementHostSigna
   });
 }
 
+/** What rules out a person's own machine before its version and its size count. */
+function machineExclusion(input: ReusableNodeCandidateInput): string | null {
+  // A machine that serves other chats says nothing about this pool, whatever its state.
+  if (!input.selection || !input.authoritative) return OUTSIDE_POOL_REASON;
+  // A machine that is off does not update itself, so its old version says nothing: it is off.
+  const on = parseWorkspaceAdmissionMetrics(input.node, input.policy)?.fresh;
+  return !input.agentCompatible && !on ? STALE_TELEMETRY_REASON : null;
+}
+
 function reusableNodeExclusion(input: ReusableNodeCandidateInput): string | null {
   if (input.pastLifetimeAdmissionCutoff) return LIFETIME_ADMISSION_CUTOFF_REASON;
-  if (!input.agentCompatible) return 'Host agent version is incompatible';
+  const machine = input.node.nodeClass === 'user-owned' ? machineExclusion(input) : null;
+  if (machine) return machine;
+  if (!input.agentCompatible) return INCOMPATIBLE_AGENT_REASON;
+  if (input.dockerModeRefusal) return describeNodeDockerModeRefusal(input.dockerModeRefusal);
   const capacity = resolveTrustedWorkspaceNodeCapacity(input.node);
   if (
     capacity.vcpuCount !== null &&
@@ -77,7 +99,7 @@ function reusableNodeExclusion(input: ReusableNodeCandidateInput): string | null
   if (!input.satisfiesTaskResources) {
     return 'Trusted host hardware does not satisfy the requested resources';
   }
-  if (!input.authoritative) return 'Host is outside the current pool allocation authority';
+  if (!input.authoritative) return OUTSIDE_POOL_REASON;
   return null;
 }
 

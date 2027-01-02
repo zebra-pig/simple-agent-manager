@@ -27,6 +27,9 @@ export interface TimelineSeries {
   /** Bytes per second, averaged over the part of the bucket that has data. */
   ioReadRate: Array<number | null>;
   ioWriteRate: Array<number | null>;
+  sentRate: Array<number | null>;
+  receivedRate: Array<number | null>;
+  networkPartial: boolean[];
   /** Tool calls started in the bucket, as far as the overview knows (raw samples carry none). */
   toolStarts: number[];
   /** OOM kills recorded in the bucket. */
@@ -50,6 +53,9 @@ interface Accumulator {
   ioRead: number;
   ioWrite: number;
   ioCovered: number;
+  networkSent: number;
+  networkReceived: number;
+  networkCovered: number;
   toolStarts: number;
   oomKills: number;
 }
@@ -70,6 +76,9 @@ function emptyAccumulator(): Accumulator {
     ioRead: 0,
     ioWrite: 0,
     ioCovered: 0,
+    networkSent: 0,
+    networkReceived: 0,
+    networkCovered: 0,
     toolStarts: 0,
     oomKills: 0,
   };
@@ -109,6 +118,11 @@ function accumulate(
     acc.ioRead += aggregate.ioReadBytes * share;
     acc.ioWrite += aggregate.ioWriteBytes * share;
     acc.ioCovered += overlap;
+  }
+  if (aggregate.networkSentBytes != null && aggregate.networkReceivedBytes != null) {
+    acc.networkSent += aggregate.networkSentBytes * share;
+    acc.networkReceived += aggregate.networkReceivedBytes * share;
+    acc.networkCovered += overlap * (aggregate.networkCoverage ?? 1);
   }
   acc.toolStarts += aggregate.toolCallStarts * share;
 }
@@ -153,6 +167,9 @@ export function buildSeries(
     workingSetMax: [],
     ioReadRate: [],
     ioWriteRate: [],
+    sentRate: [],
+    receivedRate: [],
+    networkPartial: [],
     toolStarts: [],
     oomKills: [],
     exact: [],
@@ -195,6 +212,9 @@ export function buildSeries(
     const seconds = acc.ioCovered / 1000;
     series.ioReadRate.push(seconds > 0 ? acc.ioRead / seconds : null);
     series.ioWriteRate.push(seconds > 0 ? acc.ioWrite / seconds : null);
+    series.sentRate.push(weightedMean(acc.networkSent * 1000, acc.networkCovered));
+    series.receivedRate.push(weightedMean(acc.networkReceived * 1000, acc.networkCovered));
+    series.networkPartial.push(acc.networkCovered < acc.covered);
     series.toolStarts.push(acc.toolStarts);
     series.oomKills.push(acc.oomKills);
   }
@@ -209,12 +229,21 @@ export interface UsageSummary {
   cpuMaxCores: number | null;
   memoryMaxBytes: number | null;
   workingSetMaxBytes: number | null;
-  ioReadBytes: number;
-  ioWriteBytes: number;
+  /** Null when nothing in the range measured the disk. */
+  ioReadBytes: number | null;
+  ioWriteBytes: number | null;
+  networkSentBytes: number | null;
+  networkReceivedBytes: number | null;
+  networkPartial: boolean;
   oomKills: number;
   toolCallStarts: number;
   /** Every contributing aggregate was a raw sample. */
   exact: boolean;
+}
+
+/** For a machine that cannot tell (a Mac): its samples say 0, which would read as an idle disk. */
+export function withoutDisk(aggregates: readonly ResourceAggregate[]): ResourceAggregate[] {
+  return aggregates.map((one) => ({ ...one, ioReadBytes: null, ioWriteBytes: null }));
 }
 
 /** Totals and peaks over the part of each aggregate inside `[from, to]` (wall clock). */
@@ -235,8 +264,11 @@ export function summarizeUsage(
     cpuMaxCores: acc.cpuMax,
     memoryMaxBytes: acc.memoryMax,
     workingSetMaxBytes: acc.workingSetMax,
-    ioReadBytes: acc.ioRead,
-    ioWriteBytes: acc.ioWrite,
+    ioReadBytes: acc.ioCovered > 0 ? acc.ioRead : null,
+    ioWriteBytes: acc.ioCovered > 0 ? acc.ioWrite : null,
+    networkSentBytes: acc.networkCovered > 0 ? acc.networkSent : null,
+    networkReceivedBytes: acc.networkCovered > 0 ? acc.networkReceived : null,
+    networkPartial: acc.networkCovered < acc.covered,
     oomKills: acc.oomKills,
     toolCallStarts: Math.round(acc.toolStarts),
     exact: acc.covered > 0 && acc.exact,

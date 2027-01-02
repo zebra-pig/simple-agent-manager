@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -274,6 +275,9 @@ func (c *Config) Validate() error {
 	if err := c.Tunnel.validate(c.Port); err != nil {
 		errs = append(errs, err)
 	}
+	if c.Socket != "" && !filepath.IsAbs(c.Socket) {
+		errs = append(errs, fmt.Errorf("VM_AGENT_SOCKET must be an absolute path, got %q", c.Socket))
+	}
 
 	// Control plane URL is required and must be valid
 	if c.ControlPlaneURL == "" {
@@ -385,8 +389,11 @@ func (c *Config) Validate() error {
 		{"MCP_SHORT_COMMAND_TIMEOUT", c.MCPShortCommandTimeout},
 		{"MCP_DIFF_COMMAND_TIMEOUT", c.MCPDiffCommandTimeout},
 		{"MCP_BUILD_PREPARE_TIMEOUT", c.MCPBuildPrepareTimeout},
+		{"AGENT_COPY_PREPARE_TIMEOUT", c.AgentCopyPrepareTimeout},
+		{"AGENT_COPY_INSTALL_TIMEOUT", c.AgentCopyInstallTimeout},
 		{"DEPLOY_PREFLIGHT_COMMAND_TIMEOUT", c.DeployPreflightCommandTimeout},
 		{"LOG_STREAM_PING_WRITE_TIMEOUT", c.LogStreamPingWriteTimeout},
+		{"DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT", c.DevcontainerCacheDownloadTimeout},
 		{"DEVCONTAINER_CACHE_PUSH_TIMEOUT", c.DevcontainerCachePushTimeout},
 		{"ACP_CREDENTIAL_SYNC_TIMEOUT", c.ACPCredentialSyncTimeout},
 		{"ACP_RESTART_ATTEMPT_TIMEOUT", c.ACPRestartAttemptTimeout},
@@ -412,6 +419,12 @@ func (c *Config) Validate() error {
 		errs = append(errs, err)
 	}
 
+	if c.DevcontainerCacheMinFreeBytes < 0 {
+		errs = append(errs, fmt.Errorf("DEVCONTAINER_CACHE_MIN_FREE_BYTES must be >= 0"))
+	}
+	if c.AgentCopyMinFreeBytes < 0 {
+		errs = append(errs, fmt.Errorf("AGENT_COPY_MIN_FREE_BYTES must be >= 0"))
+	}
 	if c.ResourceEventBufferSize <= 0 {
 		errs = append(errs, fmt.Errorf("%s must be > 0", EnvDefaultResourceEventBufferSize))
 	}
@@ -469,12 +482,6 @@ func (c *Config) Validate() error {
 		if c.SessionMaxCount < 1 {
 			errs = append(errs, fmt.Errorf("SESSION_MAX_COUNT must be > 0, got %d", c.SessionMaxCount))
 		}
-		if c.DefaultRows < 1 {
-			errs = append(errs, fmt.Errorf("DEFAULT_ROWS must be > 0, got %d", c.DefaultRows))
-		}
-		if c.DefaultCols < 1 {
-			errs = append(errs, fmt.Errorf("DEFAULT_COLS must be > 0, got %d", c.DefaultCols))
-		}
 
 		// WebSocket buffer sizes
 		if c.WSReadBufferSize < 1 {
@@ -482,27 +489,6 @@ func (c *Config) Validate() error {
 		}
 		if c.WSWriteBufferSize < 1 {
 			errs = append(errs, fmt.Errorf("WS_WRITE_BUFFER_SIZE must be > 0, got %d", c.WSWriteBufferSize))
-		}
-		if c.TerminalWSMaxMessageBytes < 1 {
-			errs = append(errs, fmt.Errorf("TERMINAL_WS_MAX_MESSAGE_BYTES must be > 0, got %d", c.TerminalWSMaxMessageBytes))
-		}
-		if c.TerminalWSReadTimeout <= 0 {
-			errs = append(errs, fmt.Errorf("TERMINAL_WS_READ_TIMEOUT must be > 0, got %s", c.TerminalWSReadTimeout))
-		}
-		if c.TerminalWSPingInterval <= 0 {
-			errs = append(errs, fmt.Errorf("TERMINAL_WS_PING_INTERVAL must be > 0, got %s", c.TerminalWSPingInterval))
-		}
-		if c.TerminalWSPingInterval >= c.TerminalWSReadTimeout {
-			errs = append(errs, fmt.Errorf("TERMINAL_WS_PING_INTERVAL must be less than TERMINAL_WS_READ_TIMEOUT, got %s >= %s", c.TerminalWSPingInterval, c.TerminalWSReadTimeout))
-		}
-		if c.TerminalWSMessageRate < 1 {
-			errs = append(errs, fmt.Errorf("TERMINAL_WS_MESSAGE_RATE must be > 0, got %d", c.TerminalWSMessageRate))
-		}
-		if c.TerminalWSMessageBurst < 1 {
-			errs = append(errs, fmt.Errorf("TERMINAL_WS_MESSAGE_BURST must be > 0, got %d", c.TerminalWSMessageBurst))
-		}
-		if c.TerminalSessionIDMaxLength < 1 {
-			errs = append(errs, fmt.Errorf("TERMINAL_SESSION_ID_MAX_LENGTH must be > 0, got %d", c.TerminalSessionIDMaxLength))
 		}
 	}
 

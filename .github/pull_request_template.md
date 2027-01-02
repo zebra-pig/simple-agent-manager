@@ -9,14 +9,15 @@
 - [ ] `pnpm typecheck`
 - [ ] `pnpm test`
 - [ ] Additional validation run (if applicable)
+- [ ] SonarCloud green on the head commit: the `SonarCloud on PR head` CI job reads it for you; quote its summary line (check run, conclusion, completion time), or link the `SonarCloud exception:` comment it accepted (staging reference, "SonarCloud exception"); put it in a PR comment or your final body edit. The job waits up to 25 minutes from its run's creation for a result still being analysed, then fails on a red, still-running, verdict-less or unreadable result unless it accepted an exception; clear a red with a fix, or with an exception comment and a re-run of the job (no push). A `report-only` warning (no result) is not green either, and neither is a run that has no such job (its merge ref predates the job: update the branch).
 - [ ] If this PR changes candidate selection for a sweep/cron/alarm loop (WHERE clause, status set, join, or equivalent), expected candidate volume and worst-case per-candidate cost are stated in the summary or validation notes (see `.claude/rules/47-control-loop-io-budget.md`)
 
-## Staging Verification (REQUIRED for all code changes — merge-blocking)
+## Staging Verification (merge-blocking)
 
-All checkboxes below are mandatory for any PR that changes runtime code (`.ts`, `.tsx`, `.go`, etc.). Write `N/A: docs-only` ONLY if the PR contains zero runtime code changes. See `.claude/rules/13-staging-verification.md`.
+Check Secret Scan on the ready PR before reserving. If it selects CI proof, link the run and its successful jobs below and omit staging and video. For “Reused verified record”, retain the earlier evidence and check the selected jobs again without reserving. Otherwise complete these checks and attach the MP4 per `scripts/quality/staging-video.md` and rule 13.
 
 - [ ] **Staging deployment green** — this branch deployed through a staging installation's service (`scripts/deploy/staging-service.mjs deploy <installation> --wait` completed) and its smoke tests passed
-- [ ] **Live app verified via Playwright** — logged into `app.sammy.party` (staging) using test credentials and actively tested the application
+- [ ] **Live app verified via Playwright** — signed into the reserved staging or staging2 installation and actively tested the application
 - [ ] **Existing workflows confirmed working** — navigated dashboard, projects, and settings; confirmed no regressions in core flows (pages load, data displays, navigation works, no new console errors)
 - [ ] **New feature/fix verified on staging** — the specific changes in this PR work correctly on the live staging environment (describe what was tested below)
 - [ ] Infrastructure verification completed — VM provisioned and heartbeat confirmed (required for changes to cloud-init, VM agent, DNS, TLS, scripts/deploy). Write `N/A: no infra changes` ONLY if the PR does not touch any infrastructure paths.
@@ -25,7 +26,15 @@ All checkboxes below are mandatory for any PR that changes runtime code (`.ts`, 
 ### Staging Verification Evidence
 
 <!-- Describe what you tested on staging and what you observed. Include API responses, Playwright observations, or links to screenshots uploaded to the SAM project Library. Never commit screenshots or evidence files to the repository. -->
-<!-- If N/A: docs-only, explain why no code was changed. -->
+<!-- Link the current run and list every selected job, including quality suites or both site checks for public prose. Include these on receipt reuse too. -->
+
+### Staging video
+
+<!-- Replace this heading and comment with the verified block from scripts/quality/staging-video.md.
+     Record an annotated MP4 on staging, including backend-only fixes. Show why it matters,
+     changes during development and the decisive result. Zoom in and highlight the evidence.
+     Keep the file in the project Library. Keep a reviewed recording after docs, tests or notes
+     only if Secret Scan validates every intervening commit. Keep UI screenshots below. -->
 
 ## UI Compliance Checklist (Required for UI changes)
 
@@ -126,9 +135,9 @@ If this is not an agent-authored PR, write `N/A: human-authored PR`.
 
 ## CodeRabbit Review Evidence (Required for agent-authored PRs)
 
-When the agent marks the PR ready for review with the first complete candidate, it applies the `coderabbit-review` label (or dispatches the trusted workflow) and waits about 15 minutes, in parallel with CI, local reviewers and staging. The wait ends at once on a `Review skipped`, rate-limit or quota reply. A CodeRabbit review is **not** required. **If CodeRabbit reviews, its feedback blocks merge** until every finding is implemented or explicitly resolved with a reason. **If it does not review** (silence, `Review skipped`, rate limit), record what you observed below and merge on the remaining gates. A missing review never calls for `needs-human-review` or a waiver. See `.claude/rules/25-review-merge-gate.md`.
+When the agent marks the PR ready for review with the first complete candidate, it requests CodeRabbit by hand by dispatching the trusted `coderabbit-bot-review.yml` workflow (and adds the `coderabbit-review` label), confirms the run for this PR succeeded (or retries a failed run once), and waits about 15 minutes, in parallel with CI, local reviewers and staging. The wait ends at once on a `Review skipped`, rate-limit or quota reply. A CodeRabbit review is **not** required. **If CodeRabbit reviews, its feedback blocks merge** until every finding is implemented or explicitly resolved with a reason. **If it does not review** (silence, `Review skipped`, rate limit), record what you observed below and merge on the remaining gates. A missing review never calls for `needs-human-review` or a waiver. See `.claude/rules/25-review-merge-gate.md`.
 
-- [ ] CodeRabbit requested when the PR was marked ready for review
+- [ ] CodeRabbit requested by dispatching `coderabbit-bot-review.yml` when the PR was marked ready for review, and the run for this PR succeeded, or it failed again after one retry (recorded below; the wait then ends)
 - [ ] Waited about 15 minutes (or until a skip, rate-limit or quota reply), or up to about 45 minutes in total while a review CodeRabbit had started was still in progress
 - [ ] Either CodeRabbit reviewed and no CodeRabbit feedback is unresolved, or it did not review and the observed outcome is recorded below
 

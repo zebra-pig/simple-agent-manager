@@ -25,7 +25,11 @@ import { OperationError } from './errors';
 import { createAsk } from './inbox-ask-create-core';
 import type { OperationContext, OperationDeps } from './types';
 
-/** What failed. The dedupe key is `error:<source>:<subjectId>`. */
+/**
+ * What failed. The dedupe key is `error:<source>:<subjectId>`.
+ * `server`: a deployment server that stopped reporting (`scheduled/deployment-server-silence.ts`).
+ * It offers no fix: SAM never acts on a deployment server because it went quiet.
+ */
 export const SYSTEM_ERROR_SOURCES = [
   'task',
   'wake',
@@ -35,6 +39,7 @@ export const SYSTEM_ERROR_SOURCES = [
   // A task that stopped working without finishing and did not resume when SAM woke it
   // (`apps/api/src/scheduled/stalled-task-watch.ts`).
   'stall',
+  'server',
 ] as const;
 export type SystemErrorSource = (typeof SYSTEM_ERROR_SOURCES)[number];
 
@@ -53,6 +58,7 @@ const SOURCE_ACTIONS: Record<SystemErrorSource, readonly InboxErrorAction[]> = {
   automation: ['resume'],
   delivery: ['open_chat'],
   stall: ['open_chat'],
+  server: [],
 };
 
 export function systemErrorKey(source: SystemErrorSource, subjectId: string): string {

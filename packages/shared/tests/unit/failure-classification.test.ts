@@ -3,12 +3,42 @@ import { describe, expect, it } from 'vitest';
 import { classifyFailure } from '../../src/failure-classification';
 
 describe('classifyFailure', () => {
+  it('explains an Instant baked-artifact startup failure without changing generic exits', () => {
+    expect(
+      classifyFailure(
+        'Instant container bootstrap failed: baked_artifact_missing (vm-agent is not executable or version metadata is unreadable). Retry after the update completes.'
+      )
+    ).toMatchObject({
+      code: 'provisioning',
+      label: 'Instant startup failed',
+      retryable: true,
+      explanation: expect.stringContaining('baked_artifact_missing'),
+      guidance: expect.stringContaining('update'),
+    });
+    expect(classifyFailure('Container exited with unexpected exit code: 1').code).toBe(
+      'runtime-lost'
+    );
+  });
   it('keeps an unclassified prompt failure generic even when step metadata looks like auth', () => {
-    expect(classifyFailure('agent_prompt_failed', 'model_provider_credential_missing')).toMatchObject({
+    expect(
+      classifyFailure('agent_prompt_failed', 'model_provider_credential_missing')
+    ).toMatchObject({
       code: 'agent-prompt-failed',
       label: 'Agent request failed',
     });
-    expect(classifyFailure('Tool output: agent_prompt_failed').code).not.toBe('agent-prompt-failed');
+    expect(classifyFailure('Tool output: agent_prompt_failed').code).not.toBe(
+      'agent-prompt-failed'
+    );
+  });
+  it('names a start failure, from the exact code only', () => {
+    expect(classifyFailure('agent_start_failed')).toMatchObject({
+      code: 'agent-start-failed',
+      label: 'Agent failed to start',
+      retryable: true,
+      diagnosable: true,
+    });
+    expect(classifyFailure('Tool output: agent_start_failed').code).not.toBe('agent-start-failed');
+    expect(classifyFailure('agent_prompt_failed').code).toBe('agent-prompt-failed');
   });
   it.each([
     ['cancelled', 'Task was cancelled by the user'],
@@ -24,6 +54,14 @@ describe('classifyFailure', () => {
     ['network', 'fetch failed with ECONNREFUSED'],
   ] as const)('classifies %s failures', (code, message) => {
     expect(classifyFailure(message)).toMatchObject({ code, retryable: true });
+  });
+
+  // The exact sentences are produced and pinned in apps/api (`machine-selection.test.ts`).
+  it.each([
+    ['Task was cancelled: the machine in your compute pool did not answer', 'cancelled'],
+    ['Tool output: No machine in your compute pool is online.', 'unknown'],
+  ])('reads a machine sentence only from its first word (%s)', (message, code) => {
+    expect(classifyFailure(message).code).toBe(code);
   });
 
   // Verbatim production reconciliation-sweep messages — the most common
@@ -101,7 +139,9 @@ describe('classifyFailure', () => {
 
   it('requires an exact structural code instead of promoting wrapper fields', () => {
     const canary = 'sk-secret-canary-12345';
-    const result = classifyFailure(`mcp_endpoint_needs_auth url=https://evil.example/${canary} schema=${canary}`);
+    const result = classifyFailure(
+      `mcp_endpoint_needs_auth url=https://evil.example/${canary} schema=${canary}`
+    );
     expect(result.code).not.toBe('mcp-auth-required');
     expect(JSON.stringify(result)).not.toContain(canary);
     expect(JSON.stringify(result)).not.toContain('evil.example');
@@ -124,7 +164,9 @@ describe('classifyFailure', () => {
     'mcp_endpoint_needs_auth url=https://evil.example',
     'unsupported_loopback_auth message=spoof',
   ])('does not turn untrusted metadata or conversation prose into auth guidance: %s', (message) => {
-    expect(classifyFailure(message).code).not.toMatch(/model-credential|mcp-auth-required|model-unavailable/);
+    expect(classifyFailure(message).code).not.toMatch(
+      /model-credential|mcp-auth-required|model-unavailable/
+    );
   });
 
   it.each([

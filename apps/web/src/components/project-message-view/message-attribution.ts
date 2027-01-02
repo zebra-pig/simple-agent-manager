@@ -1,4 +1,6 @@
 import type {
+  UserMessageAttachment,
+  UserMessageAttachments,
   UserMessageAttribution,
   UserMessageDelivery,
   UserMessageInboxReply,
@@ -32,14 +34,19 @@ function steerFallbackReason(value: unknown): UserMessageDelivery['reason'] {
 /**
  * What became of a message sent with "Steer now", from the server-written transcript
  * metadata (`deliveryIntent`, then `steerOutcome` once the runtime answered). Queued
- * messages carry no delivery chip.
+ * messages carry no pending chip, but terminal delivery failure uses the same feedback.
  */
 export function userMessageDelivery(
   message: Pick<ChatMessageResponse, 'role' | 'toolMetadata'>
 ): UserMessageDelivery | undefined {
   if (message.role !== 'user') return undefined;
   const meta = maybeJsonRecord(message.toolMetadata);
-  if (!meta || meta.deliveryIntent !== 'steer') return undefined;
+  if (!meta) return undefined;
+  if (meta.deliveryState === 'failed' || meta.deliveryState === 'expired') {
+    return { status: 'not_delivered' };
+  }
+  if (meta.deliveryState === 'ambiguous') return { status: 'unconfirmed' };
+  if (meta.deliveryIntent !== 'steer') return undefined;
   switch (meta.steerOutcome) {
     case 'steered':
       return { status: 'steered' };
@@ -121,4 +128,34 @@ export function userMessageInboxReply(
   const ref = nonEmptyString(meta.inboxRef);
   if (!ref) return undefined;
   return { ref, title: nonEmptyString(meta.inboxTitle) };
+}
+
+function sentAttachment(value: unknown): UserMessageAttachment | null {
+  const record = maybeJsonRecord(value);
+  if (!record) return null;
+  const uploadId = nonEmptyString(record.uploadId);
+  const filename = nonEmptyString(record.filename);
+  if (!uploadId || !filename) return null;
+  return {
+    uploadId,
+    filename,
+    size: typeof record.size === 'number' && record.size >= 0 ? record.size : 0,
+    contentType: typeof record.contentType === 'string' ? record.contentType : '',
+  };
+}
+
+/**
+ * The files a person sent with a message, from the transcript metadata the server writes when
+ * it accepts the message (`attachments`). One malformed entry is left out; the rest are shown.
+ */
+export function userMessageAttachments(
+  message: Pick<ChatMessageResponse, 'role' | 'toolMetadata' | 'sessionId'>
+): UserMessageAttachments | undefined {
+  if (message.role !== 'user') return undefined;
+  const meta = maybeJsonRecord(message.toolMetadata);
+  if (!meta || !Array.isArray(meta.attachments)) return undefined;
+  const files = meta.attachments
+    .map(sentAttachment)
+    .filter((file): file is UserMessageAttachment => file !== null);
+  return files.length > 0 ? { sessionId: message.sessionId, files } : undefined;
 }

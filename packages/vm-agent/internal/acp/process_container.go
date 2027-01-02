@@ -83,6 +83,10 @@ func (c containerCapabilities) reason() string {
 }
 
 func containerLaunchConfig(cfg ProcessConfig, caps containerCapabilities) ProcessConfig {
+	if cfg.auditRelay {
+		cfg.AcpArgs = append([]string{"-c", directLocalTools, "sam-agent", cfg.AcpCommand}, cfg.AcpArgs...)
+		cfg.AcpCommand = "sh"
+	}
 	launchCfg := cfg
 	launchCfg.AcpCommand = "sh"
 	grace := cfg.StopGracePeriod
@@ -400,6 +404,10 @@ func (p *AgentProcess) killContainerProcesses(sig syscall.Signal) error {
 	if len(p.containerTargets) == 0 {
 		return snapshotErr
 	}
+	return errors.Join(snapshotErr, p.signalContainerTargets(sig))
+}
+
+func (p *AgentProcess) signalContainerTargets(sig syscall.Signal) error {
 	signal := "TERM"
 	if sig == syscall.SIGKILL {
 		signal = "KILL"
@@ -411,9 +419,9 @@ func (p *AgentProcess) killContainerProcesses(sig syscall.Signal) error {
 	ctx, cancel := context.WithTimeout(context.Background(), p.containerCommandTimeout())
 	defer cancel()
 	if err := exec.CommandContext(ctx, p.dockerCommandPath(), args...).Run(); err != nil {
-		return errors.Join(snapshotErr, fmt.Errorf("signal owned container processes: %w", err))
+		return fmt.Errorf("signal owned container processes: %w", err)
 	}
-	return snapshotErr
+	return nil
 }
 
 // containerCommandTimeout also supports older manually constructed processes.

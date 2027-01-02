@@ -24,6 +24,7 @@ export const GATEWAY_HEADER = {
   upstreamCookie: 'X-SAM-Upstream-Cookie',
   nodeId: 'X-SAM-Node-Id',
   workspaceId: 'X-SAM-Workspace-Id',
+  previewCountry: 'X-SAM-Preview-Country',
 } as const;
 
 const gatewayRequestNonces = new WeakMap<Request, string>();
@@ -70,13 +71,20 @@ export function gatewayDecisionResponse(
   const headers = new Headers({ 'Cache-Control': 'no-store' });
   headers.set(GATEWAY_HEADER.decision, nonce);
   headers.set(GATEWAY_HEADER.upstream, new URL(route.origin).host);
-  headers.set(GATEWAY_HEADER.upstreamUri, `${upstream.url.pathname}${upstream.url.search}`);
+  // Always carries `?`, even with an empty query: Caddy's `rewrite` keeps the client's original
+  // query when the new URI has none, which would restore a `token` the Worker removed.
+  headers.set(
+    GATEWAY_HEADER.upstreamUri,
+    `${upstream.url.pathname}?${upstream.url.search.slice(1)}`
+  );
   // Always present (possibly empty): Caddy replaces the client's Authorization and Cookie with
   // exactly what the Worker would have forwarded, so a stripped credential stays stripped.
   headers.set(GATEWAY_HEADER.upstreamAuthorization, upstream.headers.get('authorization') ?? '');
   headers.set(GATEWAY_HEADER.upstreamCookie, upstream.headers.get('cookie') ?? '');
   headers.set(GATEWAY_HEADER.nodeId, upstream.headers.get('x-sam-node-id') ?? '');
   headers.set(GATEWAY_HEADER.workspaceId, upstream.headers.get('x-sam-workspace-id') ?? '');
+  const country = upstream.headers.get(GATEWAY_HEADER.previewCountry);
+  if (country) headers.set(GATEWAY_HEADER.previewCountry, country);
   return new Response(null, { status: 200, headers });
 }
 

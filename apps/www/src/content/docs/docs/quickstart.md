@@ -86,7 +86,7 @@ later.
 Go to **Settings → Agents** and click **Connect account**. Pick the AI coding agent you want to use — Claude Code, OpenAI Codex, Gemini CLI, Google Antigravity, Mistral Vibe, OpenCode, or Amp — connect it, then give the account a name such as Work or Personal. Depending on the agent, you'll paste an API key or connect a subscription. For Claude Code and Codex, a [guided sign-in](/docs/guides/agents/#connecting-a-subscription-with-guided-sign-in) links your Claude Max/Pro or ChatGPT plan in the browser — no terminal needed. Your credentials stay encrypted in the database — they're never stored as environment variables.
 
 :::note
-You need cloud compute to submit tasks. On an instance someone else runs, the administrator may provide machines. To work without any cloud credential at all, use an agent profile whose runtime is **Instant container** — [Instant sessions](/docs/guides/instant-sessions/) start in seconds but don't build your `.devcontainer` or provide Docker, and publication still requires an explicit request to the agent. If you're self-hosting or the operator requires it, add a [Hetzner API token](https://console.hetzner.cloud/), [Scaleway secret key](https://console.scaleway.com/iam/api-keys), [Vultr API key](https://my.vultr.com/settings/#settingsapi), [Infomaniak application credential](https://docs.infomaniak.cloud/identity/applications_credentials/), [DigitalOcean token](https://cloud.digitalocean.com/account/api/tokens), [UpCloud API subaccount](https://hub.upcloud.com/people/accounts), or GCP credential under **Settings → Infrastructure → Cloud accounts**. See [Bring Your Own Cloud](/docs/guides/creating-workspaces/#where-your-workspaces-run-bring-your-own-cloud) for the full list.
+You need cloud compute to submit tasks. On an instance someone else runs, the administrator may provide machines. You can also [use a Linux computer or a Mac you already have](/docs/guides/own-machines/). To work without any cloud credential at all, use an agent profile whose runtime is **Instant container** — [Instant sessions](/docs/guides/instant-sessions/) start in seconds but don't build your `.devcontainer` or provide Docker, and publication still requires an explicit request to the agent. If you're self-hosting or the operator requires it, add a [Hetzner API token](https://console.hetzner.cloud/), [Scaleway secret key](https://console.scaleway.com/iam/api-keys), [Vultr API key](https://my.vultr.com/settings/#settingsapi), [Infomaniak application credential](https://docs.infomaniak.cloud/identity/applications_credentials/), [DigitalOcean token](https://cloud.digitalocean.com/account/api/tokens), [UpCloud API subaccount](https://hub.upcloud.com/people/accounts), or GCP credential under **Settings → Infrastructure → Cloud accounts**. See [Bring Your Own Cloud](/docs/guides/creating-workspaces/#where-your-workspaces-run-bring-your-own-cloud) for the full list.
 :::
 
 ### 4. Add a Repository
@@ -125,24 +125,23 @@ You don't have to watch the chat while the agent works. The **Dashboard** keeps 
 
 Each card shows the task's status, the project it belongs to, when you submitted it, and when its last message arrived. A dot shows where the task stands: **Active** or **Working** means it is starting up or its machine is running (Active if there was a message in the last 15 minutes), **Sleeping** means it is asleep and can be woken, and **Idle** means nothing is running for it right now. **Waiting** or **Needs you** means the agent hit a usage limit; see [Waiting for a provider limit reset](/docs/guides/session-troubleshooting/#waiting-for-a-provider-limit-reset). A running task isn't necessarily busy — a line below the project name shows its current step, such as **Waiting for follow-up...** when it's your turn. Select a card to open its chat.
 
-A sleeping conversation still counts as active — you can wake it for up to a week — which is why the list is ranked by recent messages rather than by start time: whatever you touched most recently stays on top, and dormant work drops off. The list only includes your own tasks that are queued, in progress, or asleep: finished, cancelled, and failed tasks are left out (even a failed task whose chat you can still wake), and so are teammates' tasks in a shared project. Find those in the project's session list. Anything an agent needs from you (a question, a permission, a secret, a review) lands in your [Inbox](/docs/guides/inbox/), with a notification; so do the **Problems** SAM files when a task fails to start or a chat can't wake. Open **Inbox** in the navigation to answer from one list instead of visiting each chat. A project's [Overview](/docs/guides/project-overview/) shows its share under **Needs you**. To choose which notifications you get, see [Notifications](/docs/guides/notifications/).
+A sleeping conversation still counts as active — you can wake it for up to a week by default — which is why the list is ranked by recent messages rather than by start time: whatever you touched most recently stays on top, and dormant work drops off. The list only includes your own tasks that are queued, in progress, or asleep: finished, cancelled, and failed tasks are left out (even a failed task whose chat you can still wake), and so are teammates' tasks in a shared project. Find those in the project's session list. Anything an agent needs from you (a question, a permission, a secret, a review) lands in your [Inbox](/docs/guides/inbox/), with a notification; so do the **Problems** SAM files when a task fails to start or a chat can't wake. Open **Inbox** in the navigation to answer from one list instead of visiting each chat. A project's [Overview](/docs/guides/project-overview/) shows its share under **Needs you**. To choose which notifications you get, see [Notifications](/docs/guides/notifications/).
 
-That's the whole loop: **pick a repository → chat → ask for a pull request → review it.** No terminal or server setup required.
+That's the whole loop: **pick a repository → chat → ask for a pull request → review it.** No server setup required.
 
 ## Self-Hosting
 
 To run your own SAM you need a Cloudflare account on the **Workers Paid plan** ($5/month, for
 Durable Objects and Containers) and a domain whose DNS Cloudflare manages.
 
-Install with **the installer**: sign in with Cloudflare, pick a domain, approve, and about half an
-hour later your SAM is live, with no GitHub fork and no secrets to copy. For now the hosted
-installer only works for a few accounts, so most people first host the installer in their own
-Cloudflare account, which takes a terminal and a Cloudflare API token. See
-[Install SAM with the installer](/docs/guides/installer/).
+Install with **the installer**. One command puts the installer in your own Cloudflare account,
+which takes a terminal and a small Cloudflare API token. Then, in your browser, you sign in with
+Cloudflare, pick a domain, approve, and about half an hour later your SAM is live, with no GitHub
+fork and no secrets to copy. See [Install SAM with the installer](/docs/guides/installer/).
 
 **Already run SAM from a GitHub fork?** Installing and updating through a fork's GitHub Actions is
 being retired, because it runs your installation's deploy in public CI logs. An installer from 27
-November 2026 or later (for most people, one you host yourself) can
+November 2026 or later, in your own Cloudflare account, can
 [take over](/docs/guides/installer/#move-an-existing-sam-to-the-installer) the SAM your fork deployed, so
 updates come from the installation service in your own account instead. Until you move, the fork
 keeps working as described in the [Self-Hosting Guide](/docs/guides/self-hosting/).

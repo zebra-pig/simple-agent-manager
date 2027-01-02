@@ -4,26 +4,29 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SnapshotCurrent } from '../../hooks/chat-websocket-types';
 import type { WakeProgressUpdate } from '../../hooks/useChatWebSocket';
 import { useChatWebSocket } from '../../hooks/useChatWebSocket';
-import { useTokenRefresh } from '../../hooks/useTokenRefresh';
-import { useWorkspacePorts } from '../../hooks/useWorkspacePorts';
 import type {
   ChatMessageResponse,
   ChatSessionResponse,
   MessageCommentRealtimeEvent,
   SessionStateSnapshot,
 } from '../../lib/api';
-import { getTerminalToken, getTranscribeApiUrl, sendFollowUpPrompt } from '../../lib/api';
+import { getTranscribeApiUrl, sendFollowUpPrompt } from '../../lib/api';
 import type { PromptDeliveryUpdate } from '../../lib/prompt-delivery-update';
 import { deliveryUpdateMetadataPatch } from '../../lib/prompt-delivery-update';
-import { isWorkspaceOperational } from '../../lib/workspace-status-utils';
+import { useRequestsHeld } from '../../lib/request-gate';
 import { DEFAULT_ATTACHMENT_MESSAGE } from '../../pages/project-chat/useAttachments';
-import { optimisticUserMessage, refreshIdleCleanupAfterSend } from './send-follow-up-helpers';
+import {
+  confirmOptimisticSend,
+  discardOptimisticSend,
+  optimisticUserMessage,
+  refreshIdleCleanupAfterSend,
+} from './send-follow-up-helpers';
 import { useSessionDraft } from './session-drafts';
 import { parsePlanContent, useSessionStatusPush } from './session-lifecycle-helpers';
 import { ownedWorkspaceId, resolveSessionViewerCapabilities } from './session-viewer-access';
-import type { AgentActivityState } from './types';
 import { deriveSessionState, IDLE_TIMEOUT_MS, isWorkingActivity } from './types';
 import { useActivityVerifyTimer } from './useActivityVerifyTimer';
+import { useAgentActivityState } from './useAgentActivityState';
 import { useCancelAgentPrompt } from './useCancelAgentPrompt';
 import { useCompletionDockWorking } from './useCompletionDockWorking';
 import { useConnectionRecovery } from './useConnectionRecovery';
@@ -35,6 +38,7 @@ import { useSessionInfrastructure } from './useSessionInfrastructure';
 import type { UseSessionLifecycleResult } from './useSessionLifecycle.types';
 import { useSessionPanels } from './useSessionPanels';
 import { useSessionTranscript } from './useSessionTranscript';
+import { useSessionWorkspacePorts } from './useSessionWorkspacePorts';
 import { useWakeProgress } from './useWakeProgress';
 
 export function useSessionLifecycle(
@@ -42,7 +46,8 @@ export function useSessionLifecycle(
   sessionId: string,
   isProvisioning: boolean,
   _onSessionMutated?: () => void,
-  onCommentEvent?: (event: MessageCommentRealtimeEvent) => void
+  onCommentEvent?: (event: MessageCommentRealtimeEvent) => void,
+  endedWorkspaceId: string | null = null
 ): UseSessionLifecycleResult {
   const transcript = useSessionTranscript(projectId, sessionId);
   const {
@@ -73,30 +78,30 @@ export function useSessionLifecycle(
     uploadError,
   } = useSessionFileUpload({ projectId, sessionId });
 
-  const { workspace, node } = useSessionInfrastructure(ownedWorkspaceId(session));
+  const infrastructureWorkspaceId = ownedWorkspaceId(session);
+  const { workspace, node } = useSessionInfrastructure(
+    infrastructureWorkspaceId === endedWorkspaceId ? null : infrastructureWorkspaceId
+  );
   const draft = useSessionDraft(sessionId);
   const { text: followUp, setText: setFollowUp } = draft;
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
-  const [agentActivity, setAgentActivity] = useState<AgentActivityState>('idle');
+  const {
+    agentActivity,
+    setAgentActivity,
+    promptStartedAt,
+    setPromptStartedAt,
+    steeringSupported,
+    setSteeringSupported,
+    agentRestartStartedAt,
+    setAgentRestartStartedAt,
+    clearActivity,
+    currentPlan,
+    setCurrentPlan,
+    hydratePlan,
+  } = useAgentActivityState();
   const completionDockWorking = useCompletionDockWorking(agentActivity);
   const sleepingWakePendingRef = useRef(false);
-  const [currentPlan, setCurrentPlan] = useState<SessionStateSnapshot['currentPlan']>(null);
-  const [promptStartedAt, setPromptStartedAt] = useState<number | null>(null);
   const [staleNotice, setStaleNotice] = useState(false);
-  // Whether the agent's adapter can take a message mid-turn. Null until the VM agent says;
-  // older VM agents never do, so null keeps Steer on offer as before.
-  const [steeringSupported, setSteeringSupported] = useState<boolean | null>(null);
-  const clearActivity = useCallback(() => {
-    setAgentActivity('idle');
-    setPromptStartedAt(null);
-  }, []);
-  // Every state snapshot (load, fallback poll, activity verification) also carries the
-  // agent's steering capability; a snapshot without it leaves the known value alone.
-  const hydratePlan = useCallback((s: SessionStateSnapshot | null | undefined) => {
-    if (!s) return;
-    setCurrentPlan(s.currentPlan ?? null);
-    if (typeof s.steeringSupported === 'boolean') setSteeringSupported(s.steeringSupported);
-  }, []);
   const handleVerifiedStale = useCallback(() => setStaleNotice(true), []);
   const dismissStaleNotice = useCallback(() => setStaleNotice(false), []);
   const { startVerifyDecayTimer, stopVerifyDecayTimer } = useActivityVerifyTimer({
@@ -110,7 +115,7 @@ export function useSessionLifecycle(
   });
 
   const wake = useWakeProgress(sessionId);
-  const { onSessionUpdated, invalidateStatus } = useSessionStatusPush(
+  const { onSessionUpdated, reconcileStop } = useSessionStatusPush(
     projectId,
     sessionId,
     mergeRecentWindow,
@@ -125,6 +130,9 @@ export function useSessionLifecycle(
       // same commit that flips activity to 'recovering'.
       if (isCurrent('wake')) hydrateWakeProgress(s);
       if (isCurrent('activity')) {
+        setAgentRestartStartedAt(
+          typeof s.agentRestartStartedAt === 'number' ? s.agentRestartStartedAt : null
+        );
         if (isWorkingActivity(s.activity)) {
           setAgentActivity(s.activity);
           setPromptStartedAt(s.promptStartedAt ?? null);
@@ -153,10 +161,11 @@ export function useSessionLifecycle(
     showScrollButton,
     setShowScrollButton,
   } = useSessionPanels();
-  const sessionState = session ? deriveSessionState(session) : 'terminated';
+  const sessionState = session ? deriveSessionState(session, wake.isWaking) : 'terminated';
   const transcribeApiUrl = getTranscribeApiUrl();
 
   // ── DO WebSocket (sole message source) ──
+  const requestsHeld = useRequestsHeld();
   const { connectionState, retry: retryWs } = useChatWebSocket({
     projectId,
     sessionId,
@@ -170,7 +179,7 @@ export function useSessionLifecycle(
     // poll. Opening the socket for that bounded window (and only then — an
     // ordinary sleeping session still connects nothing) is what makes the push
     // half of wake progress actually reach the user.
-    enabled: session?.status === 'active' || wake.isWaking,
+    enabled: !requestsHeld && (session?.status === 'active' || wake.isWaking),
     onMessageAppend: useCallback(
       (append: ChatMessageAppend) => {
         const applied = appendMessageContent(append);
@@ -208,13 +217,14 @@ export function useSessionLifecycle(
       [appendMessages, startVerifyDecayTimer]
     ),
     onSessionStopped: useCallback(() => {
-      invalidateStatus();
+      reconcileStop();
+      if (wake.isWaking) return; // Not final mid-wake: the read says how it goes on.
       setSession((prev) => (prev ? { ...prev, status: 'stopped' } : prev));
       setAgentActivity('idle');
       setPromptStartedAt(null);
       // Stop any pending verify timer so it can't re-arm and flash the bar back on.
       stopVerifyDecayTimer();
-    }, [invalidateStatus, stopVerifyDecayTimer]),
+    }, [reconcileStop, stopVerifyDecayTimer, wake.isWaking]),
     onSessionAccessChanged,
     onCatchUp: useSessionCatchUp(setSession, mergeRecentWindow, hydrateState),
     // What the agent's runtime did with a steer, on its transcript row.
@@ -241,10 +251,16 @@ export function useSessionLifecycle(
       (
         activity: 'prompting' | 'idle' | 'recovering' | 'error',
         promptStartedAt?: number | null,
-        reportedSteeringSupported?: boolean
+        reportedSteeringSupported?: boolean,
+        agentRestartStartedAt?: number | null
       ) => {
         if (reportedSteeringSupported !== undefined)
           setSteeringSupported(reportedSteeringSupported);
+        setAgentRestartStartedAt(
+          activity === 'recovering' && typeof agentRestartStartedAt === 'number'
+            ? agentRestartStartedAt
+            : null
+        );
         const working = activity === 'prompting' || activity === 'recovering';
         setAgentActivity(working ? activity : 'idle');
         setPromptStartedAt(working ? (promptStartedAt ?? Date.now()) : null);
@@ -324,30 +340,13 @@ export function useSessionLifecycle(
     }
   }, [serverSession, serverState, hydrateState, hydratePlan, hydrateWakeProgress]);
 
-  // Token refresh for port scanning
-  const isWorkspaceRunning = isWorkspaceOperational(workspace?.status);
-  const tokenRefreshFetchToken = useCallback(async () => {
-    const wsId = session?.workspaceId;
-    if (!wsId) throw new Error('No workspace ID');
-    return getTerminalToken(wsId);
-  }, [session?.workspaceId]);
-
-  const { token: terminalToken } = useTokenRefresh({
-    fetchToken: tokenRefreshFetchToken,
-    enabled: !!session?.workspaceId && isWorkspaceRunning,
-  });
-
-  const { ports: detectedPorts } = useWorkspacePorts(
-    workspace?.url ?? undefined,
-    session?.workspaceId ?? undefined,
-    terminalToken ?? undefined,
-    workspace?.status
-  );
+  const detectedPorts = useSessionWorkspacePorts(session?.workspaceId, workspace);
 
   useFallbackSessionPoll({
     projectId,
     sessionId,
     session,
+    isWaking: wake.isWaking,
     connectionState,
     mergeRecentWindow,
     sleepingWakePendingRef,
@@ -377,7 +376,8 @@ export function useSessionLifecycle(
       const optimisticMessage = optimisticUserMessage(sessionId, trimmed, deliveryIntent);
       // Attachment display includes canonical workspace paths, so only plain messages get
       // an optimistic row; durable acceptance persists and broadcasts the real one.
-      if (attachmentRefs.length === 0) appendMessages([optimisticMessage]);
+      const optimisticId = attachmentRefs.length === 0 ? optimisticMessage.id : null;
+      if (optimisticId) appendMessages([optimisticMessage]);
       draft.sending(trimmed);
 
       // The transcript row is written by the server when the prompt is accepted (durable
@@ -393,10 +393,12 @@ export function useSessionLifecycle(
         session?.agentSessionId
       ) {
         recovery.resumeAndSend(trimmed, {
-          onDelivered: () => {
+          onDelivered: (sent) => {
+            confirmOptimisticSend(optimisticId, sent, appendMessages);
             draft.delivered(trimmed);
           },
           onFailed: () => {
+            discardOptimisticSend(optimisticId, appendMessages);
             draft.failed(trimmed);
             setAgentActivity('idle');
           },
@@ -404,7 +406,14 @@ export function useSessionLifecycle(
       } else {
         // Forward prompt to the running agent via REST API
         try {
-          await sendFollowUpPrompt(projectId, sessionId, trimmed, attachmentRefs, deliveryIntent);
+          const sent = await sendFollowUpPrompt(
+            projectId,
+            sessionId,
+            trimmed,
+            attachmentRefs,
+            deliveryIntent
+          );
+          confirmOptimisticSend(optimisticId, sent, appendMessages);
           clearAttachments();
           // Delivery confirmed — clear any stale recovery banner and the composer.
           recovery.clearResumeError();
@@ -414,6 +423,7 @@ export function useSessionLifecycle(
           // (composer disabled) or shows the recovery banner otherwise. Reset the
           // working state and keep the composer text so the user can retry.
           recovery.reportDeliveryError(err);
+          discardOptimisticSend(optimisticId, appendMessages);
           draft.failed(trimmed);
           if (wakingSleepingSession) sleepingWakePendingRef.current = false;
           setAgentActivity('idle');
@@ -462,6 +472,7 @@ export function useSessionLifecycle(
     retryWs,
     agentActivity,
     steeringSupported,
+    agentRestartStartedAt,
     completionDockWorking,
     /** True while a wake is in flight (hydrated from D1 or pushed over the socket). */
     isWaking: wake.isWaking,

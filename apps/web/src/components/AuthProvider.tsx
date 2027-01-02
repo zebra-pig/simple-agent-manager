@@ -3,6 +3,7 @@ import { Spinner } from '@simple-agent-manager/ui';
 import {
   createContext,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -19,18 +20,26 @@ import { setUserId } from '../lib/analytics';
 import { GITHUB_REAUTH_REQUIRED_EVENT } from '../lib/api/client';
 import { signOut, useSession } from '../lib/auth';
 import {
+  broadcastAuthRevocation,
+  cleanupAuthSecrets,
+  initAuthBroadcastListener,
+  resetAuthRevoked,
+  teardownAuthBroadcastListener,
+} from '../lib/auth-cleanup';
+import {
   buildLibraryCacheNamespace,
   clearLegacyLibraryCache,
   clearLibraryCache,
 } from '../lib/library-cache';
 import { queryClient } from '../lib/query-client';
 import {
-  broadcastAuthRevocation,
-  cleanupTerminalSecrets,
-  initAuthBroadcastListener,
-  resetAuthRevoked,
-  teardownAuthBroadcastListener,
-} from '../lib/terminal-cleanup';
+  confirmSavedIdentity,
+  rejectSavedIdentity,
+  rememberIdentity,
+  type SavedIdentity,
+  useUnconfirmedIdentity,
+} from '../lib/saved-identity';
+import { SecondFactorChallenge } from './two-factor/SecondFactorChallenge';
 
 interface User {
   id: string;
@@ -49,11 +58,47 @@ interface AuthContextValue {
   isApproved: boolean;
   /** True when BetterAuth is re-checking the session (e.g. after tab regains focus) */
   isRefetching: boolean;
+  /**
+   * Signed in with the first factor only: the account has two-factor on and this session has
+   * not verified it. The API refuses everything but the challenge until it does.
+   */
+  secondFactorPending: boolean;
   sessionError?: string | null;
   retrySession?: () => void;
+  /**
+   * `user` is who was last signed in on this device, not who the server says is signed in: the
+   * session check has not answered yet. A saved chat may be shown; nothing may be sent
+   * (`lib/saved-identity.ts`). `isAuthenticated` stays false until the server confirms.
+   */
+  isUnconfirmed?: boolean;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+/**
+ * The account has two-factor on and this session has not proved it (mirrors
+ * `isSecondFactorPending` in apps/api/src/services/two-factor/session-state.ts). UI only: the
+ * API enforces the same rule on every request.
+ */
+export function isSecondFactorPending(
+  session: { user?: unknown; session?: unknown } | null | undefined
+): boolean {
+  const user = session?.user as { twoFactorEnabled?: unknown } | undefined;
+  if (user?.twoFactorEnabled !== true) return false;
+  const record = session?.session as
+    { twoFactorVerifiedAt?: unknown; twoFactorMethod?: unknown } | undefined;
+  return !record?.twoFactorVerifiedAt || typeof record.twoFactorMethod !== 'string';
+}
+
+/** What the app may show of a remembered user: no email, role, approval status or picture. */
+function unconfirmedUser({ id, name }: SavedIdentity): User {
+  return { id, name, email: '', image: null, role: 'user', status: 'active' };
+}
+
+/** A failed session check that is itself an answer: this session is not accepted. */
+function isSessionRefused(error: { status?: number } | null | undefined): boolean {
+  return error?.status === 401 || error?.status === 403;
+}
 
 interface AuthProviderProps {
   children: ReactNode;
@@ -92,8 +137,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [githubReauthMessage, setGitHubReauthMessage] = useState<string | null>(null);
   // True when the account has no GitHub link at all: signing out cannot fix that, connecting can.
   const [githubNotConnected, setGithubNotConnected] = useState(false);
+  // Set only while this page shows a saved chat and the server has not said who is signed in.
+  const unconfirmed = useUnconfirmedIdentity();
   const [activeCacheNamespace, setActiveCacheNamespace] = useState<string | null | undefined>(
-    undefined
+    () => buildLibraryCacheNamespace(unconfirmed?.identity.id) ?? undefined
   );
 
   // Cache every successful session
@@ -121,6 +168,35 @@ export function AuthProvider({ children }: AuthProviderProps) {
     () => (user ? { ...user, role, status } : null),
     [user, role, status]
   );
+  const secondFactorPending = isSecondFactorPending(effectiveSession);
+  // Until the second factor is verified, nothing of the account's is unlocked: caches,
+  // analytics and connection secrets treat the browser as signed out.
+  const identityId = secondFactorPending ? undefined : enrichedUser?.id;
+  const isSuperadmin = role === 'superadmin';
+  const isApproved = status === 'active' || role === 'superadmin' || role === 'admin';
+
+  // A saved identity stands until the server answers, and an answer is all or nothing: the same
+  // user, approved and past the second factor, or the saved chat goes. A check that failed
+  // (offline, a server error) is not an answer.
+  const isAnswered = Boolean(session?.user) || (!sessionRequestPending && !error);
+  const isRefused = !sessionRequestPending && isSessionRefused(error);
+  const unconfirmedId = unconfirmed?.identity.id;
+  const isConfirmed = isAnswered && identityId !== undefined && isApproved;
+  const isSavedIdentityConfirmed = isConfirmed && identityId === unconfirmedId;
+  const isSavedIdentityRejected =
+    unconfirmed !== null &&
+    (unconfirmed.rejected || (isAnswered && !isSavedIdentityConfirmed) || isRefused);
+  const isUnconfirmed =
+    unconfirmed !== null && !isSavedIdentityRejected && !isSavedIdentityConfirmed;
+
+  // Before paint, so the reads the chat already asked for leave as soon as the answer is known.
+  useLayoutEffect(() => {
+    if (isSavedIdentityRejected) void rejectSavedIdentity();
+    else if (unconfirmedId && isSavedIdentityConfirmed) {
+      confirmSavedIdentity();
+      clearLegacyLibraryCache();
+    }
+  }, [isSavedIdentityConfirmed, isSavedIdentityRejected, unconfirmedId]);
 
   // Initialize BroadcastChannel listener for cross-tab auth revocation
   useEffect(() => {
@@ -128,14 +204,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
     return () => teardownAuthBroadcastListener();
   }, []);
 
-  const nextCacheNamespace = buildLibraryCacheNamespace(enrichedUser?.id);
+  const nextCacheNamespace = buildLibraryCacheNamespace(identityId);
   // A failed cold verification is unknown, not a confirmed signed-out identity.
-  const canResolveCacheNamespace = Boolean(enrichedUser?.id) || (!isPending && !error);
+  const canResolveCacheNamespace =
+    !isSavedIdentityRejected && (Boolean(identityId) || (!isPending && !error));
   const canShowSignedOutVerificationError =
-    activeCacheNamespace === null && !isPending && Boolean(error) && !enrichedUser?.id;
+    activeCacheNamespace === null && !isPending && Boolean(error) && !identityId;
   const isCacheNamespaceTransitioning =
-    activeCacheNamespace === undefined
-      ? canResolveCacheNamespace
+    isUnconfirmed || activeCacheNamespace === undefined
+      ? !isUnconfirmed && canResolveCacheNamespace
       : (!canResolveCacheNamespace && !canShowSignedOutVerificationError) ||
         activeCacheNamespace !== nextCacheNamespace;
 
@@ -146,7 +223,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
   // session never waits at all.
   const isRestoringPersistedQueryCache = useQueryCachePersistence(
     activeCacheNamespace,
-    enrichedUser?.id ?? ''
+    identityId ?? unconfirmedId ?? '',
+    unconfirmed === null
   );
 
   useLayoutEffect(() => {
@@ -156,7 +234,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     const isInitialNamespaceResolution = previousNamespace === undefined;
 
     if (!isInitialNamespaceResolution) {
-      cleanupTerminalSecrets();
+      cleanupAuthSecrets();
       broadcastAuthRevocation();
       if (previousNamespace) clearLibraryCache(previousNamespace);
       // The persisted query cache is namespaced by identity, so the next user
@@ -175,24 +253,45 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [activeCacheNamespace, canResolveCacheNamespace, nextCacheNamespace]);
 
   // Handle bfcache restoration: when the page is restored from cache,
-  // proactively clean up terminal state. cleanupTerminalSecrets() is
+  // proactively clean up connection state. cleanupAuthSecrets() is
   // idempotent, so calling it unconditionally on restore is safe — a
   // still-authenticated user will resetAuthRevoked and re-fetch tokens.
   useEffect(() => {
     const handlePageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        cleanupTerminalSecrets();
-        if (enrichedUser?.id) resetAuthRevoked();
+      // Before the identity is confirmed nothing was fetched, so there is nothing to clean up.
+      if (event.persisted && !isUnconfirmed) {
+        cleanupAuthSecrets();
+        if (identityId) resetAuthRevoked();
       }
     };
     window.addEventListener('pageshow', handlePageShow);
     return () => window.removeEventListener('pageshow', handlePageShow);
-  }, [enrichedUser?.id]);
+  }, [identityId, isUnconfirmed]);
+
+  // Remember who the server confirmed, so the installed app can open their saved chat first next
+  // time. `session` is a dependency so that every fresh answer renews it.
+  const confirmedId = isConfirmed ? identityId : undefined;
+  const confirmedName = enrichedUser?.name ?? null;
+  // A refusal counts too, unless this page is still working for a user confirmed earlier.
+  const hasAnswerToKeep = isAnswered || (isRefused && !identityId);
+  useEffect(() => {
+    if (!hasAnswerToKeep || isSavedIdentityRejected) return;
+    rememberIdentity(confirmedId ? { id: confirmedId, name: confirmedName } : null);
+  }, [confirmedId, confirmedName, hasAnswerToKeep, isSavedIdentityRejected, session]);
 
   // Sync authenticated userId to analytics tracker
   useEffect(() => {
-    setUserId(enrichedUser?.id ?? null);
-  }, [enrichedUser?.id]);
+    setUserId(identityId ?? null);
+  }, [identityId]);
+
+  // After the second factor is verified, refresh the shared session atom past BetterAuth's signed
+  // cookie cache (which still holds the pending copy for up to its maxAge). One read, the atom's
+  // own: a separate uncached read followed by a cached refetch could succeed and then be thrown
+  // away. If this read fails, the atom keeps the pending copy and reports `error`, and the
+  // challenge offers to retry the read (the factor is already spent).
+  const handleSecondFactorVerified = useCallback(async () => {
+    await refetch({ query: { disableCookieCache: true } });
+  }, [refetch]);
 
   useEffect(() => {
     const onGitHubReauthRequired = (event: Event) => {
@@ -230,31 +329,38 @@ export function AuthProvider({ children }: AuthProviderProps) {
     await signOut();
   };
 
-  const isAuthenticated = !!user;
-  const isSuperadmin = role === 'superadmin';
-  const isApproved = status === 'active' || role === 'superadmin' || role === 'admin';
+  const isAuthenticated = !!user && !secondFactorPending;
+  const savedUser = useMemo(
+    () => (unconfirmed ? unconfirmedUser(unconfirmed.identity) : null),
+    [unconfirmed]
+  );
+  const shownUser = isUnconfirmed ? savedUser : enrichedUser;
   const effectiveIsRefetching = isRefetching ?? false;
 
   const value: AuthContextValue = useMemo(
     () => ({
-      user: enrichedUser,
+      user: shownUser,
       isLoading: isPending,
       isAuthenticated,
       isSuperadmin,
       isApproved,
       isRefetching: effectiveIsRefetching,
+      secondFactorPending,
       sessionError: error ? 'Session verification is temporarily unavailable.' : null,
       retrySession: () => {
         void refetch();
       },
+      isUnconfirmed,
     }),
     [
-      enrichedUser,
+      shownUser,
+      isUnconfirmed,
       isPending,
       isAuthenticated,
       isSuperadmin,
       isApproved,
       effectiveIsRefetching,
+      secondFactorPending,
       error,
       refetch,
     ]
@@ -262,7 +368,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   return (
     <AuthContext.Provider value={value}>
-      {isCacheNamespaceTransitioning || isRestoringPersistedQueryCache ? (
+      {secondFactorPending && enrichedUser && !unconfirmed ? (
+        <SecondFactorChallenge
+          email={enrichedUser.email}
+          onVerified={handleSecondFactorVerified}
+          refreshFailed={Boolean(error)}
+        />
+      ) : isSavedIdentityRejected ||
+        isCacheNamespaceTransitioning ||
+        isRestoringPersistedQueryCache ? (
         // Keep the SAME affordance ProtectedRoute was already showing while the
         // session resolved, so restoring the persisted cache continues one
         // uninterrupted spinner instead of unmounting it into a silent blank

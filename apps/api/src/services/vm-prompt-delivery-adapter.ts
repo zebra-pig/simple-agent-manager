@@ -3,6 +3,7 @@ import type {
   VmPromptDeliveryAdapterInput,
 } from '@simple-agent-manager/project-data';
 import {
+  answersPermissionRequest,
   isUrgentMessageClass,
   VM_PROMPT_DELIVERY_PROTOCOL_VERSION,
   type VmPromptDeliveryCapabilities,
@@ -15,24 +16,28 @@ import type { Env } from '../env';
 import { createModuleLogger } from '../lib/logger';
 import { commitContainerWake } from './container-wake-commit';
 import { rejectInboxReplyPermission } from './inbox/reject-reply-permission';
-import { NodeAgentHttpError, sendPromptToAgentOnNode } from './node-agent';
-import { transferPromptAttachments } from './prompt-attachments';
+import { sendPromptToAgentOnNode } from './node-agent';
 import { SubmitResponseSchema } from './vm-prompt-delivery-adapter-schemas';
 import {
   checkpointVmPromptSubmission,
   prepareVmPromptDelivery,
   PromptDeliveryGuardError,
+  transferPreparedPromptAttachments,
 } from './vm-prompt-delivery-preparation';
 import {
   errorMessage,
   getDeliveryCapabilities,
   httpStatus,
+  isMissingActiveAgentSession,
   lookupDeliveryReceipt,
   runSideEffectGuard,
 } from './vm-prompt-delivery-runtime-queries';
+import { mayWakeChat, refuseOutdatedSleepQuestion } from './vm-prompt-delivery-sleep-question';
+import { classifyVmSubmitConflict } from './vm-prompt-delivery-submit-conflict';
 import {
   type ResolveTargetOptions,
   resolveVmPromptDeliveryTarget,
+  SESSION_NOT_AWAKE_REASON,
   type TargetResolution,
   type VmPromptDeliverySourceTaskGuard,
   type VmPromptDeliveryTarget,
@@ -44,14 +49,6 @@ export type { VmPromptDeliverySourceTaskGuard, VmPromptDeliveryTarget };
 export type { VmPromptDeliveryAdapter, VmPromptDeliveryAdapterInput };
 
 const log = createModuleLogger('vm_prompt_delivery_adapter');
-
-function isMissingActiveAgentSession(error: unknown): boolean {
-  return (
-    error instanceof NodeAgentHttpError &&
-    error.statusCode === 404 &&
-    error.responseBody.toLowerCase().includes('no active agent session found')
-  );
-}
 
 export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
   constructor(private readonly env: Env) {}
@@ -70,10 +67,7 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
   ): Promise<PromptDeliveryResult | null> {
     // A permission reply must reject through the existing answer path before target
     // resolution can wake an agent or submission can deliver the person's reason.
-    if (
-      input.claim.message.sourceKind === 'inbox_reply' &&
-      input.claim.message.metadata?.inboxReplyPermission !== undefined
-    ) {
+    if (answersPermissionRequest(input.claim.message)) {
       const denied = await runSideEffectGuard(input);
       if (denied) return denied;
       const rejection = await rejectInboxReplyPermission(this.env, input);
@@ -92,15 +86,29 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
   > {
     const rejection = await this.prepareInboxReply(input);
     if (rejection) return rejection;
+    const outdated = await refuseOutdatedSleepQuestion(this.env, input.claim.message);
+    if (outdated) return outdated;
     const resolution: TargetResolution = input.resolvedTarget
       ? { kind: 'ready', target: input.resolvedTarget }
-      : await this.resolveTarget(input.projectId, input.claim.message.targetSessionId, input);
+      : await this.resolveTarget(input.projectId, input.claim.message.targetSessionId, input, {
+          allowWake: mayWakeChat(input.claim.message.sourceKind),
+        });
     if (resolution.kind === 'guarded') return resolution.result;
     if (resolution.kind === 'failed') {
       return {
         kind: 'failed',
         reason: resolution.reason,
         error: resolution.error,
+        runtimeIdentity: null,
+        capabilities: null,
+      };
+    }
+    if (resolution.kind === 'retry' && resolution.reason === SESSION_NOT_AWAKE_REASON) {
+      // Only `mayWakeChat` leads here. Waiting would hold up every later message to this chat.
+      return {
+        kind: 'failed',
+        reason: 'terminal_target',
+        error: 'The chat went to sleep before this message reached its agent',
         runtimeIdentity: null,
         capabilities: null,
       };
@@ -162,15 +170,18 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
     // File transfer has its own bounded transport timeout. Do not squeeze it
     // into the short capability/readiness probe deadline.
     try {
-      await transferPromptAttachments(this.env, input.claim, target, async () => {
-        const denied = await runSideEffectGuard(input);
-        if (denied) throw new PromptDeliveryGuardError(denied);
-      });
+      await transferPreparedPromptAttachments(this.env, input, target, capabilities);
     } catch (error) {
       if (error instanceof PromptDeliveryGuardError) return error.result;
       return {
-        kind: 'retry',
-        reason: 'not_ready',
+        kind:
+          error !== null &&
+          typeof error === 'object' &&
+          'permanent' in error &&
+          error.permanent === true
+            ? 'failed'
+            : 'retry',
+        reason: 'attachment_transfer',
         error: `Attachment transfer failed: ${errorMessage(error)}`,
         runtimeIdentity: target.runtimeIdentity,
         capabilities,
@@ -193,6 +204,7 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
                 deliveryId: input.claim.message.id,
               }
             : {}),
+          ...(input.claim.message.sourceKind === 'sleep_question' ? { housekeeping: true } : {}),
           ...(input.sourceTaskGuard ? { sourceTaskGuard: input.sourceTaskGuard } : {}),
           beforeExternalMutation: async () => {
             const denied = await runSideEffectGuard(input);
@@ -257,15 +269,25 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
       };
     } catch (error) {
       if (error instanceof PromptDeliveryGuardError) return error.result;
-      const status = httpStatus(error);
-      const conflict = this.parseConflictResponse(error);
-      if (
-        status === 409 &&
-        conflict?.status === 'not_ready' &&
-        conflict.sessionId === target.agentSessionId &&
-        conflict.receipt.deliveryId === input.claim.message.id &&
-        conflict.receipt.runtimeIdentity === capabilities.runtimeIdentity
-      ) {
+      const conflict = classifyVmSubmitConflict(error, {
+        agentSessionId: target.agentSessionId,
+        deliveryId: input.claim.message.id,
+        runtimeIdentity: capabilities.runtimeIdentity,
+      });
+      if (conflict === 'turn_not_saved') {
+        // The VM took nothing: it could not put the turn on record, so it refused and left the
+        // receipt open for the next try. No turn is running, so this is not a busy agent: nothing
+        // is stopped (no onBusyTurn) and an urgent message keeps its ordinary backoff instead of
+        // being re-nudged at once against a VM that cannot save.
+        return {
+          kind: 'retry',
+          reason: 'not_ready',
+          error: 'Target VM could not record the turn and refused the prompt',
+          runtimeIdentity: capabilities.runtimeIdentity,
+          capabilities,
+        };
+      }
+      if (conflict === 'busy') {
         // Urgent classes are allowed to stop the busy turn so they are
         // delivered as the very next prompt instead of parking in retry_wait.
         // The VM's 409 is the only authoritative "turn in flight" evidence —
@@ -291,13 +313,7 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
           capabilities,
         };
       }
-      if (
-        status === 409 &&
-        conflict?.status === 'conflict' &&
-        conflict.sessionId === target.agentSessionId &&
-        conflict.receipt.deliveryId === input.claim.message.id &&
-        conflict.receipt.runtimeIdentity === capabilities.runtimeIdentity
-      ) {
+      if (conflict === 'delivery_conflict') {
         return {
           kind: 'failed',
           reason: 'delivery_conflict',
@@ -320,6 +336,7 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
           capabilities,
         };
       }
+      const status = httpStatus(error);
       if (status === 404 || status === 410) {
         return {
           kind: 'failed',
@@ -427,7 +444,11 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
       chatSessionId,
       input.sourceTaskGuard,
       () => runSideEffectGuard(input),
-      { ...options, isSessionActive: input.isSessionActive }
+      {
+        ...options,
+        requestedAt: input.claim.message.createdAt,
+        isSessionActive: input.isSessionActive,
+      }
     );
   }
 
@@ -457,14 +478,5 @@ export class DefaultVmPromptDeliveryAdapter implements VmPromptDeliveryAdapter {
       input.requestTimeoutMs,
       input.sourceTaskGuard
     );
-  }
-
-  private parseConflictResponse(error: unknown): VmPromptDeliveryResponse | null {
-    if (!(error instanceof NodeAgentHttpError)) return null;
-    try {
-      return v.parse(SubmitResponseSchema, JSON.parse(error.responseBody));
-    } catch {
-      return null;
-    }
   }
 }

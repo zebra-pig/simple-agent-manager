@@ -252,6 +252,34 @@ const MOCK_SYSTEM_INFO = {
   },
 };
 
+const LONG_PANEL_ERROR = `The workspace could not read ${'a-long-directory-name/'.repeat(8)}`;
+const FILE_PANEL_STATES = [
+  {
+    name: 'files',
+    query: 'files=browse&path=.',
+    endpoint: '**/workspaces/ws-theme-1/files/list**',
+    empty: { path: '.', entries: [] },
+    emptyText: 'This directory is empty',
+    back: 'Refresh file listing',
+  },
+  {
+    name: 'changes',
+    query: 'git=changes',
+    endpoint: '**/workspaces/ws-theme-1/git/status**',
+    empty: { staged: [], unstaged: [], untracked: [] },
+    emptyText: 'No changes detected',
+    back: 'Refresh git status',
+  },
+  {
+    name: 'diff',
+    query: 'git=diff&file=README.md&staged=false',
+    endpoint: '**/workspaces/ws-theme-1/git/diff**',
+    empty: { filePath: 'README.md', diff: '' },
+    emptyText: 'No diff available',
+    back: 'Back to file list',
+  },
+];
+
 function fulfill(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 }
@@ -271,7 +299,7 @@ async function setupMocks(page: Page) {
     if (path === '/api/projects/proj-theme-1') return fulfill(route, MOCK_PROJECT);
     if (path === '/api/projects/proj-theme-1/sessions')
       return fulfill(route, { sessions: [], total: 0, hasMore: false });
-    if (path === '/api/terminal/token') {
+    if (path === '/api/workspace-connection/token') {
       return fulfill(route, {
         token: 'workspace-token',
         expiresAt: new Date(Date.now() + 86400000).toISOString(),
@@ -327,7 +355,6 @@ async function setupMocks(page: Page) {
     return fulfill(route, {});
   });
 
-  await page.route('**/terminal/ws**', (route) => route.abort());
   await page.route('**/api/nodes/*/logs/stream**', (route) => route.abort());
 }
 
@@ -357,6 +384,34 @@ async function gotoAuditedPage(page: Page, theme: 'dark' | 'light', path: string
     'data-ui-theme',
     theme === 'dark' ? 'sam' : 'sam-light'
   );
+}
+
+async function auditFileList(
+  page: Page,
+  {
+    refreshLabel,
+    endpoint,
+    file,
+    screenshotName,
+  }: {
+    refreshLabel: string;
+    endpoint: string;
+    file: string;
+    screenshotName: string;
+  }
+) {
+  await page.getByRole('button', { name: 'Back to file list' }).click();
+  const refresh = page.getByRole('button', { name: refreshLabel });
+  await expect(refresh).toBeEnabled();
+  const response = page.waitForResponse((res) => new URL(res.url()).pathname.endsWith(endpoint));
+  await refresh.click();
+  expect((await response).ok()).toBe(true);
+  await expect(refresh).toBeEnabled();
+  await expect(page.getByRole('button', { name: file })).toBeVisible();
+  await assertNoOverflow(page);
+  await screenshot(page, screenshotName);
+  await page.keyboard.press('Escape');
+  await expect(refresh).toHaveCount(0);
 }
 
 for (const theme of ['dark', 'light'] as const) {
@@ -446,6 +501,12 @@ for (const theme of ['dark', 'light'] as const) {
       await expect(page.getByText('theme-tokenized')).toBeVisible({ timeout: 5000 });
       await assertNoOverflow(page);
       await screenshot(page, `workspace-file-${theme}`);
+      await auditFileList(page, {
+        refreshLabel: 'Refresh file listing',
+        endpoint: '/files/list',
+        file: 'README.md',
+        screenshotName: `workspace-files-list-${theme}`,
+      });
     });
 
     test(`workspace diff view uses ${theme} chrome tokens`, async ({ page }) => {
@@ -460,6 +521,49 @@ for (const theme of ['dark', 'light'] as const) {
       });
       await assertNoOverflow(page);
       await screenshot(page, `workspace-diff-${theme}`);
+      await auditFileList(page, {
+        refreshLabel: 'Refresh git status',
+        endpoint: '/git/status',
+        file: 'FileViewerPanel.tsx',
+        screenshotName: `workspace-git-list-${theme}`,
+      });
+    });
+
+    test(`file panels show loading, empty and error states with ${theme} chrome`, async ({
+      page,
+    }) => {
+      await seedTheme(page, theme);
+      await setupMocks(page);
+      for (const panel of FILE_PANEL_STATES) {
+        await page.goto(`/workspaces/ws-theme-1?${panel.query}`);
+        let release = () => {};
+        const held = new Promise<void>((resolve) => (release = resolve));
+        await page.route(panel.endpoint, async (route) => {
+          await held;
+          await fulfill(route, panel.empty);
+        });
+        await page.reload();
+        await expect(page.getByRole('button', { name: panel.back })).toBeVisible();
+        await expect(page.getByRole('status').last()).toBeVisible();
+        await expect(page.getByText(panel.emptyText)).toHaveCount(0);
+        await screenshot(page, `workspace-${panel.name}-loading-${theme}`);
+
+        release();
+        await expect(page.getByText(panel.emptyText)).toBeVisible();
+        await assertNoOverflow(page);
+        await screenshot(page, `workspace-${panel.name}-empty-${theme}`);
+
+        await page.unroute(panel.endpoint);
+        await page.route(panel.endpoint, (route) =>
+          fulfill(route, { error: LONG_PANEL_ERROR }, 500)
+        );
+        await page.reload();
+        await expect(page.getByText(LONG_PANEL_ERROR)).toBeVisible();
+        await expect(page.getByText(panel.emptyText)).toHaveCount(0);
+        await assertNoOverflow(page);
+        await screenshot(page, `workspace-${panel.name}-error-${theme}`);
+        await page.unroute(panel.endpoint);
+      }
     });
 
     test(`node detail uses ${theme} chrome tokens`, async ({ page }) => {

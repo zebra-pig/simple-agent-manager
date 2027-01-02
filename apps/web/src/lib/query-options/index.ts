@@ -73,6 +73,13 @@ export {
   projectSkillsQueryOptions,
 } from './agents';
 export {
+  approvedCommandsQueryKeys,
+  approvedCommandsQueryOptions,
+  hasRunningCommand,
+  isApprovedCommandsMissing,
+  isApprovedCommandsView,
+} from './approved-commands';
+export {
   automationQueryKeys,
   type BoundedList,
   type ChannelCatalog,
@@ -165,6 +172,7 @@ export {
   linkedWorkQueryKeys,
   sessionLinksQueryOptions,
 } from './links';
+export { machineQueryKeys, machinesQueryOptions } from './machines';
 export { mcpConnectionQueryKeys, mcpConnectionsQueryOptions } from './mcp-connections';
 export {
   notificationPreferencesQueryOptions,
@@ -183,9 +191,12 @@ export {
   projectArtifactsEnabledQueryOptions,
   projectCredentialHealthQueryOptions,
   projectDetailQueryOptions,
+  projectFromSavedCopy,
   projectListQueryOptions,
   projectQueryKeys,
   projectRuntimeConfigQueryOptions,
+  savedProjectCopy,
+  savedProjectCopyQueryOptions,
 } from './projects';
 export { reportIssueConfigQueryOptions, reportIssueQueryKeys } from './report-issue';
 export { runReceiptQueryKeys, runReceiptQueryOptions } from './run-receipt';
@@ -198,6 +209,7 @@ export {
 } from './tasks';
 export { trialQueryKeys, trialStatusQueryOptions } from './trial';
 export { triggerQueryKeys, triggersQueryOptions } from './triggers';
+export { twoFactorQueryKeys, twoFactorStatusQueryOptions } from './two-factor';
 export {
   recentWorkflowRunsQueryOptions,
   workflowQueryKeys,

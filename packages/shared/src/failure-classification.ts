@@ -14,6 +14,7 @@ export type FailureCode =
   | 'cancelled'
   | 'input-expired'
   | 'capacity'
+  | 'own-machine'
   | 'provisioning'
   | 'agent-install'
   | 'model-credential-missing'
@@ -23,6 +24,7 @@ export type FailureCode =
   | 'model-unavailable'
   | 'sam-ai-usage-limit'
   | 'provider-overload'
+  | 'agent-start-failed'
   | 'agent-prompt-failed'
   | 'prompt-timeout'
   | 'agent-crash'
@@ -61,6 +63,50 @@ interface FailureRule {
  * classification is worse than `unknown`.
  */
 const FAILURE_RULES: FailureRule[] = [
+  // A person's own machine could not take the run. SAM writes these sentences itself
+  // (`noAvailableMachineError` in the TaskRunner), so they are matched from their first word.
+  {
+    code: 'own-machine',
+    label: 'Your machine is not available',
+    explanation: 'Your own machine did not answer, so the chat could not start.',
+    guidance: 'Turn the machine on and check its connection, then try again.',
+    retryable: true,
+    diagnosable: true,
+    patterns: [
+      /^the machine in [^.]*pool did not answer\b/,
+      /^no machine in [^.]*pool is online\b/,
+    ],
+  },
+  {
+    code: 'own-machine',
+    label: 'Your machine could not take the chat',
+    explanation: 'Your own machine could not take this chat.',
+    guidance:
+      'Open the machine to see its state, stop a chat that is open there, or add another machine to the pool.',
+    retryable: true,
+    diagnosable: true,
+    patterns: [/^no machine in [^.]*pool (has enough free|can take this run)\b/],
+  },
+  {
+    code: 'own-machine',
+    label: 'Your machine is updating',
+    explanation: 'Your own machine was still updating itself to the latest version of SAM.',
+    guidance:
+      'Try again in a few minutes. If this stays, open the machine to see its state, or restart it.',
+    retryable: true,
+    diagnosable: true,
+    patterns: [/^the machine in [^.]*pool is still updating itself\b/],
+  },
+  {
+    code: 'own-machine',
+    label: "Your machine's disk is nearly full",
+    explanation: 'SAM starts no chats on a machine whose disk is nearly full.',
+    guidance:
+      'Delete files you no longer need on the machine, or add another machine to the pool, then try again.',
+    retryable: true,
+    diagnosable: true,
+    patterns: [/^the disk of the machine in [^.]*pool is nearly full\b/],
+  },
   {
     code: 'cancelled',
     label: 'Cancelled',
@@ -148,6 +194,18 @@ const FAILURE_RULES: FailureRule[] = [
     patterns: [/^model_provider_credential_missing$/],
   },
   {
+    // Sent by the VM agent when the agent of a fresh launch fails to start
+    // (`reportInitialAgentStartFailure`): Instant launches, and first launches on a
+    // person's own machine. The chat says why.
+    code: 'agent-start-failed',
+    label: 'Agent failed to start',
+    explanation: 'The agent could not start.',
+    guidance: 'Read why in the chat, for example a missing agent connection, then retry.',
+    retryable: true,
+    diagnosable: true,
+    patterns: [/^agent_start_failed$/],
+  },
+  {
     code: 'agent-prompt-failed',
     label: 'Agent request failed',
     explanation:
@@ -198,6 +256,19 @@ const FAILURE_RULES: FailureRule[] = [
       /temporarily unavailable/,
       /too many requests/,
     ],
+  },
+  {
+    // Same startup category, with guidance specific to a bad Instant image.
+    // Display-time only; automatic retries are owned by the container startup path.
+    code: 'provisioning',
+    label: 'Instant startup failed',
+    explanation:
+      'The Instant image has missing or unreadable startup files (baked_artifact_missing).',
+    guidance:
+      'Retry after the update completes. If it repeats, report the failed Instant image to an administrator.',
+    retryable: true,
+    diagnosable: true,
+    patterns: [/\binstant container bootstrap failed: baked_artifact_missing\b/],
   },
   {
     code: 'agent-install',
@@ -338,6 +409,7 @@ const STRUCTURAL_FAILURE_CODES = new Set<FailureCode>([
   'mcp-auth-required',
   'model-credential-missing',
   'model-credential-rejected',
+  'agent-start-failed',
   'agent-prompt-failed',
   'sam-ai-usage-limit',
 ]);

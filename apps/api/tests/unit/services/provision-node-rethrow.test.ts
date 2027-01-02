@@ -208,6 +208,8 @@ const ENV = {
   },
   OBSERVABILITY_DATABASE: {},
   BASE_DOMAIN: 'example.com',
+  // These tests cover the public-IP path; an unset setting now means Cloudflare Tunnel.
+  VM_AGENT_TRANSPORT: 'vm-public-dns',
   ENVIRONMENT: 'production',
   SAM_INSTALLATION_ID: '0123456789abcdef0123456789abcdef',
   ERROR_REPORT_RESPONSE_MAX_BYTES: '2048',
@@ -954,7 +956,7 @@ describe('provisionNode rethrowProviderError', () => {
     expect(ops.some((o) => o.kind === 'update' && o.set?.status === 'error')).toBe(false);
   });
 
-  it('control: a real permission 403 keeps the error row for the user to see', async () => {
+  it('a real permission 403 proves the create was refused before allocation', async () => {
     stubHetznerCreateResponse(403, {
       code: 'forbidden',
       message: 'insufficient permissions for this request',
@@ -970,15 +972,7 @@ describe('provisionNode rethrowProviderError', () => {
     }).catch((error: unknown) => error);
 
     expect(thrown).toMatchObject({ statusCode: 403, category: 'auth_error' });
-    expect(ops.some((o) => o.kind === 'delete')).toBe(false);
-    expect(ops).toContainEqual({
-      kind: 'update',
-      set: expect.objectContaining({
-        status: 'error',
-        errorMessage:
-          '[hetzner] hetzner API error (403): insufficient permissions for this request',
-      }),
-    });
+    expect(ops.some((o) => o.kind === 'delete')).toBe(true);
   });
 
   it('preserves the ProviderError category and providerCode when re-throwing capacity errors', async () => {

@@ -6,7 +6,8 @@ import {
   readoutAtCursor,
   readoutForRange,
 } from '../../../../src/components/chat/resource-timeline/readout';
-import { buildSeries } from '../../../../src/components/chat/resource-timeline/series';
+import { sampleToAggregate } from '../../../../src/components/chat/resource-timeline/resource-source';
+import { buildSeries, withoutDisk } from '../../../../src/components/chat/resource-timeline/series';
 import { buildTimeAxis, toAxis } from '../../../../src/components/chat/resource-timeline/time-axis';
 import type {
   ResourceAggregate,
@@ -43,7 +44,9 @@ function sample(end: number, cores: number): ResourceAggregate {
 }
 
 const RUNS = [run('ws-1', T0, T0 + HOUR), run('ws-2', T0 + 10 * HOUR, T0 + 11 * HOUR)];
-const SAMPLES = Array.from({ length: 720 }, (_, i) => sample(T0 + (i + 1) * 5 * SECOND, i === 100 ? 3 : 0.5));
+const SAMPLES = Array.from({ length: 720 }, (_, i) =>
+  sample(T0 + (i + 1) * 5 * SECOND, i === 100 ? 3 : 0.5)
+);
 const BASH: ResourceToolSpan = {
   id: 'bash',
   kind: 'execute',
@@ -119,6 +122,57 @@ describe('readoutForRange', () => {
 
     expect(readout.time).toBe('Everything shown');
     expect(readout.context).toBe('All 2h of shown active time');
+  });
+});
+
+describe('disk', () => {
+  const axis = buildTimeAxis(RUNS, 'active');
+  const quiet = SAMPLES.map((one, i) => (i < 60 ? { ...one, ioWriteBytes: 0 } : one));
+  const early = { min: axis.min, max: toAxis(axis, T0 + 4 * MINUTE) };
+  const disk = (samples: ResourceAggregate[]) => {
+    const series = buildSeries(samples, axis, early.min, early.max, 30, 5 * SECOND);
+    const at = toAxis(axis, T0 + 2 * MINUTE);
+    return [
+      readoutAtCursor(at, series, axis, RUNS, [], 5 * SECOND).disk,
+      readoutForRange(early.min, early.max, axis, samples).disk,
+    ];
+  };
+
+  it('shows a quiet stretch as a real zero', () => {
+    expect(disk(quiet)).toEqual(['↑ 0 B/s write · ↓ 0 B/s read', '0 B written · 0 B read']);
+  });
+
+  it('says nothing about a disk that nobody measured, as on a Mac', () => {
+    const mac = SAMPLES.map((one) => ({ ...one, ioWriteBytes: 0 }));
+    expect(disk(withoutDisk(mac))).toEqual(['—', '—']);
+  });
+});
+
+describe('workspace network', () => {
+  const axis = buildTimeAxis([run('ws-1', T0, T0 + 10 * SECOND)], 'active');
+  const raw = { t: T0 + 5 * SECOND, intervalMillis: 5 * SECOND };
+  const first = sampleToAggregate({ ...raw, networkSentBytes: 5120, networkReceivedBytes: 0 });
+  const next = { ...raw, t: raw.t + 5 * SECOND };
+
+  it('distinguishes real zero from a gap and only includes measured time in rates', () => {
+    const data = [first, sampleToAggregate(next)];
+    const series = buildSeries(data, axis, axis.min, axis.max, 2, 5 * SECOND);
+    const read = (at: number) => readoutAtCursor(at, series, axis, RUNS, [], 5 * SECOND).network;
+    expect(read(axis.min)).toBe('↑ 1.0 KB/s · ↓ 0 B/s');
+    expect(read(axis.max)).toBe('—');
+    expect(readoutForRange(axis.min, axis.max, axis, data).network).toBe(
+      '↑ 5.0 KB · ↓ 0 B · partial'
+    );
+    expect(buildSeries(data, axis, axis.min, axis.max, 1, 5 * SECOND).sentRate).toEqual([1024]);
+  });
+
+  it('totals both directions only in the selected window, including idle samples', () => {
+    const data = [
+      first,
+      sampleToAggregate({ ...next, networkSentBytes: 0, networkReceivedBytes: 2048 }),
+    ];
+    expect(readoutForRange(axis.min, axis.max, axis, data).network).toBe('↑ 5.0 KB · ↓ 2.0 KB');
+    expect(readoutForRange(axis.min + 5000, axis.max, axis, data).network).toBe('↑ 0 B · ↓ 2.0 KB');
   });
 });
 

@@ -65,7 +65,9 @@ no revocation list; each use re-reads D1. On the agent side:
   `workspace_reprovision.go` `restartSessionAgentsForWorkspace`,
   `SessionHost.RestartAgentProcessForCredentialRotation`). Never stop or remove the SessionHost:
   the control plane's task-liveness probe fails a task whose agent host is stopped
-  (`task_agent_host_stopped`). Session MCP lists, overrides and task context are kept. Any local
+  (`task_agent_host_stopped`). Session MCP lists, overrides and task context are kept. On an own
+  Linux machine or Mac the machine service exchanges the tokens it keeps (`rotateSamTools`) and the slot
+  agent skips entries that are a stand-in at a local address (`acp.SamMcpEntryIsLocal`). Any local
   check that accepts a workspace JWT must also require the current token's `cgen`
   (`git_credential_callback_auth.go`).
 - Full rule and tests: `.claude/rules/34-vm-agent-callback-auth.md`.
@@ -86,7 +88,6 @@ A route is a VM agent callback if ANY of these are true:
 | `agent-activity-callback.ts`               | `POST /:id/acp-sessions/:sessionId/activity`                                                                                                                           | `session_host_reporting.go:reportActivity()` |
 | `node-acp-heartbeat.ts`                    | `POST /:id/node-acp-heartbeat`                                                                                                                                         | VM agent heartbeat loop                      |
 | `deployment-identity-token.ts`             | `POST /:id/deployment-identity-token`                                                                                                                                  | VM agent deployment identity flow            |
-| `registry-push-credentials-callback.ts`    | `POST /:id/registry-push-credentials`                                                                                                                                  | VM agent registry push flow                  |
 | `compose-image-artifacts-callback.ts`      | `POST /:id/compose-image-artifacts`                                                                                                                                    | VM agent compose artifact reporting          |
 | `compose-publish-release-callback.ts`      | `POST /:id/compose-publish-release`                                                                                                                                    | VM agent compose release reporting           |
 | `deployment-publish-job-callback.ts`       | `POST /:id/deployment-publish-jobs/:jobId/*`                                                                                                                           | VM agent deployment publish reporting        |
@@ -94,6 +95,12 @@ A route is a VM agent callback if ANY of these are true:
 | `../node-lifecycle.ts`                     | `POST /api/nodes/:id/ready`, `POST /api/nodes/:id/heartbeat`, `POST /api/nodes/:id/origin-ca-certificate`, `POST /api/nodes/:id/errors`, diagnostic artifact callbacks | VM agent node lifecycle/error reporting      |
 | `../deploy-release-callback.ts`            | `POST /api/nodes/:id/deploy-release`, `POST /api/nodes/:id/deploy-routes`                                                                                              | VM agent deployment release fetch            |
 | `../deployment-release-events-callback.ts` | `POST /api/nodes/:id/deployment-release-events`                                                                                                                        | `deploy/events.go:reportApplyEvent()`        |
+| `../devcontainer-cache-callback.ts`        | `POST /api/nodes/:id/workspaces/:workspaceId/devcontainer-cache/{download-url,upload-url}`                                                                             | `cache/client.go:askForLink()`               |
+
+`POST /api/machines/enroll`, `POST /api/machines/:nodeId/token`,
+`POST /api/machines/:nodeId/lock-setup`, `POST /api/machines/:nodeId/lock` and
+`POST /api/machines/:nodeId/tool-updates/:id/{start,finish}` are deliberately not callback-JWT routes: a machine calls them with its one-time join code or its
+machine key, to get a callback token or to report on its lock or on an update of its owner's tools.
 
 ### Mounting Order in `index.ts`
 
@@ -103,7 +110,6 @@ app.route('/api/projects', deploymentIdentityTokenRoute);
 app.route('/api/projects', nodeAcpHeartbeatRoute);
 app.route('/api/projects', agentActivityCallbackRoute);
 app.route('/api/projects', taskCallbackRoute);
-app.route('/api/projects', registryPushCredentialsCallbackRoute);
 app.route('/api/projects', composeImageArtifactsCallbackRoute);
 app.route('/api/projects', composePublishReleaseCallbackRoute);
 app.route('/api/projects', deploymentPublishJobCallbackRoute);
@@ -118,6 +124,7 @@ router contains only callback-auth routes:
 // Callback JWT routes — MUST be before session-auth node routes
 app.route('/api/nodes', deployReleaseCallbackRoute);
 app.route('/api/nodes', deploymentReleaseEventsCallbackRoute);
+app.route('/api/nodes', devcontainerCacheCallbackRoute);
 // Session cookie routes
 app.route('/api/nodes', nodesRoutes);
 ```

@@ -177,6 +177,30 @@ const LEGACY_ALLOWED_DUPLICATE_FILES = new Map<string, Map<string, Set<string>>>
         '0263',
         new Set(['0263_inbox_replies.sql', '0263_platform_feedback_triage_idea_ownership.sql']),
       ],
+      // Fork (zebra-pig/simple-agent-manager): its partial task indexes were applied to the
+      // fork's production D1 as 0273/0274 (fork PR #121, 2026-12-19) before upstream
+      // claimed those prefixes. Wrangler tracks exact filenames; renaming would replay them.
+      [
+        '0273',
+        new Set(['0273_provider_limit_parked_index.sql', '0273_two_factor_authentication.sql']),
+      ],
+      [
+        '0274',
+        new Set(['0274_internal_git_remote.sql', '0274_tasks_sleeping_task_mode_index.sql']),
+      ],
+      // PR #3289's machine enrollment table was applied to staging2 (sam2-staging2) as
+      // d1_migrations id 305 on 2026-12-26 at 07:54:18 UTC, before #3288 claimed prefix
+      // 0282 on main. Wrangler tracks exact filenames, so renumbering would replay
+      // CREATE TABLE machine_enrollments against staging2 and abort its migration run.
+      [
+        '0282',
+        new Set(['0282_machine_enrollments.sql', '0282_session_snapshot_sleep_question.sql']),
+      ],
+      // PR #3338's node Docker mode columns were applied to staging2 (sam2-staging2) as
+      // d1_migrations id 310 on 2026-12-28 at 11:09:12 UTC, before #3347 claimed prefix
+      // 0286 on main (staging2 id 312). Wrangler tracks exact filenames, so renumbering
+      // would replay ALTER TABLE nodes ADD COLUMN docker_mode against staging2.
+      ['0286', new Set(['0286_node_docker_mode.sql', '0286_session_snapshot_capture_budget.sql'])],
     ]),
   ],
 ]);

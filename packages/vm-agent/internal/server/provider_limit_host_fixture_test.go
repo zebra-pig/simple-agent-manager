@@ -31,6 +31,7 @@ func TestProviderLimitACPFixtureProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	decoder, encoder := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	prompts := 0
 	for {
 		var request struct {
 			ID     json.RawMessage `json:"id"`
@@ -50,9 +51,32 @@ func TestProviderLimitACPFixtureProcess(t *testing.T) {
 		case "initialize":
 			response["result"] = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true}}
 		case "session/new":
+			if string(wire) == "hangnew" { // a first start that never finishes
+				continue
+			}
 			response["result"] = map[string]any{"sessionId": "fixture-provider-session"}
+			if string(wire) == "lost" {
+				response["result"] = map[string]any{"sessionId": "fixture-new-session"}
+			}
+		case "session/load":
+			if string(wire) == "hangload" { // a conversation that never opens
+				continue
+			}
+			response["result"] = map[string]any{}
+			if string(wire) == "lost" {
+				delete(response, "result")
+				response["error"] = map[string]any{"code": -32603, "message": "no such conversation"}
+			}
 		case "session/prompt":
-			if string(wire) == "success" {
+			prompts++
+			if string(wire) == "hang" || string(wire) == "oncethenhang" && prompts > 1 { // oncethenhang: the first turn ends, later ones never do
+				continue
+			}
+			if string(wire) == "oncethenhang" {
+				response["result"] = map[string]any{"stopReason": "end_turn"}
+				break
+			}
+			if string(wire) == "success" || string(wire) == "lost" {
 				response["result"] = map[string]any{"stopReason": "end_turn"}
 			} else {
 				response["error"] = json.RawMessage(wire)
@@ -110,7 +134,7 @@ func installACPAdapterFixtureShims(t *testing.T, bin string) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-func runProviderWireThroughProductionHost(t *testing.T, name string, wire json.RawMessage, now time.Time, mode string) map[string]any {
+func runProviderWireThroughProductionHost(t *testing.T, name string, wire json.RawMessage, now time.Time, mode string, send ...func(*Server)) map[string]any {
 	t.Helper()
 	bin := t.TempDir()
 	store, err := persistence.Open(filepath.Join(bin, "fixture.db"))
@@ -167,12 +191,16 @@ func runProviderWireThroughProductionHost(t *testing.T, name string, wire json.R
 	if host.Status() != acp.HostReady {
 		t.Fatalf("fixture agent did not initialize: %s", host.Status())
 	}
-	params := json.RawMessage(`{"sessionId":"fixture-provider-session","prompt":[{"type":"text","text":"test-only limit path"}]}`)
-	accepted, ok := host.AcceptPrompt(ctx, json.RawMessage(`1`), params, "fixture-viewer", true, "", nil)
-	if !ok {
-		t.Fatal("fixture prompt was not accepted")
+	if len(send) > 0 {
+		send[0](s)
+	} else {
+		params := json.RawMessage(`{"sessionId":"fixture-provider-session","prompt":[{"type":"text","text":"test-only limit path"}]}`)
+		accepted, ok := host.AcceptPrompt(ctx, json.RawMessage(`1`), params, "fixture-viewer", true, "", nil)
+		if !ok {
+			t.Fatal("fixture prompt was not accepted")
+		}
+		go accepted.Run()
 	}
-	go accepted.Run()
 	select {
 	case body := <-received:
 		return body

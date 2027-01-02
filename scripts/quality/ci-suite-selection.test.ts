@@ -282,12 +282,12 @@ describe('suite filters follow the package dependency graph', () => {
       expect(source, line).not.toBe(workflowSource('ci.yml'));
       return pathFilters(loadWorkflow(source));
     };
-    // A dependency of apps/api only (repo-hosting) and a dependency of apps/web only (terminal).
+    // A dependency of apps/api only (repo-hosting) and a dependency of apps/web only (acp-client).
     expect(closureGaps(api, without('packages/repo-hosting/**'))).toContain(
       'packages/repo-hosting/package.json'
     );
-    expect(closureGaps(web, without('packages/terminal/**'))).toContain(
-      'packages/terminal/package.json'
+    expect(closureGaps(web, without('packages/acp-client/**'))).toContain(
+      'packages/acp-client/package.json'
     );
     // The shared root inputs live in one anchor every suite includes.
     expect(closureGaps(web, without('pnpm-lock.yaml'))).toEqual(['pnpm-lock.yaml']);
@@ -492,8 +492,8 @@ const TABLE: Array<[string, string[], string[]]> = [
   ],
   ['web only', ['apps/web/src/App.tsx'], ['test-web', 'playwright-visual']],
   [
-    'web-only package (terminal)',
-    ['packages/terminal/src/index.ts'],
+    'web-only package (acp-client)',
+    ['packages/acp-client/src/index.ts'],
     ['test-web', 'test-packages', 'playwright-visual'],
   ],
   [
@@ -637,19 +637,30 @@ describe('Test merges only what ran and requires unselected suites to be skipped
  * Before this change (main at 3f88f49b2, same simulator): API only 19, web only 16,
  * shared package 19, lockfile 15 (no Workers suite: the old `api` filter had no root
  * inputs), public site or docs 5, API + web + VM agent + docs 23, every filter 27.
+ * Every ready PR also starts SonarCloud on PR head (+1), which waits for the rest of the
+ * suite through `needs` and then runs for about a minute, so it adds no concurrent load
+ * while the suite runs.
  */
 describe('runner budget (jobs a ready PR starts)', () => {
   const count = (paths: string[]) =>
     jobCount(simulate({ eventName: 'pull_request', filters: filtersFor(paths) }));
 
   it.each([
-    ['API only', ['apps/api/src/index.ts'], 19],
-    ['web only', ['apps/web/src/App.tsx'], 11],
-    ['shared package', ['packages/shared/src/index.ts'], 22],
-    ['lockfile', ['pnpm-lock.yaml'], 22],
-    ['public site or docs', ['apps/www/src/content/docs/docs/index.mdx'], 7],
+    ['API only', ['apps/api/src/index.ts'], 20],
+    ['web only', ['apps/web/src/App.tsx'], 12],
+    ['shared package', ['packages/shared/src/index.ts'], 23],
+    ['lockfile', ['pnpm-lock.yaml'], 23],
+    ['public site or docs', ['apps/www/src/content/docs/docs/index.mdx'], 8],
   ])('a ready %s PR starts the recorded number of jobs', (_, paths, expected) => {
     expect(count(paths)).toBe(expected);
+  });
+
+  // #3338 added a go:embed in VM agent Go source while the filter listed only the Makefile and
+  // go.mod, so Validate Deploy Scripts, whose tests read every embed, never ran. The job-count
+  // limits below are upper bounds and cannot see a job that stopped starting.
+  it('a VM agent Go source change runs Validate Deploy Scripts', () => {
+    const filters = filtersFor(['packages/vm-agent/internal/server/server.go']);
+    expect(simulate({ eventName: 'pull_request', filters }).get('deploy-scripts')).toBe('success');
   });
 
   it('no single-area or shared-package PR starts more than 26 jobs', () => {
@@ -657,9 +668,10 @@ describe('runner budget (jobs a ready PR starts)', () => {
   });
 
   // Realistic multi-area PRs, with their limits. The four-area shape of baseline run
-  // 43734352275 is above 26: 23 before, 27 now. The seventh Workers shard
+  // 43734352275 is above 26: 23 before, 30 now, including the independent VM build. The seventh Workers shard
   // is what brings an API PR to about 10 min, since the Workers shards run alongside the
-  // 8.4 min Test api shards.
+  // 8.4 min Test api shards. Any VM agent path also starts Validate Deploy Scripts (+1 since
+  // 2026-12-29): its tests read the agent tree (go:embed directives, embedded scripts).
   it.each([
     [
       'API, web, VM agent and docs',
@@ -669,20 +681,17 @@ describe('runner budget (jobs a ready PR starts)', () => {
         'packages/vm-agent/main.go',
         'apps/www/src/content/docs/docs/index.mdx',
       ],
-      27,
+      30,
     ],
     [
       'shared package and VM agent',
       ['packages/shared/src/index.ts', 'packages/vm-agent/main.go'],
-      25,
+      28,
     ],
-    // 27: packages/vm-agent/go.mod also starts Validate Deploy Scripts, whose
-    // vm-agent-artifacts.test.ts pins the Go build image to the go directive (a real Go
-    // modules PR already did through go.sum).
     [
       'lockfile, VM agent and Go modules',
       ['pnpm-lock.yaml', 'packages/vm-agent/main.go', 'packages/vm-agent/go.mod'],
-      27,
+      29,
     ],
   ])('a ready %s PR starts at most the recorded number of jobs', (_, paths, limit) => {
     expect(count(paths)).toBeLessThanOrEqual(limit);
@@ -691,10 +700,39 @@ describe('runner budget (jobs a ready PR starts)', () => {
   // 32: the Self-host Email job (landing plan F12) runs only on self-host email paths.
   // 33: the Self-host Live job (landing plan D9) runs only on self-host paths.
   // 34: the Self-host DNS job (multi-box step 1) runs only on box DNS paths.
-  it('a PR that matches every filter starts at most 34 jobs (27 before: four more Workers shards, Self-host Email, Self-host Live, Self-host DNS)', () => {
+  // 35: the independent VM Agent Reproducible Build adds one runner for VM inputs.
+  // 36: SonarCloud on PR head runs on every ready PR, after the rest of the suite.
+  it('a PR that matches every filter starts at most 36 jobs (including the independent VM Agent Reproducible Build)', () => {
     expect(
       jobCount(simulate({ eventName: 'pull_request', filters: allFilters() }))
-    ).toBeLessThanOrEqual(34);
+    ).toBeLessThanOrEqual(36);
+  });
+
+  it('runs VM tests and reproducibility on main, VM inputs, release scripts and workflow edits', () => {
+    const vmJobs = ['vm-agent-test', 'vm-agent-reproducible-build'];
+    for (const path of [
+      'packages/vm-agent/main.go',
+      'scripts/ci/verify-vm-agent-reproducible-build.sh',
+      'scripts/deploy/publish-vm-agent-artifacts.sh',
+      'scripts/deploy/resolve-vm-agent-release.sh',
+      '.github/workflows/ci.yml',
+    ]) {
+      const filters = filtersFor([path]);
+      for (const job of vmJobs) {
+        expect(simulate({ eventName: 'pull_request', filters }).get(job), path).toBe('success');
+        expect(simulate({ eventName: 'pull_request', draft: true, filters }).get(job), path).toBe(
+          'skipped'
+        );
+      }
+    }
+    for (const job of vmJobs) {
+      expect(simulate({ eventName: 'push', filters: [] }).get(job)).toBe('success');
+      expect(
+        simulate({ eventName: 'pull_request', filters: filtersFor(['apps/web/src/App.tsx']) }).get(
+          job
+        )
+      ).toBe('skipped');
+    }
   });
 
   it('the Self-host DNS job starts only for box DNS paths', () => {
@@ -743,6 +781,60 @@ describe('runner budget (jobs a ready PR starts)', () => {
     }
     // Control: a change outside the deploy inputs does not start it.
     expect(jobs(['apps/web/src/main.tsx']).get('deploy-scripts')).not.toBe('success');
+  });
+
+  it('an edit to the Worker bundle check or its ceilings alone runs the check and its test', () => {
+    for (const path of [
+      'scripts/quality/worker-bundle-budget.json',
+      'scripts/quality/check-worker-bundle.ts',
+      'scripts/quality/check-worker-bundle.test.ts',
+    ]) {
+      const jobs = simulate({ eventName: 'pull_request', filters: filtersFor([path]) });
+      expect(jobs.get('typecheck'), path).toBe('success');
+      expect(jobs.get('deploy-scripts'), path).toBe('success');
+    }
+  });
+
+  it.each([
+    'sonarcloud-shipped-mode.test.ts',
+    'sonarcloud-verdict-wait.test.ts',
+    'sonarcloud-exception.test.ts',
+    'sonarcloud-verdict-wait.ts',
+    'check-sonarcloud-head.ts',
+    'check-sonarcloud-head.cli.test.ts',
+  ])('runs the quality suite for a SonarCloud change to %s alone', (file) => {
+    const filters = filtersFor([`scripts/quality/${file}`]);
+    for (const eventName of ['pull_request', 'push'] as const) {
+      expect(simulate({ eventName, filters }).get('deploy-scripts')).toBe('success');
+    }
+    expect(
+      simulate({ eventName: 'pull_request', filters, draft: true }).get('deploy-scripts')
+    ).toBe('skipped');
+  });
+
+  it('keeps unrelated quality scripts out of the SonarCloud selection', () => {
+    const filters = filtersFor(['scripts/quality/check-agent-context-budget.ts']);
+    expect(simulate({ eventName: 'pull_request', filters }).get('deploy-scripts')).toBe('skipped');
+  });
+
+  it('each quality test family used as deploy-scripts proof starts the suite on its own', () => {
+    const suite = loadWorkflow().jobs['deploy-scripts']!;
+    expect(suite.steps?.some((step) => !step.if && step.run === 'pnpm quality:scripts:test')).toBe(
+      true
+    );
+    for (const test of [
+      'deploy-reusable-workflow',
+      'release-commit-selection',
+      'check-worker-bundle',
+      'claude-workflow',
+      'sync-wrangler-config',
+      'do-migration-compatibility',
+    ]) {
+      const filters = filtersFor([`scripts/quality/${test}.test.ts`]);
+      expect(simulate({ eventName: 'pull_request', filters }).get('deploy-scripts'), test).toBe(
+        'success'
+      );
+    }
   });
 
   it('Claude workflow and contract changes select their regression suite', () => {

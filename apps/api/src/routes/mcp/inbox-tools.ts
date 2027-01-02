@@ -36,7 +36,7 @@ import {
   INVALID_PARAMS,
   jsonRpcError,
   type JsonRpcResponse,
-  jsonRpcSuccess,
+  jsonTextResult,
   type McpTokenData,
 } from './_helpers';
 
@@ -102,12 +102,6 @@ function operationContext(
   };
 }
 
-function json(requestId: string | number | null, payload: unknown): JsonRpcResponse {
-  return jsonRpcSuccess(requestId, {
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
-  });
-}
-
 async function run(
   requestId: string | number | null,
   tool: string,
@@ -118,7 +112,7 @@ async function run(
   const resolved = await resolveSource(tokenData, env);
   if ('error' in resolved) return jsonRpcError(requestId, INVALID_PARAMS, resolved.error);
   try {
-    return json(
+    return jsonTextResult(
       requestId,
       await body(operationContext(tokenData, env, requestId), resolved.source)
     );
@@ -235,6 +229,7 @@ export const handleInboxGetItem: Handler = (requestId, params, tokenData, env) =
       ...(params.responseCursor === undefined
         ? {}
         : { responseCursor: params.responseCursor as number }),
+      ...(params.updateCursor === undefined ? {} : { updateCursor: params.updateCursor as string }),
     }),
   }));
 

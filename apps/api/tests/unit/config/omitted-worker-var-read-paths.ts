@@ -48,6 +48,7 @@ import { resolveOrchestratorConfig, resolveSamConfig } from '@simple-agent-manag
 
 import { resolveD1SessionMode } from '../../../src/lib/d1-session';
 import { resolveSearchQueryLimits } from '../../../src/lib/search-query-limits';
+import { AppError } from '../../../src/middleware/error';
 import { getRateLimit } from '../../../src/middleware/rate-limit';
 import { resolveModelId } from '../../../src/routes/ai-proxy-model-resolution';
 import { getMcpLimits } from '../../../src/routes/mcp/_helpers';
@@ -60,11 +61,11 @@ import { getAcpInteractionConfig } from '../../../src/services/acp-interaction-c
 import { buildAcpInteractionRuntimeConfig } from '../../../src/services/acp-interaction-runtime-config';
 import { adminSettingCacheMs, readAdminSettings } from '../../../src/services/admin-settings';
 import { resolveCredentialLimitConfig } from '../../../src/services/credential-limit-events/config';
-import { getCacheConfig as getDevcontainerCacheConfig } from '../../../src/services/devcontainer-cache';
 import { resolveDiagnosisCompletedStepDelayMs } from '../../../src/services/diagnosis-runner-policy';
 import { resolveDiagnosticIncidentConfig } from '../../../src/services/diagnostic-incident-config';
 import { githubTriggerRecoveryConfig } from '../../../src/services/github-trigger-recovery-config';
 import { getRuntimeLimits } from '../../../src/services/limits';
+import { cloudflaredDownload } from '../../../src/services/machine-enrollment';
 import { buildNodeCloudInit } from '../../../src/services/node-provisioning-cloud-init';
 import { provisionsExtensionTransportNodes } from '../../../src/services/node-transport-extension';
 import {
@@ -144,10 +145,10 @@ export const READ_PATHS: readonly ReadPath[] = [
       `${API}/selfhost/reverse-tunnel/env.ts`,
       `${API}/services/node-transport-extension.ts`,
     ],
-    read: (env) => {
+    read: async (env) => {
       let boot: string;
       try {
-        boot = buildNodeCloudInit({
+        boot = await buildNodeCloudInit({
           env: asEnv({ ...env, BASE_DOMAIN: 'example.com' }),
           node: { id: 'node-probe', userId: 'user-probe' },
           runtimeIncarnationId: null,
@@ -190,6 +191,19 @@ export const READ_PATHS: readonly ReadPath[] = [
         isReverseTunnelInstallation(asEnv(env)),
         provisionsExtensionTransportNodes(asEnv(env)),
       ];
+    },
+  },
+  {
+    label: "tunnel connector of a person's own machine",
+    sources: [`${API}/services/machine-enrollment.ts`],
+    read: (env) => {
+      try {
+        return cloudflaredDownload(asEnv(env), { os: 'linux', arch: 'amd64' });
+      } catch (error) {
+        // A release without pinned checksums is refused, never passed on to a machine.
+        if (!(error instanceof AppError)) throw error;
+        return error.message;
+      }
     },
   },
   {
@@ -380,20 +394,6 @@ export const READ_PATHS: readonly ReadPath[] = [
     label: 'getVmAdmissionConfig',
     sources: [`${API}/services/vm-admission-control-types.ts`],
     read: (env) => getVmAdmissionConfig(asEnv(env)),
-  },
-  {
-    // The cache config only exists once the cache is on and has an account to mint against.
-    label: 'devcontainer cache config',
-    sources: [`${API}/services/devcontainer-cache.ts`],
-    read: (env) =>
-      getDevcontainerCacheConfig(
-        asEnv({
-          ...env,
-          DEVCONTAINER_CACHE_ENABLED: 'true',
-          CF_ACCOUNT_ID: 'account',
-          CF_API_TOKEN: 'token',
-        })
-      ),
   },
   {
     label: 'resolveCleanupConfig',

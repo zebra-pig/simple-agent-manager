@@ -14,8 +14,10 @@ export const DEFAULT_VM_INCIDENT_RECONCILE_BATCH_SIZE = 50;
 export const MIN_VM_INCIDENT_RECONCILE_BATCH_SIZE = 6;
 const RESERVED_R2_TOP_LEVEL_PREFIXES = new Set([
   'agents',
+  'chat-attachments',
   'cli',
   'compose-image-artifacts',
+  'devcontainer-cache',
   'library',
   'session-snapshots',
   'temp-uploads',

@@ -2,6 +2,7 @@ import { useQueries, useQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 
 import type { ResourceHistorySource } from './resource-source';
+import { withoutDisk } from './series';
 import { buildTimeAxis, type TimeAxis, type TimeAxisMode, toReal } from './time-axis';
 import type {
   ResourceAggregate,
@@ -35,6 +36,8 @@ export interface ResourceTimelineData {
   axis: TimeAxis;
   /** Best available data for the window: raw samples where downloaded, overview elsewhere. */
   aggregates: ResourceAggregate[];
+  /** Complete deltas for range totals when detail omits some samples. */
+  networkTotals?: ResourceAggregate[];
   /** Whole-session overview (stable while zooming), for peaks and session totals. */
   overview: ResourceAggregate[];
   /** The whole session at the best detail loaded so far: raw samples where fetched, overview elsewhere. */
@@ -84,6 +87,12 @@ function combineChunkQueries(
       .length,
     failed: results.filter((result) => result.isError).length,
   };
+}
+
+/** The best a chunk has: its samples where downloaded, its overview until then. */
+function bestOf(chunk: ResourceChunkRef, detail: ResourceChunkDetail | undefined) {
+  if (!detail) return chunk.overview;
+  return chunk.diskUnmeasured ? withoutDisk(detail.samples) : detail.samples;
 }
 
 /** Duration of the chunk's coarsest overview aggregate — what the overview can resolve. */
@@ -142,26 +151,34 @@ export function useResourceTimelineData(
 
   const overview = useMemo(() => index.chunks.flatMap((chunk) => chunk.overview), [index.chunks]);
 
-  const { aggregates, toolSpans } = useMemo(() => {
+  const { aggregates, networkTotals, toolSpans } = useMemo(() => {
     const merged: ResourceAggregate[] = [];
+    const totals: ResourceAggregate[] | undefined = details.some((d) => d?.downsampled)
+      ? []
+      : undefined;
     const spans: ResourceToolSpan[] = [];
     visibleChunks.forEach((chunk, position) => {
       const detail = details[position];
-      merged.push(...(detail ? detail.samples : chunk.overview));
+      const points = bestOf(chunk, detail);
+      merged.push(...points);
+      // Spike selection preserves gauges but omits byte deltas. Keep the
+      // overview for those chunks alone so full-resolution neighbours stay precise.
+      totals?.push(...(detail?.downsampled ? chunk.overview : points));
       if (detail) spans.push(...detail.toolSpans);
     });
-    return { aggregates: merged, toolSpans: spans };
+    return { aggregates: merged, networkTotals: totals, toolSpans: spans };
   }, [visibleChunks, details]);
 
   const sessionAggregates = useMemo(() => {
     const loaded = new Map(visibleChunks.map((chunk, position) => [chunk.id, details[position]]));
-    return index.chunks.flatMap((chunk) => loaded.get(chunk.id)?.samples ?? chunk.overview);
+    return index.chunks.flatMap((chunk) => bestOf(chunk, loaded.get(chunk.id)));
   }, [index.chunks, visibleChunks, details]);
 
   return {
     index,
     axis,
     aggregates,
+    networkTotals,
     overview,
     sessionAggregates,
     toolSpans,

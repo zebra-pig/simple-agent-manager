@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/workspace/vm-agent/internal/agentsessions"
+	"github.com/workspace/vm-agent/internal/childenv"
 	"github.com/workspace/vm-agent/internal/config"
 	"github.com/workspace/vm-agent/internal/container"
 	"github.com/workspace/vm-agent/internal/resourcemon"
@@ -341,7 +341,7 @@ func (s *Server) stopEvictionContainer(ctx context.Context, containerID string) 
 	}
 
 	cmd := exec.CommandContext(stopCtx, container.DockerCLIPath(), evictionDockerStopArgs(stopSeconds, containerID)...)
-	cmd.Env = append(os.Environ(), evictionDockerSafePath)
+	cmd.Env = append(childenv.Environ(), evictionDockerSafePath)
 	cmd.WaitDelay = stopTimeout
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -404,11 +404,7 @@ func (s *Server) finishLocalWorkspaceEviction(result resourcemon.EvictionResult)
 	current.ProvisioningActive = false
 	current.ReadyCallbackPending = false
 	current.UpdatedAt = nowUTC()
-	ptyManager := current.PTY
 	s.workspaceMu.Unlock()
-	if ptyManager != nil {
-		ptyManager.CloseAllSessions()
-	}
 
 	if s.agentSessions != nil {
 		for _, session := range s.agentSessions.List(workspaceID) {

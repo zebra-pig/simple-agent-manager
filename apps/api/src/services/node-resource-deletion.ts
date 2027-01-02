@@ -164,15 +164,25 @@ export async function deleteNodeResources(
   }
 
   if (userOwned) {
+    // The machine's service stops its workspaces when it hears of this (`slotManager.removed` in the
+    // VM agent), and there is no server to delete. Without this proof a sleeping chat could never
+    // wake elsewhere (`assertReplacementDeletionConfirmed`) or be archived.
     await db
       .update(schema.workspaces)
-      .set({ status: 'deleted', updatedAt: now })
+      .set({
+        status: 'deleted',
+        errorMessage: null,
+        runtimeDeletionConfirmedAt: now,
+        runtimeDeletionProof: 'node_runtime_terminated',
+        updatedAt: now,
+      })
       .where(and(eq(schema.workspaces.nodeId, nodeId), eq(schema.workspaces.userId, userId)));
     await finalizeWorkspaceLifecycleClosure(env, {
       nodeId,
       userId,
       agentSessionStatus: 'completed',
       nowIso: now,
+      machineRemoved: true,
       reason: 'delete_node_resources_user_owned',
     });
     return result;
@@ -196,6 +206,7 @@ export async function deleteNodeResources(
     userId,
     agentSessionStatus: 'completed',
     nowIso: now,
+    machineRemoved: true,
     reason: 'delete_node_resources_strict_proof',
   });
   return result;

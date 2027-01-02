@@ -7,15 +7,18 @@ import {
   WORKSPACE_ADMISSION_EMPTY_NODE_OVERHEAD_TOLERANCE_MB,
   type WorkspaceAdmissionPolicy,
 } from '@simple-agent-manager/scheduler-core';
-import { resolveResourceReservation } from '@simple-agent-manager/shared';
+import { REQUIRED_OS_VALUES, resolveResourceReservation } from '@simple-agent-manager/shared';
 
+import { NODE_DOCKER_MODE_ADMISSION_SQL } from './node-docker-mode';
 import { lifetimeAdmissionCutoffSql } from './node-lifetime-admission';
 import { buildPlacementAuthoritySqlPredicate } from './placement-authority';
 import { buildProvisionedNodeHoldSqlPredicate } from './provisioned-node-ownership';
+import { requiredOsConditionSql } from './required-os';
 import type { WorkspacePlacementInput } from './workspace-placement';
 import {
   ACTIVE_WORKSPACE_RESERVATION_STATUS_SQL,
   RESOURCE_REQUIREMENTS_SOURCE_SQL,
+  startupQueueWorkspaceSql,
 } from './workspace-reservation-usage';
 
 /** Shared admission reads and parameter ordering for both atomic workspace mutations. */
@@ -50,7 +53,7 @@ export function buildWorkspaceAdmissionSql(
     projectId: input.projectId,
     nodeRole: 'workspace',
     workloadRole: 'workspace',
-    nodeClass: input.authorityNodeClass ?? 'managed',
+    nodeClass: input.authorityNodeClass,
     capacityPlacementSnapshot: input.capacityPlacementSnapshot ?? null,
     requireProjectMembership: true,
     authorityMode: 'existing-node',
@@ -111,6 +114,8 @@ export function buildWorkspaceAdmissionSql(
            AND n.user_id = ?
            AND n.status = 'running'
            AND n.node_role = 'workspace'
+           ${NODE_DOCKER_MODE_ADMISSION_SQL}
+           AND ${requiredOsConditionSql(resolvedReservation.requiredOs, 'n')}
             ${capacityPredicate.sql}
             ${hold.sql}
            ${lifetimeCutoff.sql}
@@ -134,7 +139,7 @@ export function buildWorkspaceAdmissionSql(
        active_reservations AS (
          SELECT
            COUNT(w.id) AS active_count,
-           COALESCE(SUM(CASE WHEN w.status = 'creating' THEN 1 ELSE 0 END), 0) AS startup_backlog,
+           COALESCE(SUM(CASE WHEN ${startupQueueWorkspaceSql('w')} THEN 1 ELSE 0 END), 0) AS startup_backlog,
            COALESCE(SUM(CASE
              WHEN w.id IS NULL THEN 0
              WHEN ${validReservationJsonSql('w.resolved_reservation_json')} THEN 0
@@ -269,6 +274,8 @@ function validReservationJsonSql(expression: string): string {
     AND json_type(${expression}, '$.diskMb') = 'integer'
     AND json_extract(${expression}, '$.diskMb') >= 0
     AND json_type(${expression}, '$.exclusiveNode') IN ('true', 'false')
+    AND (json_type(${expression}, '$.requiredOs') IS NULL OR
+      json_extract(${expression}, '$.requiredOs') IN ('${REQUIRED_OS_VALUES.join("','")}'))
     AND json_type(${expression}, '$.source') = 'text'
     AND json_extract(${expression}, '$.source') IN (${RESOURCE_REQUIREMENTS_SOURCE_SQL}))`;
 }
@@ -341,7 +348,8 @@ function finalMeasuredPressurePredicateSql(): string {
       AND ${validCreatingWorkspacesSql()}
       -- CPU is compressible: bootstrap load must not veto the first reservation.
       -- Read occupancy in this claim so a concurrent co-tenant cannot bypass it.
-      AND (active.active_count = 0 OR (
+      -- A person's own machine has no ceiling, as in evaluateWorkspaceReservationCapacity.
+      AND (active.active_count = 0 OR n.node_class = 'user-owned' OR (
         ((CAST(json_extract(n.metrics_json, '$.cpuLoadAvg1') AS REAL) / n.trusted_provider_instance_vcpu_count) * 100)
           < policy.cpu_threshold_percent
       ))

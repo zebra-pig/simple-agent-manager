@@ -2,32 +2,12 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
-
-func loadCallbackToken() (string, error) {
-	tokenFile := strings.TrimSpace(os.Getenv("CALLBACK_TOKEN_FILE"))
-	if tokenFile == "" {
-		return getEnv("CALLBACK_TOKEN", ""), nil
-	}
-
-	data, err := os.ReadFile(tokenFile)
-	if err != nil {
-		return "", fmt.Errorf("read callback token file: %w", err)
-	}
-
-	token := strings.TrimSpace(string(data))
-	if token == "" {
-		return "", errors.New("callback token file is empty")
-	}
-
-	return token, nil
-}
 
 // Load reads configuration from environment variables.
 func Load() (*Config, error) {
@@ -62,18 +42,31 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	devcontainerCacheMinFreeBytes, err := getEnvInt64Strict("DEVCONTAINER_CACHE_MIN_FREE_BYTES", DefaultDevcontainerCacheMinFreeBytes)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
+		AgentCredentialRetry:          loadAgentCredentialRetry(),
+		AgentCredentialRequestTimeout: positiveDurationOr(getEnvDuration("AGENT_CREDENTIAL_REQUEST_TIMEOUT", DefaultAgentCredentialRequestTimeout), DefaultAgentCredentialRequestTimeout),
 		// Node role
 		Role: getEnv("NODE_ROLE", RoleWorkspace),
 
 		// Default values
 		Port:           getEnvInt("VM_AGENT_PORT", 8080),
 		Host:           getEnv("VM_AGENT_HOST", "0.0.0.0"),
+		Socket:         getEnv("VM_AGENT_SOCKET", ""),
 		AllowedOrigins: getEnvStringSlice("ALLOWED_ORIGINS", nil), // Parsed from comma-separated list
 
 		ControlPlaneURL: controlPlaneURL,
 		JWKSEndpoint:    getEnv("JWKS_ENDPOINT", ""),
+
+		NodeControlPlaneURL:     getEnv("NODE_CONTROL_PLANE_URL", controlPlaneURL),
+		ResumeSessionsOnStart:   getEnvBool("RESUME_SESSIONS_ON_START", false),
+		WorkspaceFilesKept:      getEnvBool("WORKSPACE_FILES_KEPT", false),
+		ChatProcessLimit:        getEnv("SAM_CHAT_PROCESS_LIMIT", ""),
+		GitCredentialHelperPath: getEnv("GIT_CREDENTIAL_HELPER_PATH", DefaultGitCredentialHelperPath),
 
 		// JWT settings - derived from control plane URL by default
 		JWTAudience: getEnv("JWT_AUDIENCE", "workspace-terminal"),
@@ -88,6 +81,9 @@ func Load() (*Config, error) {
 		NodeID:                              getEnv("NODE_ID", getEnv("WORKSPACE_ID", "")),
 		WorkspaceID:                         getEnv("WORKSPACE_ID", ""),
 		CallbackToken:                       callbackToken,
+		CallbackTokenFile:                   strings.TrimSpace(os.Getenv("CALLBACK_TOKEN_FILE")),
+		NodeCallbackRepairMinInterval:       positiveDurationOr(getEnvDuration("NODE_CALLBACK_REPAIR_MIN_INTERVAL", DefaultNodeCallbackRepairMinInterval), DefaultNodeCallbackRepairMinInterval),
+		NodeCallbackRepairBodyBytes:         getBoundedPositiveEnvInt("NODE_CALLBACK_REPAIR_BODY_BYTES", DefaultNodeCallbackRepairBodyBytes, MaxNodeCallbackRepairBodyBytes),
 		BootstrapToken:                      getEnv("BOOTSTRAP_TOKEN", ""),
 		Repository:                          repository,
 		Branch:                              getEnv("BRANCH", "main"),
@@ -111,13 +107,18 @@ func Load() (*Config, error) {
 		SessionCleanupInterval:                     getEnvDuration("SESSION_CLEANUP_INTERVAL", 1*time.Minute),
 		SessionMaxCount:                            getEnvInt("SESSION_MAX_COUNT", 100),
 		SessionSnapshotOperationTimeout:            getEnvDuration("SESSION_SNAPSHOT_OPERATION_TIMEOUT", DefaultSessionSnapshotOperationTimeout),
+		SessionSnapshotHomeRetryTimeout:            getEnvDuration("SESSION_SNAPSHOT_HOME_RETRY_TIMEOUT", DefaultSessionSnapshotHomeRetryTimeout),
+		SessionSnapshotHomeRetryInterval:           getEnvDuration("SESSION_SNAPSHOT_HOME_RETRY_INTERVAL", DefaultSessionSnapshotHomeRetryInterval),
 		SessionSnapshotProgressReportInterval:      getEnvDuration("SESSION_SNAPSHOT_PROGRESS_REPORT_INTERVAL", DefaultSessionSnapshotProgressReportInterval),
 		SessionSnapshotProgressReportTimeout:       getEnvDuration("SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT", DefaultSessionSnapshotProgressReportTimeout),
 		SessionSnapshotUploadResponseHeaderTimeout: getEnvDuration("SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT", DefaultSessionSnapshotUploadResponseHeaderTimeout),
-		CookieName:                                 getEnv("COOKIE_NAME", "vm_session"),
-		CookieSecure:                               getEnvBool("COOKIE_SECURE", true),
+		CookieName:   getEnv("COOKIE_NAME", "vm_session"), // the Worker scopes vm_session* by name (apps/api/src/lib/workspace-session-cookies.ts)
+		CookieSecure: getEnvBool("COOKIE_SECURE", true),
 
-		HeartbeatInterval: getEnvDuration("HEARTBEAT_INTERVAL", 60*time.Second),
+		HeartbeatInterval:     getEnvDuration("HEARTBEAT_INTERVAL", DefaultNodeHeartbeatInterval),
+		NodeCallbackRetryMax:  positiveDurationOr(getEnvDuration("NODE_CALLBACK_RETRY_MAX", DefaultNodeCallbackRetryMax), DefaultNodeCallbackRetryMax),
+		NodeReadyRetryInitial: positiveDurationOr(getEnvDuration("NODE_READY_RETRY_INITIAL", DefaultNodeReadyRetryInitial), DefaultNodeReadyRetryInitial),
+		NodeReadyMaxAttempts:  getBoundedPositiveEnvInt("NODE_READY_MAX_ATTEMPTS", DefaultNodeReadyMaxAttempts, MaxNodeReadyMaxAttempts),
 
 		// HTTP server timeouts - configurable per constitution
 		HTTPReadTimeout:     getEnvDuration("HTTP_READ_TIMEOUT", 15*time.Second),
@@ -125,29 +126,18 @@ func Load() (*Config, error) {
 		HTTPIdleTimeout:     getEnvDuration("HTTP_IDLE_TIMEOUT", 60*time.Second),
 		HTTPCallbackTimeout: getEnvDuration("HTTP_CALLBACK_TIMEOUT", DefaultHTTPCallbackTimeout),
 
-		// WebSocket buffer sizes and terminal socket limits - configurable per constitution
-		WSReadBufferSize:           getEnvInt("WS_READ_BUFFER_SIZE", 1024),
-		WSWriteBufferSize:          getEnvInt("WS_WRITE_BUFFER_SIZE", 1024),
-		TerminalWSMaxMessageBytes:  int64(getEnvInt("TERMINAL_WS_MAX_MESSAGE_BYTES", DefaultTerminalWSMaxMessageBytes)),
-		TerminalWSReadTimeout:      getEnvDuration("TERMINAL_WS_READ_TIMEOUT", DefaultTerminalWSReadTimeout),
-		TerminalWSPingInterval:     getEnvDuration("TERMINAL_WS_PING_INTERVAL", DefaultTerminalWSPingInterval),
-		TerminalWSMessageRate:      getEnvInt("TERMINAL_WS_MESSAGE_RATE", DefaultTerminalWSMessageRate),
-		TerminalWSMessageBurst:     getEnvInt("TERMINAL_WS_MESSAGE_BURST", DefaultTerminalWSMessageBurst),
-		TerminalSessionIDMaxLength: getEnvInt("TERMINAL_SESSION_ID_MAX_LENGTH", DefaultTerminalSessionIDMaxLength),
-
-		DefaultShell: getEnv("DEFAULT_SHELL", "/bin/bash"),
-		DefaultRows:  getEnvInt("DEFAULT_ROWS", 24),
-		DefaultCols:  getEnvInt("DEFAULT_COLS", 80),
-
-		// PTY session persistence - configurable per constitution principle XI.
-		// Default keeps orphaned sessions until explicitly closed by the user.
-		PTYOrphanGracePeriod: time.Duration(getEnvInt("PTY_ORPHAN_GRACE_PERIOD", 0)) * time.Second,
-		PTYOutputBufferSize:  getEnvInt("PTY_OUTPUT_BUFFER_SIZE", 262144), // 256 KB default
-		PTYCloseGracePeriod:  getEnvDuration("PTY_CLOSE_GRACE_PERIOD", 250*time.Millisecond),
+		// WebSocket buffer sizes - configurable per constitution
+		WSReadBufferSize:  getEnvInt("WS_READ_BUFFER_SIZE", 1024),
+		WSWriteBufferSize: getEnvInt("WS_WRITE_BUFFER_SIZE", 1024),
 
 		// ACP settings - configurable per constitution principle XI
 		CodexRuntimeInstallTimeout:        getEnvDuration("CODEX_RUNTIME_INSTALL_TIMEOUT", DefaultCodexRuntimeInstallTimeout),
+		GitHubCLIInstallTimeout:           getEnvDuration("GH_CLI_INSTALL_TIMEOUT", DefaultGitHubCLIInstallTimeout),
 		CodexRuntimeInstallKillGrace:      getEnvDuration("CODEX_RUNTIME_INSTALL_KILL_GRACE", DefaultCodexRuntimeInstallKillGrace),
+		AgentCopyDir:                      getEnv("AGENT_COPY_DIR", DefaultAgentCopyDir),
+		AgentCopyPrepareTimeout:           getEnvDuration("AGENT_COPY_PREPARE_TIMEOUT", DefaultAgentCopyPrepareTimeout),
+		AgentCopyInstallTimeout:           getEnvDuration("AGENT_COPY_INSTALL_TIMEOUT", DefaultAgentCopyInstallTimeout),
+		AgentCopyMinFreeBytes:             getEnvInt64("AGENT_COPY_MIN_FREE_BYTES", DefaultAgentCopyMinFreeBytes),
 		ACPInitTimeoutMs:                  getEnvInt("ACP_INIT_TIMEOUT_MS", 30000),
 		ACPInitializeTimeoutMs:            getEnvInt("ACP_INITIALIZE_TIMEOUT_MS", 0),   // 0 = use ACPInitTimeoutMs
 		ACPNewSessionTimeoutMs:            getEnvInt("ACP_NEW_SESSION_TIMEOUT_MS", 0),  // 0 = use ACPInitTimeoutMs
@@ -218,12 +208,11 @@ func Load() (*Config, error) {
 		WorkspaceBuildQueueDepth: getBoundedPositiveEnvInt("WORKSPACE_BUILD_QUEUE_DEPTH", DefaultWorkspaceBuildQueueDepth, MaxWorkspaceBuildQueueDepth),
 
 		// Devcontainer cache settings — opportunistic image caching.
-		DevcontainerCacheEnabled:     getEnvBool("DEVCONTAINER_CACHE_ENABLED", false),
-		DevcontainerCacheRegistry:    getEnv("DEVCONTAINER_CACHE_REGISTRY", "ghcr.io"),
-		DevcontainerCacheUsername:    getEnv("DEVCONTAINER_CACHE_USERNAME", ""),
-		DevcontainerCachePassword:    getEnv("DEVCONTAINER_CACHE_PASSWORD", ""),
-		DevcontainerCacheRef:         getEnv("DEVCONTAINER_CACHE_REF", ""),
-		DevcontainerCachePushTimeout: getEnvDuration("DEVCONTAINER_CACHE_PUSH_TIMEOUT", DefaultDevcontainerCachePushTimeout),
+		DevcontainerCacheEnabled:         getEnvBool("DEVCONTAINER_CACHE_ENABLED", false),
+		DevcontainerCacheDir:             getEnv("DEVCONTAINER_CACHE_DIR", DefaultDevcontainerCacheDir),
+		DevcontainerCacheDownloadTimeout: getEnvDuration("DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT", DefaultDevcontainerCacheDownloadTimeout),
+		DevcontainerCachePushTimeout:     getEnvDuration("DEVCONTAINER_CACHE_PUSH_TIMEOUT", DefaultDevcontainerCachePushTimeout),
+		DevcontainerCacheMinFreeBytes:    devcontainerCacheMinFreeBytes,
 
 		// Cloud provider (set via cloud-init)
 		Provider: getEnv("PROVIDER", ""),
@@ -257,6 +246,7 @@ func Load() (*Config, error) {
 		ResourceHistorySampleInterval:    getEnvDuration(EnvResourceHistorySampleInterval, 5*time.Second),
 		ResourceHistoryChunkInterval:     getEnvDuration(EnvResourceHistoryChunkInterval, 15*time.Minute),
 		ResourceHistorySpoolDir:          getEnv(EnvResourceHistorySpoolDir, "/var/lib/vm-agent/resource-history"),
+		ResourceUsageURL:                 getEnv(EnvResourceUsageURL, ""),
 		ResourceHistorySpoolMaxBytes:     getEnvInt64(EnvResourceHistorySpoolMaxBytes, DefaultResourceHistorySpoolMaxBytes),
 		ResourceHistoryUploadTimeout:     getEnvDuration(EnvResourceHistoryUploadTimeout, 10*time.Second),
 		ResourceHistoryMaxSamples:        getBoundedPositiveEnvInt(EnvResourceHistoryMaxSamples, DefaultResourceHistoryMaxSamples, MaxResourceHistoryMaxSamples),
@@ -301,10 +291,24 @@ func Load() (*Config, error) {
 		WorkspaceCallbackTokenRenewalRetryInitial: positiveDurationOr(getEnvDuration("WORKSPACE_CALLBACK_TOKEN_RENEWAL_RETRY_INITIAL", DefaultWorkspaceCallbackTokenRenewalRetryInitial), DefaultWorkspaceCallbackTokenRenewalRetryInitial),
 		WorkspaceCallbackTokenRenewalRetryMax:     positiveDurationOr(getEnvDuration("WORKSPACE_CALLBACK_TOKEN_RENEWAL_RETRY_MAX", DefaultWorkspaceCallbackTokenRenewalRetryMax), DefaultWorkspaceCallbackTokenRenewalRetryMax),
 
-		McpTokenRotationTimeout:     positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_TIMEOUT", DefaultMcpTokenRotationTimeout), DefaultMcpTokenRotationTimeout),
-		McpTokenRotationMaxAttempts: getBoundedPositiveEnvInt("MCP_TOKEN_ROTATION_MAX_ATTEMPTS", DefaultMcpTokenRotationMaxAttempts, MaxMcpTokenRotationMaxAttempts),
-		McpTokenRotationRetryDelay:  positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_RETRY_DELAY", DefaultMcpTokenRotationRetryDelay), DefaultMcpTokenRotationRetryDelay),
-		McpTokenRotationBudget:      positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_BUDGET", DefaultMcpTokenRotationBudget), DefaultMcpTokenRotationBudget),
+		McpTokenRotationTimeout:       positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_TIMEOUT", DefaultMcpTokenRotationTimeout), DefaultMcpTokenRotationTimeout),
+		McpTokenRotationMaxAttempts:   getBoundedPositiveEnvInt("MCP_TOKEN_ROTATION_MAX_ATTEMPTS", DefaultMcpTokenRotationMaxAttempts, MaxMcpTokenRotationMaxAttempts),
+		McpTokenRotationRetryDelay:    positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_RETRY_DELAY", DefaultMcpTokenRotationRetryDelay), DefaultMcpTokenRotationRetryDelay),
+		McpTokenRotationBudget:        positiveDurationOr(getEnvDuration("MCP_TOKEN_ROTATION_BUDGET", DefaultMcpTokenRotationBudget), DefaultMcpTokenRotationBudget),
+		McpTokenRenewalTimeout:        positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_TIMEOUT", DefaultMcpTokenRenewalTimeout), DefaultMcpTokenRenewalTimeout),
+		McpTokenRenewalRetryDelay:     positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_RETRY_DELAY", DefaultMcpTokenRenewalRetryDelay), DefaultMcpTokenRenewalRetryDelay),
+		McpTokenRenewalMaxRetryDelay:  positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_MAX_RETRY_DELAY", DefaultMcpTokenRenewalMaxRetryDelay), DefaultMcpTokenRenewalMaxRetryDelay),
+		McpTokenRenewalSettlingWindow: positiveDurationOr(getEnvDuration("MCP_TOKEN_RENEWAL_SETTLING_WINDOW", DefaultMcpTokenRenewalSettlingWindow), DefaultMcpTokenRenewalSettlingWindow),
+
+		SamToolsProxyEnabled:               getEnvBool("SAM_TOOLS_PROXY_ENABLED", DefaultSamToolsProxyEnabled),
+		SamAIProxyLocalEnabled:             getEnvBool("SAM_AI_PROXY_LOCAL_ENABLED", DefaultSamAIProxyLocalEnabled),
+		SamToolsProxyResponseHeaderTimeout: positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_RESPONSE_HEADER_TIMEOUT", DefaultSamToolsProxyResponseHeaderTimeout), DefaultSamToolsProxyResponseHeaderTimeout),
+		SamToolsProxyReadHeaderTimeout:     positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_READ_HEADER_TIMEOUT", DefaultSamToolsProxyReadHeaderTimeout), DefaultSamToolsProxyReadHeaderTimeout),
+		SamToolsProxyMaxIdleConnsPerHost:   getEnvInt("SAM_TOOLS_PROXY_MAX_IDLE_CONNS_PER_HOST", DefaultSamToolsProxyMaxIdleConnsPerHost),
+		SamToolsProxyInspectTimeout:        positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_INSPECT_TIMEOUT", DefaultSamToolsProxyInspectTimeout), DefaultSamToolsProxyInspectTimeout),
+		SamToolsProxyIdleTimeout:           positiveDurationOr(getEnvDuration("SAM_TOOLS_PROXY_IDLE_TIMEOUT", DefaultSamToolsProxyIdleTimeout), DefaultSamToolsProxyIdleTimeout),
+		SlotAIRoute:                        getEnv(EnvSlotAIRoute, "") == "1",
+		SlotAIRouteTimeout:                 positiveDurationOr(getEnvDuration("SAM_SLOT_AI_ROUTE_TIMEOUT", DefaultSlotAIRouteTimeout), DefaultSlotAIRouteTimeout),
 
 		// Error reporting settings - configurable per constitution principle XI
 		ErrorReportFlushInterval:  getEnvDuration("ERROR_REPORT_FLUSH_INTERVAL", 30*time.Second),
@@ -387,42 +391,8 @@ func Load() (*Config, error) {
 		DeployPreflightCommandTimeout:       getEnvDuration("DEPLOY_PREFLIGHT_COMMAND_TIMEOUT", DefaultDeployPreflightCommandTimeout),
 	}
 
-	// Derive TLS enabled state from cert/key paths
-	certSet := cfg.TLSCertPath != ""
-	keySet := cfg.TLSKeyPath != ""
-	if certSet != keySet {
-		return nil, fmt.Errorf(
-			"TLS misconfiguration: TLS_CERT_PATH and TLS_KEY_PATH must both be set or both be empty "+
-				"(cert=%q, key=%q)", cfg.TLSCertPath, cfg.TLSKeyPath)
-	}
-	cfg.TLSEnabled = certSet && keySet
-
-	if cfg.TLSEnabled {
-		if _, err := os.Stat(cfg.TLSCertPath); err != nil {
-			return nil, fmt.Errorf("TLS_CERT_PATH %q: %w", cfg.TLSCertPath, err)
-		}
-		if _, err := os.Stat(cfg.TLSKeyPath); err != nil {
-			return nil, fmt.Errorf("TLS_KEY_PATH %q: %w", cfg.TLSKeyPath, err)
-		}
-	}
-
-	// Strict: a typo must not silently move Caddy to the default port.
-	appIngressPort, err := getEnvInt64Strict("DEPLOY_APP_INGRESS_PORT", DefaultDeployAppIngressPort)
-	if err != nil {
+	if err := cfg.loadIngressSettings(); err != nil {
 		return nil, err
-	}
-	cfg.DeployAppIngressPort = int(appIngressPort)
-	// A typo must not fall back to public automatic HTTPS on a node that has no public ingress.
-	if cfg.DeployAppIngress != "" && cfg.DeployAppIngress != DeployAppIngressTunnel {
-		return nil, fmt.Errorf("DEPLOY_APP_INGRESS must be empty or %q (got %q)", DeployAppIngressTunnel, cfg.DeployAppIngress)
-	}
-	if cfg.DeployAppIngress == DeployAppIngressTunnel {
-		if cfg.DeployAppIngressPort < 1 || cfg.DeployAppIngressPort > 65535 {
-			return nil, fmt.Errorf("DEPLOY_APP_INGRESS_PORT must be 1-65535 (got %d)", cfg.DeployAppIngressPort)
-		}
-		if cfg.DeployAppIngressPort == cfg.Port {
-			return nil, fmt.Errorf("DEPLOY_APP_INGRESS_PORT must differ from VM_AGENT_PORT (%d)", cfg.Port)
-		}
 	}
 
 	// Validate required fields
@@ -490,6 +460,9 @@ func Load() (*Config, error) {
 	}
 
 	if cfg.Tunnel, err = loadTunnelConfig(cfg.Port); err != nil {
+		return nil, err
+	}
+	if cfg.Docker, err = loadDockerConfig(); err != nil {
 		return nil, err
 	}
 

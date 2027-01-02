@@ -151,7 +151,7 @@ func writeNestedHomeFile(t *testing.T, home, rel, content string) {
 func writeHomeWithRuntimeEntries(t *testing.T) string {
 	t.Helper()
 	home := shortSnapshotTempDir(t)
-	writeNestedHomeFile(t, home, ".codex/sessions/rollout.jsonl", "conversation")
+	writeNestedHomeFile(t, home, ".codex/sessions/rollout.jsonl", "conversation\n")
 	pulseDir := filepath.Join(home, ".config", "pulse")
 	if err := os.MkdirAll(pulseDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -227,12 +227,12 @@ func TestHibernateOmitsHomeLinksSocketsAndFIFOsWithoutDegrading(t *testing.T) {
 	}
 }
 
-// A file over the entry threshold is real data loss and must still degrade the snapshot.
-func TestHibernateStillDegradesForOversizedHomeFilesNextToOmittedEntries(t *testing.T) {
+// Conversation state over the entry threshold is real data loss and must still degrade the snapshot.
+func TestHibernateStillDegradesForOversizedHarnessFilesNextToOmittedEntries(t *testing.T) {
 	repo, _, _ := initSnapshotRemoteRepoWithHistory(t, 4096)
 	writeLocalTaskWork(t, repo, "sam/oversized")
 	home := writeHomeWithRuntimeEntries(t)
-	writeNestedHomeFile(t, home, "big.bin", strings.Repeat("x", 2*1024*1024))
+	writeNestedHomeFile(t, home, ".codex/big.bin", strings.Repeat("x", 2*1024*1024))
 	t.Setenv("HOME", home)
 	controlPlane, recorder := serveSleepCauseControlPlane(t, nil)
 	s := &Server{config: &config.Config{Role: config.RoleStandalone, ControlPlaneURL: controlPlane.URL}}
@@ -262,7 +262,7 @@ func TestHibernateUploadTimeoutIsTracedDegradedWithoutTheSignedURL(t *testing.T)
 	repo, _, _ := initSnapshotRemoteRepoWithHistory(t, 4096)
 	writeLocalTaskWork(t, repo, "sam/upload-timeout")
 	home := shortSnapshotTempDir(t)
-	writeNestedHomeFile(t, home, ".codex/sessions/rollout.jsonl", "conversation")
+	writeNestedHomeFile(t, home, ".codex/sessions/rollout.jsonl", "conversation\n")
 	t.Setenv("HOME", home)
 
 	release := make(chan struct{})
@@ -482,7 +482,7 @@ func TestHibernateDegradesForLinksToOutsideDataInBothRuntimes(t *testing.T) {
 			if outside, err = filepath.Abs(outside); err != nil {
 				t.Fatal(err)
 			}
-			writeNestedHomeFile(t, outside, "session.jsonl", "harness state kept elsewhere")
+			writeNestedHomeFile(t, outside, "session.jsonl", "harness state kept elsewhere\n")
 			if err := os.Symlink(outside, filepath.Join(home, ".claude")); err != nil {
 				t.Fatal(err)
 			}

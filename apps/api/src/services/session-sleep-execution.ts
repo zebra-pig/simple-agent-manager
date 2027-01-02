@@ -27,6 +27,7 @@ import {
 } from './session-sleep-episode';
 import { SessionSleepError, snapshotExceedsSizeLimit } from './session-sleep-errors';
 import { persistSessionSleepFallbackNotice } from './session-sleep-fallback-notices';
+import { askAgentBeforeSleep, SleepQuestionAskedError } from './session-sleep-question';
 import { confirmSessionSleepFallbackStopping } from './session-sleep-recovery-point';
 import { endAgentTurnForRequiredSleep } from './session-sleep-required-turn-end';
 import {
@@ -48,6 +49,7 @@ import {
   type SleepWorkspace,
   type SleepWorkspaceSessionResult,
 } from './session-sleep-teardown';
+import { WORKSPACE_CANNOT_SLEEP_FROM_STATUS_PREFIX } from './session-sleep-workspace';
 import { sanitizeSessionLifecycleMessage } from './session-snapshot-persistence';
 import {
   beginSessionSnapshotStopping,
@@ -61,6 +63,10 @@ import {
 } from './session-snapshots';
 
 export type { SleepWorkspaceSessionResult } from './session-sleep-teardown';
+
+/** Something newer, a message or another save, took the sleep back. Nothing was stopped. */
+const SLEEP_CLAIM_CANCELLED =
+  'Sleep was cancelled because this chat was used or saved again in the meantime. Try again when it is idle.';
 
 async function verifyAndBeginSleepTeardown(
   env: Env,
@@ -152,9 +158,15 @@ async function verifyAndBeginSleepTeardown(
     throw new Error('Workspace activity changed during snapshot artifact verification');
   }
   if (
+    !freshHarnessExpected &&
+    (await askAgentBeforeSleep(env, { workspace, requirement, claimId, snapshot: verified }))
+  ) {
+    throw new SleepQuestionAskedError();
+  }
+  if (
     !(await beginSessionSnapshotStopping(db, workspace.chatSessionId, claimId, finalGeneration))
   ) {
-    throw new Error('Workspace sleep claim was cancelled before teardown');
+    throw new Error(SLEEP_CLAIM_CANCELLED);
   }
   return verified;
 }
@@ -169,6 +181,7 @@ const SAFE_SLEEP_DEFERRAL_MESSAGES = new Set([
   'Workspace idle interval has not elapsed',
   'Workspace activity changed while the final snapshot was captured',
   'Workspace activity changed during snapshot artifact verification',
+  SLEEP_CLAIM_CANCELLED,
 ]);
 
 /** An explicit sleep refused for a safe, retryable reason (the routes answer 409). */
@@ -215,7 +228,7 @@ export async function sleepWorkspaceSession(
     !['running', 'recovery', 'sleeping'].includes(workspace.status) &&
     !(workspace.status === 'stopped' && snapshot?.sleepStatus === 'stopping')
   ) {
-    throw new Error(`Workspace cannot sleep from status ${workspace.status}`);
+    throw new Error(`${WORKSPACE_CANNOT_SLEEP_FROM_STATUS_PREFIX}${workspace.status}`);
   }
 
   // After teardown a late callback may already have stopped the D1 agent row.
@@ -398,6 +411,8 @@ export async function sleepWorkspaceSession(
       outcome: 'success',
     });
   } catch (error) {
+    // Not a failure: the question released the claim and scheduled the next attempt.
+    if (error instanceof SleepQuestionAskedError) throw error;
     log.info('session_lifecycle.sleep_phase', {
       workspaceId: workspace.id,
       phase: teardownStartedAt === null ? 'snapshot_verify' : 'teardown',

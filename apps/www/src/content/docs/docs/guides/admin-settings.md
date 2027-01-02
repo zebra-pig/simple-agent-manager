@@ -8,7 +8,8 @@ desktop. A change applies within a minute, with no redeploy. On a self-hosted in
 arrived in v2026.10.17. Later groups came with their features: Collaboration in v2026.10.20, Chat
 and the Workflows settings (under Operations) in v2026.10.22, AI models in v2026.10.23, Email, linked work, pull request tracking
 and workload identity in v2026.10.24, the Connector read limits in v2026.10.26, and the GitHub
-trigger queue limits in the first release after v2026.10.26.
+trigger queue limits in the first release after v2026.10.26. Security (two-factor limits) arrived
+with two-factor authentication.
 Before v2026.10.17, sign-in providers and the SAM Connector were set in `/setup` and
 **Admin → Integrations**, and the background-job switches only through GitHub Environment variables
 and KV. The anonymous-trial switch (`trials.enabled`, once on **Admin → Trials**) was removed with
@@ -26,7 +27,7 @@ superadmin is deleted. If no account can open **Admin**, follow
 [Recovering when no account can administer the instance](/docs/guides/self-hosting/#recovering-when-no-account-can-administer-the-instance).
 
 Settings are grouped into **OAuth**, **Connector**, **Operations**, **Collaboration**,
-**Chat**, **AI models**, and **Email**. Type in **Search settings** to filter by name, group, or
+**Chat**, **AI models**, **Email**, and **Security**. Type in **Search settings** to filter by name, group, or
 description. Each card is named after the setting, split into words (`operations.cronSweepsEnabled`
 shows as **operations · cron Sweeps Enabled**), and shows:
 
@@ -192,18 +193,27 @@ before you try again.
 | Operations    | `operations.samOperatorDisabled`                                                                                                                                                                                                                                      | off                                               | Set to **Enabled**, turns the [SAM assistant](/docs/guides/sam-assistant/) off for everyone, keeping each person's own choice                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | —                                                                                 |
 | Operations    | `operations.githubTriggerQueueMaxPendingLimit`, `…TtlSecondsLimit`                                                                                                                                                                                                    | 1,000 events; 2,592,000 seconds (30 days)         | The most a [GitHub trigger](/docs/guides/triggers/#when-a-github-trigger-is-busy) can set for waiting events and how long they wait. Applies when someone creates a trigger or changes its queue settings                                                                                                                                                                                                                                                                                                                                                                                                           | —                                                                                 |
 | Operations    | `operations.webhookQueueMaxPending`, `operations.webhookQueueTtlSeconds`, `operations.webhookSignatureToleranceSeconds`                                                                                                                                               | 50 events; 86,400 seconds (24 hours); 300 seconds | How many events a [signed webhook trigger](/docs/guides/webhook-triggers/#waiting-while-the-trigger-is-busy) can hold while its runs are busy, how long one waits before it is dropped, and how far a signed timestamp may differ from SAM's clock. Applies to events received after the change.                                                                                                                                                                                                                                                                                                                    | —                                                                                 |
+| Operations    | `operations.mcpTokenExchangeReplayWindowSeconds`                                                                                                                                                                                                                      | 600 seconds (10 minutes), 60–3,600                | How long a VM agent can repeat an MCP token exchange after a restart and get the same replacement token, for example when the first answer was lost. The old token is refused for tool calls throughout.                                                                                                                                                                                                                                                                                                                                                                                                            | —                                                                                 |
+| Operations    | `operations.mcpTokenRenewalLeadSeconds`                                                                                                                                                                                                                               | 21,600 seconds (6 hours), 300–86,340              | How long before a SAM MCP token's hard lifetime (24 hours by default) the VM agent may renew it. An agent with the direct configuration picks up the renewed token the next time its session is idle, so the lead is how long a busy session can stay busy without losing SAM tools; one reaching SAM tools through a local address (rented VMs, own Linux machines and Macs) uses it from its next call. Never earlier than the minimum age below. Instant workspaces and own Macs do not renew.                                                                                                                   | —                                                                                 |
+| Operations    | `operations.mcpTokenRenewalLimitPerHour`                                                                                                                                                                                                                              | 60, 1–3,600                                       | How many SAM MCP token renewal attempts each workspace may make per hour, counted atomically in D1. Over the limit the route answers 429 and the VM agent retries later.                                                                                                                                                                                                                                                                                                                                                                                                                                            | —                                                                                 |
+| Operations    | `operations.mcpTokenRenewalMinAgeSeconds`                                                                                                                                                                                                                             | 300 seconds (5 minutes), 300–43,200               | How old a SAM MCP token must be before the VM agent may renew it, whatever the lead. Each renewal restarts an idle agent that has the direct configuration, so this bounds how often that can happen when the lead is close to the hard lifetime.                                                                                                                                                                                                                                                                                                                                                                   | —                                                                                 |
 | Collaboration | `collaboration.*` (below)                                                                                                                                                                                                                                             | see below                                         | Shared chats, comments, and idea updates                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | —                                                                                 |
 | Collaboration | `instructions.*` ([Agent instructions](#agent-instructions))                                                                                                                                                                                                          | see below                                         | Size budgets for the `get_instructions` payload agents read at session start                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | —                                                                                 |
 | Operations    | `nodes.usageWindowMinutes`, `nodes.usageChunkLookbackMinutes`, `nodes.usageMaxHistoryWorkspaces`, `nodes.usageMaxWorkspaces`, `nodes.usageMaxChunksPerWorkspace`                                                                                                      | 60, 60, 150, 500, 48                              | On the [Nodes page](/docs/guides/compute-pools/#what-each-machine-is-using): minutes of CPU and memory history drawn (15–360); how early a history chunk may start and still be read, which must cover the longest chunk a VM agent uploads (15–1,440); most workspaces per person whose history is read (1–500, running first, each machine's newest before any machine's second); most workspaces per person listed (50–2,000, running and most recently changed first); most history chunks read per workspace, newest first (4–500). The page says what each cap left out                                       | —                                                                                 |
+| Operations    | `devcontainerCache.enabled`, `devcontainerCache.maxArchiveMb`, `devcontainerCache.urlMinutes`                                                                                                                                                                         | On (single-box: off); 4,096 MB; 15 min            | The [stored devcontainer images](/docs/guides/creating-workspaces/#reusing-a-built-devcontainer) that make a fresh machine start faster: whether they are kept at all, the largest one a machine may store (1–5,000; a larger image is built every time), and how long a download or upload link works before the transfer must start (1–60). SAM's code has this off; the shipped settings turn it on, except on a single-box installation                                                                                                                                                                         | `DEVCONTAINER_CACHE_ENABLED`, for the switch only (shipped as `true`)             |
 | Operations    | `appRouteDns.sweepBudgetMs`, `appRouteDns.sweepPageSize`, `appRouteDns.sweepMaxDeletes`, `appRouteDns.failureBackoffSeconds`                                                                                                                                          | 20,000 ms; 500 records; 50 deletions; 3,600 s     | The scheduled sweep that deletes [app-route DNS records left pointing at released servers](/docs/guides/app-deployments/#stop-and-start-lifecycle): its time budget per run (1,000–120,000), records read per request (1–5,000), deletions per run (1–5,000), and how long a record whose delete failed waits before it is retried (60–86,400; it is still reported as a failure meanwhile). Work left over continues on the next run                                                                                                                                                                               | —                                                                                 |
 | Operations    | `deploymentNodeExistence.enabled`, `deploymentNodeExistence.checkIntervalSeconds`, `deploymentNodeExistence.confirmIntervalSeconds`, `deploymentNodeExistence.sweepBudgetMs`, `deploymentNodeExistence.maxProbesPerSweep`, `deploymentNodeExistence.requestTimeoutMs` | On; 900 s; 600 s; 20,000 ms; 50 lookups; 5,000 ms | The check that [releases deployment servers deleted at the cloud provider outside SAM](/docs/guides/app-deployments/#stop-and-start-lifecycle): on/off (off when settings cannot be read), how often each running server is checked (300–86,400), the minimum time between the two "not found" answers that release a server (300–86,400; a first answer more than three intervals old starts over), the time budget per run (1,000–120,000), servers looked up per run (1–200), and the timeout of one lookup (500–30,000; a timeout never counts as "not found"). Servers not reached are checked on the next run | —                                                                                 |
+| Operations    | `vmWorkspaces.rootlessDocker` ([Workspace Docker on rented machines](#workspace-docker-on-rented-machines))                                                                                                                                                           | Off                                               | Whether new rented workspace machines run workspaces on a Docker daemon owned by an ordinary machine user instead of root. Each machine keeps the choice it was created with                                                                                                                                                                                                                                                                                                                                                                                                                                        | —                                                                                 |
+| Chat          | `chat.keptSaveDays`, `chat.keptSavesPerChat`                                                                                                                                                                                                                          | 7 days; 10                                        | How long, and how many, saves SAM keeps for a chat [after a wake could not restore its files](/docs/guides/session-troubleshooting/#get-the-files-back)                                                                                                                                                                                                                                                                                                                                                                                                                                                             | —                                                                                 |
+| Chat          | `chat.restartContinuationLimit`, `chat.restartContinuationWindowMinutes`                                                                                                                                                                                              | 3; 60 minutes                                     | How often SAM continues a chat by itself after a [VM agent restart](/docs/reference/vm-agent/#chats-after-an-agent-restart) cut off its work                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | —                                                                                 |
 | Chat          | `chat.profileUsageWindowDays`, `chat.profilePinCandidateLimit`                                                                                                                                                                                                        | 30                                                | How far back the new-chat profile picker looks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | —                                                                                 |
 | Chat          | `secrets.*`                                                                                                                                                                                                                                                           | see [Chat](#chat) below                           | Agent secret requests: how long they stay open, allowed expiries, the open-request cap, retention and purging                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | —                                                                                 |
 | AI models     | `aiModels.*` (below)                                                                                                                                                                                                                                                  | see below                                         | Which AI models agents may call, and the spending limits                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | —                                                                                 |
 | AI models     | `overviewBrief.*` ([Project Overview brief](#project-overview-brief))                                                                                                                                                                                                 | see below                                         | How often the generated brief on each Project Overview is written, and whether it is on                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | —                                                                                 |
 | Email         | `agentEmail.*` (below)                                                                                                                                                                                                                                                | see below                                         | Limits for agent email (preview)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | —                                                                                 |
+| Security      | `security.twoFactorStepUpMaxAgeSeconds`, `security.twoFactorMaxFailedAttempts`, `security.twoFactorLockoutSeconds`                                                                                                                                                    | 600 (60–86,400), 10 (3–100), 900 (60–86,400)      | How long a second-factor check counts as fresh for changes that ask again; wrong codes in a row (across one account's sessions) before verification locks; how long it stays locked. See [Two-factor authentication](/docs/guides/two-factor-authentication/)                                                                                                                                                                                                                                                                                                                                                       | —                                                                                 |
 
-**Operations** also holds the [lifecycle latency budgets](#lifecycle-latency-monitoring), limits for [workflows](#workflows), [linked work](#linked-work), pull
+**Operations** also holds the [lifecycle latency budgets](#lifecycle-latency-monitoring), the [sleep snapshot](#sleep-snapshots) size and retention settings, limits for [workflows](#workflows), [linked work](#linked-work), pull
 request tracking, the GitHub trigger queue, the Account Map, [workload identity](/docs/guides/workload-identity/)
 tokens, the [SAM assistant](/docs/reference/configuration/#private-sam-assistant-runtime-controls),
 the [Google Cloud machine catalog](#google-cloud-machine-catalog),
@@ -222,23 +232,33 @@ their existing pages; see [SAM Connector](/docs/reference/configuration/#sam-con
 
 Under **Operations**, these settings let a verified GitHub webhook recover from a brief database
 failure before SAM acknowledges it. Project events, pull-request state and trigger intake must
-finish saving before the response is successful. Invalid signatures, invalid payloads and
-non-transient database errors keep their existing responses.
+finish saving before the response is successful. Invalid signatures and invalid payloads
+keep their existing responses.
 
 | Setting                                   | Default | Range   | Purpose                                                                                                    |
 | ----------------------------------------- | ------- | ------- | ---------------------------------------------------------------------------------------------------------- |
 | `operations.githubWebhookD1Attempts`      | 3       | 1–5     | One initial attempt plus a shared allowance for retries across all intake steps. Set 1 to disable retries. |
 | `operations.githubWebhookD1RetryWindowMs` | 2,000   | 1–5,000 | Time after the first transient failure in which another retry may start.                                   |
 
-Healthy deliveries add no configuration reads. There is no sleep between attempts. By default,
+With normal caching, healthy deliveries add no database round trips: recovery settings share
+the secret bootstrap's settings snapshot. Disabling config caches requires a separate settings
+snapshot for recovery limits. There is no sleep between attempts. By default,
 a delivery can repeat failing steps at most twice; at the maximum setting, four times. Retry
 starts stop at the time window, but a database operation already running is allowed to finish.
-Recovery also resolves its settings once on the first failure, using the existing 5-second
-configuration-read timeout. Added latency is bounded by the larger of that lookup time and
-the retry-start window plus the last retry's execution time: `max(5s, 2s + T)` by default,
-`max(5s, 5s + T)` at maximum settings, where `T` is the last repeated step's duration.
-This is not a hard response timeout. An outage that outlasts the budget still fails visibly; GitHub does not
-redeliver failed webhooks automatically.
+Recovery resolves its settings alongside the initial secret read. Secret/settings read deadlines
+and native transient database failures share the same attempt budget with intake. A deadline
+never retries an intake write, whose commit may be unknown.
+
+`handleGitHubWebhook` enforces a nine-second response deadline, below
+[GitHub's ten-second limit](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks).
+Its legacy config reads use at most five seconds even if another caller has a longer setting.
+Unavailable configuration and exhausted transient recovery return **503** with `Retry-After: 1`
+and a request ID. Stored error context names the safe step and failure category, without values
+or raw exceptions. Signature verification remains required; failed reads never use expired secrets.
+Already-started storage calls may finish after the response, but no new intake step or trigger
+processing starts after expiry. Delivery IDs and existing persistence fences make redelivery safe.
+Use **Redeliver** in the GitHub App webhook log after recovery;
+[GitHub does not automatically redeliver failed deliveries](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
 
 ## Collaboration
 
@@ -282,19 +302,23 @@ where it says so and the app continues from there.
 
 ## Chat
 
-| Setting                          | Default             | Range         | What it controls                                                                                                                                                                                                        |
-| -------------------------------- | ------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chat.profileUsageWindowDays`    | 30                  | 1–365         | Days of each person's own new chats used to show their recent profiles first and to suggest hiding profiles they haven't picked. See [Agents](/docs/guides/agents/#choosing-a-profile-for-a-new-chat).                  |
-| `chat.profilePinCandidateLimit`  | 500                 | 50–5,000      | Most agent profiles listed when someone picks which profiles use one of their accounts (**Use in profiles…**). The list says when it was cut. See [Agents](/docs/guides/agents/#using-another-account-for-one-profile). |
-| `secrets.requestLifetimeMinutes` | 1,440               | 5–10,080      | Minutes an agent's [secret request](/docs/guides/secret-execution/#let-the-agent-ask-you-for-a-secret) stays open before it expires and the agent is told                                                               |
-| `secrets.minTtlSeconds`          | 60                  | 10–3,600      | Shortest expiry an agent may ask for on a collected secret                                                                                                                                                              |
-| `secrets.maxTtlSeconds`          | 2,592,000 (30 days) | 60–31,536,000 | Longest expiry an agent may ask for. A request without an expiry keeps the value until someone deletes it                                                                                                               |
-| `secrets.maxPendingPerSession`   | 10                  | 1–100         | Most open secret requests one chat may have                                                                                                                                                                             |
-| `secrets.historyRetentionDays`   | 30                  | 1–365         | Days a finished request's record is kept. Records of values that still exist are kept as their provenance                                                                                                               |
-| `secrets.sweepBatchSize`         | 50                  | 1–90          | Expired values or old request records one daily purge statement deletes; the purge repeats batches until done or out of time                                                                                            |
-| `secrets.purgeBudgetSeconds`     | 20                  | 1–120         | Seconds the daily purge may run                                                                                                                                                                                         |
-| `secrets.expirySweepBatchSize`   | 10                  | 1–25          | Expired or unnotified requests one five-minute sweep handles (each one notifies its agent)                                                                                                                              |
-| `secrets.notifyRetryMinutes`     | 60                  | 15–1,440      | Minutes during which the sweep retries telling an agent about its request's outcome if the first notice could not be queued                                                                                             |
+| Setting                                 | Default             | Range         | What it controls                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------- | ------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chat.profileUsageWindowDays`           | 30                  | 1–365         | Days of each person's own new chats used to show their recent profiles first and to suggest hiding profiles they haven't picked. See [Agents](/docs/guides/agents/#choosing-a-profile-for-a-new-chat).                                                                                                                                           |
+| `chat.profilePinCandidateLimit`         | 500                 | 50–5,000      | Most agent profiles listed when someone picks which profiles use one of their accounts (**Use in profiles…**). The list says when it was cut. See [Agents](/docs/guides/agents/#using-another-account-for-one-profile).                                                                                                                          |
+| `chat.keptSaveDays`                     | 7                   | 1–90          | Days SAM keeps a sleeping chat's save after a wake [could not restore its files](/docs/guides/session-troubleshooting/#get-the-files-back). A change applies to saves kept from then on. A chat that stays asleep longer than `sessionSnapshots.keepDays` (7 by default) can no longer wake to recover them                                      |
+| `chat.keptSavesPerChat`                 | 10                  | 1–100         | Most such saves for one chat. At the limit a new one is not kept, so the oldest work is never pushed out. Each save can use up to `sessionSnapshots.saveMaxMb` (1 GiB by default) of storage                                                                                                                                                     |
+| `chat.restartContinuationLimit`         | 3                   | 0–20          | Cut-off turns SAM continues by itself after a [VM agent restart](/docs/reference/vm-agent/#chats-after-an-agent-restart), within the window below. The count starts over when the chat finishes a turn normally. Past the limit the next cut-off turn is not continued: the chat says why and waits for a message. `0` never continues by itself |
+| `chat.restartContinuationWindowMinutes` | 60                  | 1–1,440       | Minutes in which those cut-off turns are counted                                                                                                                                                                                                                                                                                                 |
+| `secrets.requestLifetimeMinutes`        | 1,440               | 5–10,080      | Minutes an agent's [secret request](/docs/guides/secret-execution/#let-the-agent-ask-you-for-a-secret) stays open before it expires and the agent is told                                                                                                                                                                                        |
+| `secrets.minTtlSeconds`                 | 60                  | 10–3,600      | Shortest expiry an agent may ask for on a collected secret                                                                                                                                                                                                                                                                                       |
+| `secrets.maxTtlSeconds`                 | 2,592,000 (30 days) | 60–31,536,000 | Longest expiry an agent may ask for. A request without an expiry keeps the value until someone deletes it                                                                                                                                                                                                                                        |
+| `secrets.maxPendingPerSession`          | 10                  | 1–100         | Most open secret requests one chat may have                                                                                                                                                                                                                                                                                                      |
+| `secrets.historyRetentionDays`          | 30                  | 1–365         | Days a finished request's record is kept. Records of values that still exist are kept as their provenance                                                                                                                                                                                                                                        |
+| `secrets.sweepBatchSize`                | 50                  | 1–90          | Expired values or old request records one daily purge statement deletes; the purge repeats batches until done or out of time                                                                                                                                                                                                                     |
+| `secrets.purgeBudgetSeconds`            | 20                  | 1–120         | Seconds the daily purge may run                                                                                                                                                                                                                                                                                                                  |
+| `secrets.expirySweepBatchSize`          | 10                  | 1–25          | Expired or unnotified requests one five-minute sweep handles (each one notifies its agent)                                                                                                                                                                                                                                                       |
+| `secrets.notifyRetryMinutes`            | 60                  | 15–1,440      | Minutes during which the sweep retries telling an agent about its request's outcome if the first notice could not be queued                                                                                                                                                                                                                      |
 
 ## Inbox
 
@@ -307,7 +331,7 @@ items agents file (`packages/operations/src/inbox-settings-definition.ts`).
 | `inbox.listPageMax`                | 100     | 1–200      | Most items one list page returns                                                                                        |
 | `inbox.titleMaxChars`              | 200     | 40–1,000   | Characters of an item title; longer titles are refused when the item is filed                                           |
 | `inbox.bodyMaxChars`               | 4,000   | 200–20,000 | Characters of an item body (the agent's reason)                                                                         |
-| `inbox.linksMax`                   | 20      | 0–100      | Links one item may carry                                                                                                |
+| `inbox.linksMax`                   | 20      | 0–100      | Links one item, or one agent response, may carry                                                                        |
 | `inbox.openItemsPerChat`           | 20      | 1–500      | Open items one chat may have at once; filing past it is refused                                                         |
 | `inbox.answerMaxChars`             | 4,000   | 100–20,000 | Characters of a typed answer or comment                                                                                 |
 | `inbox.similarMatchesMax`          | 3       | 0–20       | Similar open items an agent is shown when it files an ask, review or result; 0 turns it off                             |
@@ -323,6 +347,9 @@ items agents file (`packages/operations/src/inbox-settings-definition.ts`).
 | `inbox.taskActivityMax`            | 100     | 10–500     | Lifecycle rows a task view returns, newest kept; the view says when older ones exist                                    |
 | `inbox.archiveCheckinHoldHours`    | 168     | 1–2,160    | Hours SAM's automatic check-ins stay off a chat after its question is archived, unless someone writes in the chat first |
 | `inbox.closedTaskWatchHours`       | 168     | 1–2,160    | Hours a finished, archived or cancelled task still wakes the chats watching it                                          |
+| `inbox.conversationUpdatesMax`     | 100     | 10–500     | The newest update notes one read of an item returns; older ones are read a page at a time                               |
+| `inbox.itemFilesMax`               | 100     | 10–500     | Files listed and counted for one item, and newest responses with links read for them; past either, a minimum is shown   |
+| `inbox.updateNoteMaxChars`         | 300     | 40–2,000   | Characters of the short line an agent may add to an update note                                                         |
 
 A question an agent asks with `request_human_input` is an inbox item, and these settings set its
 schedule (`apps/api/src/services/inbox/sweep.ts`, every five minutes):
@@ -435,6 +462,85 @@ does the task fail, with that message, and task status diagnostics file it under
 | -------------------------------------- | ------- | ----- | ------------------------------------------- |
 | `operations.vmProvisioningConcurrency` | 3       | 1–20  | VMs that may boot at once per cloud account |
 
+## Workspace Docker on rented machines
+
+This **Operations** setting chooses which Docker daemon a rented workspace machine runs
+workspaces on. It is off by default. [What it changes, and what it does not yet change](/docs/architecture/security/#workspace-docker-on-rented-machines).
+
+| Setting                       | Default | Range   | What it controls                                                                                                                                                                                                                                         |
+| ----------------------------- | ------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vmWorkspaces.rootlessDocker` | off     | on, off | Whether new rented workspace machines run workspaces on a Docker daemon owned by an ordinary machine user instead of root. Each machine keeps the choice it was created with. Reads as off while settings are unavailable, so new machines then use root |
+
+- **Per machine, at creation.** `resolveNewNodeDockerMode()` (`apps/api/src/services/node-docker-mode.ts`)
+  reads the setting when a machine is created and stores the result in `nodes.docker_mode`.
+  Turning the setting on or off changes only machines created afterwards. Own machines, Instant
+  and deployment machines ignore it.
+- **Checked before every placement.** The machine's agent reports the daemon it actually runs, and
+  any step that failed, on `/ready` and every heartbeat (`docker_mode_applied`,
+  `docker_mode_problem`). Task placement, manual workspace creation and agent session creation
+  place nothing on a machine whose report names a problem or differs from what it was created
+  with, or on a machine created for the Docker user's daemon that has not reported yet, and say why
+  (`nodeDockerModeRefusal()`). A machine that cannot block its Docker
+  user from the cloud metadata service, or whose Docker daemon misses three checks in a row (`SAM_ROOTLESS_DAEMON_CHECK_FAILURES`), reports that and
+  takes no new workspaces.
+- **Repository setup runs as the Docker user, no longer as root.** On these machines the
+  devcontainer CLI, and with it a repository's `initializeCommand`, runs on the machine as the
+  Docker user (`devcontainerCLI` in `packages/vm-agent/internal/bootstrap/devcontainer_user.go`).
+  This is a behaviour change for repositories whose `initializeCommand` needs root, for example to
+  install packages on the machine or write to root-owned paths: it fails there, and so does anything
+  that relied on a root `initializeCommand` to set up the machine. The CLI also gets only the
+  environment the agent builds for it (`devcontainerUserEnv`), so `${localEnv:...}` sees the Docker
+  user's variables, not the agent's. The repository clone stays root's, so an `initializeCommand`
+  that writes in the repository fails too. When a repository has an `initializeCommand`, the boot
+  log says it runs as the Docker user, and a failed build's error starts with the same sentence. A
+  committed Features lockfile that no longer matches its configuration also fails the build there
+  instead of being rewritten, and a build or Compose file that names a file on the machine only
+  root can read (an `env_file` or a build secret, for example) fails too. Repositories without an
+  `initializeCommand`, `${localEnv:...}` references, root-only files on the machine or a stale
+  committed lockfile build as before.
+- **Existing machines are not converted.** Remove them, or let them retire, to move a pool over.
+- **Not yet checked across a machine reboot.** Whether a switch-on machine comes back from a reboot
+  with its Docker user's daemon, its metadata block and its workspaces has not been shown. Passing
+  that check is a condition for turning the setting on by default
+  (`tasks/backlog/2026-12-29-rootless-docker-default-on-preconditions.md`).
+
+## Task runner placement
+
+A chat start runs in a task runner object, which Cloudflare creates near the request that first
+reaches it and never moves. The runner makes about 60 serial database round trips per start, all
+to the D1 primary, so a runner far from the primary pays that distance on every one. These
+**Operations** settings choose where new runners are created and measure the result
+(`resolveTaskRunnerPlacement()` in `apps/api/src/services/task-runner-placement.ts`,
+`recordTaskRunnerPlacementProbe()` in `apps/api/src/durable-objects/task-runner/placement-probe.ts`).
+`taskRunner.locationHint` applies only to runners created after the change, because a wake
+reuses its task's runner. The measurement settings apply to every later start and wake.
+
+| Setting                                | Default | Range                              | What it controls                                                                                                                                                                                                                       |
+| -------------------------------------- | ------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `taskRunner.locationHint`              | auto    | auto, none, or a Cloudflare region | `auto` creates runners in the region D1 reports for its primary. `none` lets Cloudflare place them near the caller. A region (`wnam`, `enam`, `weur`, …) pins them there. If the primary's region cannot be read, `auto` gives no hint |
+| `taskRunner.primaryRegionCacheMinutes` | 60      | 1–1440                             | Minutes one Worker isolate keeps the primary's region before asking D1 again. A failed lookup is not kept                                                                                                                              |
+| `taskRunner.placementProbeSamples`     | 3       | 0–10                               | Trivial database round trips each new or woken runner times in the background. The median is stored as lifecycle timing `runner_placement` / `d1_round_trip`. 0 turns the probe off                                                    |
+| `taskRunner.placementProbeTimeoutMs`   | 2,000   | 100–30,000                         | Milliseconds a start waits for the primary's region before giving no hint, and the measurement waits to learn which Cloudflare location the runner runs in                                                                             |
+
+## People's own machines
+
+These **Operations** settings control whether people can add a Linux machine or a Mac they already have to a compute pool (`apps/api/src/services/machine-enrollment.ts`). [What such a machine can and cannot reach](/docs/architecture/security/#machines-people-add-themselves).
+
+| Setting                             | Default | Range     | What it controls                                                                                                                                                                                                                                     |
+| ----------------------------------- | ------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `machines.registrationEnabled`      | on      | on, off   | Whether new machines can join. Machines that already joined keep working when it is off                                                                                                                                                              |
+| `machines.maxPerUser`               | 5       | 1–100     | Machines one person can have at a time. Each uses one tunnel and one DNS record in the installation's Cloudflare account                                                                                                                             |
+| `machines.joinCodeMinutes`          | 15      | 1–1440    | Minutes a one-time join code, or the code for a machine's lock, stays valid                                                                                                                                                                          |
+| `machines.joinAttemptsPerMinute`    | 20      | 1–10,000  | Attempts to use a join code, per minute and internet address. Also how many codes, and how many updates of a tool or new passkeys for a lock, one person can send per minute                                                                         |
+| `machines.keyRequestsPerMinute`     | 300     | 1–100,000 | Access renewals, per minute and internet address. Every machine asks about every two minutes, and every three seconds while `machine lock` waits for a passkey                                                                                       |
+| `machines.keepFilesDays`            | 7       | 1–365     | Days a machine keeps the files of a sleeping chat. Never longer than SAM keeps its backup (`sessionSnapshots.keepDays`)                                                                                                                              |
+| `machines.updateWaitMinutes`        | 5       | 0–15      | Minutes a chat waits for a machine that still updates itself after an update of SAM, when its pool has nothing else for it. 0 refuses the chat at once                                                                                               |
+| `machines.toolUpdatesEnabled`       | on      | on, off   | Whether people can update a tool, such as Docker, on their own machine from its page, or turn Docker on and off on a Mac. When it is off, no machine picks up a request, and the page takes no new passkey for a lock. One sent before still arrives |
+| `machines.toolUpdateProofSeconds`   | 120     | 30–600    | How long ago, in seconds, a person may have used their second factor to confirm such an update                                                                                                                                                       |
+| `machines.toolUpdateRequestMinutes` | 10      | 3–60      | Minutes a machine has to pick up an update. Later, it does not run                                                                                                                                                                                   |
+| `machines.toolUpdateFactorHours`    | 24      | 24–168    | Hours without such updates after a person changed their two-factor authentication or recovery codes, so that they can react if it was someone else                                                                                                   |
+| `machines.toolUpdateLostMinutes`    | 120     | 60–1440   | Minutes after which an update that a machine began and never reported on counts as lost, so that the person can ask for another one                                                                                                                  |
+
 ## Eviction recovery
 
 These **Operations** settings bound automatic retries after an eviction wake fails to start. Retries preserve the snapshot and source ownership checks.
@@ -532,6 +638,60 @@ that part as a percent of the lifetime. The default is 10 (no new workspaces aft
 admins can set a whole number from 0 to 99, and 0 turns the cutoff off. SAM starts the new work on
 another VM, creating one if it needs to. Restarting a stopped workspace on its own VM is still
 allowed. VMs you added yourself, and VMs no task created, have no lifetime limit and no cutoff.
+
+## Sleep snapshots
+
+When a chat sleeps, SAM compresses the files outside the repository before saving them. The saved
+copy is limited by `sessionSnapshots.saveMaxMb`: the megabytes one save can take for everything
+together (the agent's session state, the files outside the repository and the unpublished
+repository work). The default is 1,024 (1 GiB); admins can set a whole number from 256 to 2,048. A
+change applies from the next save: a save that is being made when you change it keeps the limit it
+started with (`resolveSessionSnapshotCaptureBudgetBytes`), and a save made under a larger limit
+still wakes. A self-hosted
+box without its own store key can upload at most 1 GiB at a time. Its limit never goes above 1,024,
+whatever you set.
+
+`sessionSnapshots.keepDays` sets how many days a sleeping chat stays wakeable before its save is
+deleted and the chat ends as Expired. The default is 7; admins can set a whole number from 1 to 365. A change applies to chats that go to sleep from then on; a chat that is already asleep keeps
+the date it got. Until an admin saves a value, the older variables `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES`
+and `SESSION_SNAPSHOT_TTL_DAYS` still apply where they are set
+(`resolveSessionSnapshotLimits` in `apps/api/src/services/session-snapshot-limits.ts`). Until you
+save a value, each card shows the variable that applies (**Source: environment**), also when it is
+outside the range you could save. The size variable is in bytes and the card shows it in megabytes,
+rounded down (`legacyEnvironmentValue` in
+`apps/api/src/services/admin-settings-session-snapshot-definitions.ts`).
+
+`sessionSnapshots.uncompressedMaxMb` limits how many megabytes of those files one save can hold
+before compression, which is also the most a wake writes back to disk. The default is 2,048; admins can set a whole number from
+256 to 16,384. Optional files past the limit are left out, and the agent is told
+([What gets restored](/docs/guides/instant-sessions/#what-gets-restored)). A change applies from the
+next sleep.
+
+When a new repository file, a file in `~/keep` or an attached file does not fit, SAM asks the agent
+once what to keep before an automatic sleep. `sessionSnapshots.askAgentMinutes` sets how long it
+waits for an agent that does not respond. The default is 5; admins can set a whole number from 0 to
+60, and 0 never asks. The machine keeps running while SAM waits, and an agent that responds uses a
+turn.
+
+`sessionSnapshots.objectCleanupMaxRetryDelayMs` caps the age-based backoff for retries to delete a
+finished chat's expired save objects. The default is `86400000` milliseconds (one day); admins
+can set a whole number from `600000` to `604800000` (ten minutes to seven days).
+`purgeSnapshotObjectIntents()` (`apps/api/src/scheduled/session-snapshot-purge-objects.ts`)
+uses `max(sleep claim lease, min(intent age, cap))`: new intents retry after the default
+ten-minute lease, and persistent failures back off roughly doubling until they reach the cap.
+Missing or unreadable age uses the cap. The sleep claim lease remains the retry floor even
+when it exceeds the cap; cron scheduling and queued work can add further delay. Keys stay
+durably queued for automatic retry; permanent D1/R2 failures have no finite completion guarantee.
+
+## Ended Instant chats
+
+When an Instant chat ends, SAM destroys its container and then unloads the Cloudflare object that
+belongs to it (`unloadAfterDestroy` in `apps/api/src/durable-objects/vm-agent-container.ts`). While
+that object is loaded, Cloudflare can give it an empty machine, which holds one of your container
+slots. `operations.instantUnloadDelayMs` sets how many milliseconds SAM waits between the two, so that
+the answer to the stop arrives first. The default is 1,000; admins can set a whole number from 500 to
+3,000. SAM never unloads the object before the end of the chat is stored, whatever you set. If the
+setting cannot be read within the default time, the default applies.
 
 ## Archiving ended chats
 
@@ -695,7 +855,7 @@ trigger are configured, files them as incidents for that project's agents to inv
   than `lifecycleLatency.regressionPercent` of its p95 over the previous 7 days. Every run logs a
   `lifecycle_latency.daily_summary` line with those numbers for every watched state.
 - **Phase timings are stored.** The phase durations the VM agent reports for provisioning,
-  workspace setup, sleep, checkpoint and wake, and the TaskRunner's step durations, are written to
+  workspace setup, the background GitHub CLI install, sleep, checkpoint and wake, and the TaskRunner's step durations, are written to
   `lifecycle_phase_timings` (migration `0250_lifecycle_phase_timings.sql`) by
   `recordLifecycleTimings` and `recordRunnerPhase`, one row per phase, as well as being logged.
   The daily check purges them with the same `lifecycleLatency.retentionDays`.
@@ -1067,7 +1227,7 @@ knowledge.
 `ops_capture_debug_package` saves a node's debug package (cloud-init and system logs, the agent
 log, Docker state, the agent's event and metrics databases) as
 `/debug-packages/<node ID>/<time>.tar.gz` in the Operations project's
-[library](/docs/guides/project-files/). The agent downloads it into its own workspace with
+[library](/docs/guides/library/). The agent downloads it into its own workspace with
 `download_library_file`. Packages are **raw and unredacted**: they can contain anything the node
 logged. In the app only superadmins see them, and over MCP only tokens that pass the debugger-tool
 check can list, download or display them; every MCP download is audited. A daily 03:00 UTC cleanup
@@ -1142,15 +1302,16 @@ period.
 
 With the setting at `read_ask` or `read_auto_safe`, Operations agents can ask to act:
 
-| Action               | Acts on      | `read_ask`     | `read_auto_safe` |
-| -------------------- | ------------ | -------------- | ---------------- |
-| `retry_snapshot`     | chat session | needs approval | runs at once     |
-| `rerun_node_cleanup` | node         | needs approval | runs at once     |
-| `sleep_session`      | chat session | needs approval | needs approval   |
-| `delete_workspace`   | workspace    | needs approval | needs approval   |
-| `delete_node`        | node         | needs approval | needs approval   |
-| `restart_vm_agent`   | node         | needs approval | needs approval   |
-| `cancel_stuck_task`  | task         | needs approval | needs approval   |
+| Action                  | Acts on      | `read_ask`     | `read_auto_safe` |
+| ----------------------- | ------------ | -------------- | ---------------- |
+| `retry_snapshot`        | chat session | needs approval | runs at once     |
+| `rerun_node_cleanup`    | node         | needs approval | runs at once     |
+| `sleep_session`         | chat session | needs approval | needs approval   |
+| `delete_workspace`      | workspace    | needs approval | needs approval   |
+| `delete_node`           | node         | needs approval | needs approval   |
+| `restart_vm_agent`      | node         | needs approval | needs approval   |
+| `repair_node_callbacks` | node         | needs approval | needs approval   |
+| `cancel_stuck_task`     | task         | needs approval | needs approval   |
 
 1. The agent calls `ops_request_action` with the action, the target ID, a reason and a short
    evidence summary. SAM saves an approval record and, when approval is needed, sends the task's
@@ -1171,24 +1332,126 @@ the same provider teardown as **Delete Node**). The result is saved on the recor
 **Admin → Approvals**. Requests and approvals expire after `operations.actionApprovalTtlMs`; ask
 again once one has expired.
 
+**Repair node callbacks** delivers a fresh credential over the independent authenticated
+management channel without restarting workloads. It supports a running managed VM with
+an updated agent and a configured private callback file, including an unhealthy deployment
+server. The action preserves the same runtime's callback generation and waits for a new
+heartbeat to prove health. Older agents return unsupported and require an operator upgrade;
+restarting an old agent alone neither updates its binary nor replaces an expired credential.
+See [VM Agent Reference](/docs/reference/vm-agent/#repairing-node-callbacks). The shared
+executor is `apps/api/src/services/operations-actions/repair-node-callbacks.ts:repairNodeCallbacks`.
+
+**Restart VM agent** goes ahead only when the server confirms that its saved callback credential
+would let the restarted agent report: it is present, valid for this node and generation, and
+valid for at least `operations.restartCredentialMinValidMinutes` more minutes. Otherwise the
+action is recorded as unsupported with a reason and a next step, usually **Repair node
+callbacks** first. Servers SAM cannot reach, and agent builds that cannot make the check, are
+refused too. See [VM Agent Reference](/docs/reference/vm-agent/#restarting-the-agent-safely).
+
+### Silent deployment servers
+
+A deployment server that stops checking in keeps serving its app, so SAM reports it and does
+nothing else: it never stops, restarts, redeploys or deletes a deployment server or its app
+because it went quiet, and it does not change the stored health that placement reads. The
+operational cron step `deployment_server_silence`
+(`apps/api/src/scheduled/deployment-server-silence.ts:runDeploymentServerSilenceSweep`) does
+this every five minutes:
+
+- It records each silent episode once in `node_health_events`, as soon as a running deployment
+  server is past its own stale bound (5 minutes), and says whether the server never reported or
+  stopped reporting.
+- After `operations.deploymentSilenceRaiseAfterMinutes` of silence (at least three stale bounds),
+  and only when an earlier sweep already saw the episode, it raises it once: a warning in the
+  platform error log, which the hourly triage turns into an incident, and an inbox item for the
+  server's owner in each project the server hosts (the project's owner instead, when the server's
+  owner can no longer be asked). The warning records how many owners were told. The item says the
+  app may still be serving, that SAM did nothing to it, and what to check. A short blip, such as a
+  control-plane deploy, raises nothing.
+- If the owner's item or the operator's warning could not be written, SAM tries that part
+  again while the server stays silent, up to `operations.deploymentSilenceDeliveryRetries`
+  times, spaced by the silence wait and using raise slots left free in that sweep. Parts that
+  landed are not repeated. After the last failed try the sweep logs
+  `deployment_server_silence.delivery_abandoned`.
+- Raises per tick are capped; a server raised less than `operations.deploymentSilenceFlapHours`
+  ago is not raised again, and is looked at after every other silent server. If the step fails,
+  the cron's completion log lists it under `failedSweeps`. The item closes by itself when the server checks in again, stops
+  running, or no longer hosts the project's environment.
+
+The deployment page shows health measured from the last heartbeat, so a silent server shows as
+silent there too. `ops_find_anomalies` (`stale_node_heartbeat`) tells a server that never reported
+apart from one that stopped.
+
+| Setting                                         | Default | Range    | What it controls                                                                                                   |
+| ----------------------------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------ |
+| `operations.deploymentSilenceRaiseAfterMinutes` | 30      | 15–1,440 | Minutes of silence before SAM tells an operator and the owner (never less than three of the server's stale bounds) |
+| `operations.deploymentSilenceFlapHours`         | 6       | 1–168    | Hours after one raise before the same server is raised again                                                       |
+| `operations.deploymentSilenceScanCap`           | 25      | 1–200    | Silent servers one sweep looks at, longest silent first; the sweep logs how many it left                           |
+| `operations.deploymentSilenceRaisesPerTick`     | 2       | 1–20     | Silences raised per sweep; items closed per sweep are capped at four times this                                    |
+| `operations.deploymentSilenceDeliveryRetries`   | 3       | 0–10     | Retries of an owner item or warning that did not land; retries share the per-sweep raise cap. 0 turns them off     |
+
 ### Telemetry and approval settings
 
-| Setting                                         | Default   | Range           | What it controls                                                                                                                                                     |
-| ----------------------------------------------- | --------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `operations.nodeDecisionLogRetentionDays`       | 14        | 1–365           | Days node keep/kill decisions are kept                                                                                                                               |
-| `operations.nodeDecisionDedupeWindowMs`         | 1,800,000 | 1 minute–1 day  | How long before the same repeated cleanup-sweep decision is recorded again                                                                                           |
-| `operations.nodeLogCaptureRetentionDays`        | 7         | 1–90            | Days black box log captures are kept                                                                                                                                 |
-| `operations.nodeLogCaptureTimeoutMs`            | 5,000     | 500–30,000      | Longest a capture may add before node teardown goes ahead                                                                                                            |
-| `operations.nodeLogCaptureLinesPerSource`       | 300       | 10–1,000        | Log lines captured from each of the VM agent, systemd and cloud-init                                                                                                 |
-| `operations.nodeLogCaptureMaxBytes`             | 1,000,000 | 10 KB–10 MB     | Largest uncompressed capture stored                                                                                                                                  |
-| `operations.nodeLogCaptureHeartbeatFreshnessMs` | 600,000   | 1 minute–1 day  | How recent a node's heartbeat must be for teardown to try a capture                                                                                                  |
-| `operations.snapshotTracesPerSession`           | 10        | 1–100           | Sleep, checkpoint and wake traces kept per chat                                                                                                                      |
-| `operations.snapshotTraceRetentionDays`         | 30        | 1–365           | Days step traces are kept                                                                                                                                            |
-| `operations.snapshotManifestScrubBatchSize`     | 25        | 1–500           | Stored snapshot manifests rewritten per hourly run to remove signed URLs left by older VM agents (D1 and the R2 copy); the job stops scanning after a run finds none |
-| `operations.actionApprovalTtlMs`                | 3,600,000 | 1 minute–7 days | How long a request waits for a decision, and an approval then stays usable                                                                                           |
-| `operations.actionApprovalRetentionDays`        | 90        | 1–365           | Days decided, expired and executed approval records are kept                                                                                                         |
-| `operations.debugAgentTraceRetentionDays`       | 180       | 1–365           | Days full debugging-agent run traces are kept                                                                                                                        |
-| `operations.debugAgentTraceWriteTimeoutMs`      | 5,000     | 500–30,000      | Longest saving a debugging-agent trace may add to a diagnosis                                                                                                        |
+| Setting                                         | Default   | Range           | What it controls                                                                                                                                                                                                                                           |
+| ----------------------------------------------- | --------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `operations.nodeDecisionLogRetentionDays`       | 14        | 1–365           | Days node keep/kill decisions are kept                                                                                                                                                                                                                     |
+| `operations.nodeDecisionDedupeWindowMs`         | 1,800,000 | 1 minute–1 day  | How long before the same repeated cleanup-sweep decision is recorded again                                                                                                                                                                                 |
+| `operations.nodeLogCaptureRetentionDays`        | 7         | 1–90            | Days black box log captures are kept                                                                                                                                                                                                                       |
+| `operations.nodeLogCaptureTimeoutMs`            | 5,000     | 500–30,000      | Longest a capture may add before node teardown goes ahead                                                                                                                                                                                                  |
+| `operations.nodeLogCaptureLinesPerSource`       | 300       | 10–1,000        | Log lines captured from each of the VM agent, systemd and cloud-init                                                                                                                                                                                       |
+| `operations.nodeLogCaptureMaxBytes`             | 1,000,000 | 10 KB–10 MB     | Largest uncompressed capture stored                                                                                                                                                                                                                        |
+| `operations.nodeLogCaptureHeartbeatFreshnessMs` | 600,000   | 1 minute–1 day  | How recent a node's heartbeat must be for teardown to try a capture                                                                                                                                                                                        |
+| `operations.snapshotTracesPerSession`           | 10        | 1–100           | Sleep, checkpoint and wake traces kept per chat                                                                                                                                                                                                            |
+| `operations.snapshotTraceRetentionDays`         | 30        | 1–365           | Days step traces are kept                                                                                                                                                                                                                                  |
+| `operations.snapshotManifestScrubBatchSize`     | 25        | 1–500           | Stored snapshot manifests rewritten per hourly run to remove signed URLs left by older VM agents (D1 and the R2 copy); the job stops scanning after a run finds none                                                                                       |
+| `operations.actionApprovalTtlMs`                | 3,600,000 | 1 minute–7 days | How long a request waits for a decision, and an approval then stays usable                                                                                                                                                                                 |
+| `operations.restartCredentialMinValidMinutes`   | 60        | 5–720           | Minutes a server's saved callback credential must still be valid for **Restart VM agent** to go ahead. A healthy server renews at half its 24-hour lifetime, so about 12 hours remain; the default is reached only after about 11 hours of failed renewals |
+| `operations.actionApprovalRetentionDays`        | 90        | 1–365           | Days decided, expired and executed approval records are kept                                                                                                                                                                                               |
+| `operations.debugAgentTraceRetentionDays`       | 180       | 1–365           | Days full debugging-agent run traces are kept                                                                                                                                                                                                              |
+| `operations.debugAgentTraceWriteTimeoutMs`      | 5,000     | 500–30,000      | Longest saving a debugging-agent trace may add to a diagnosis                                                                                                                                                                                              |
+| `operations.memoryPredictionShadowEnabled`      | On        | On or off       | Whether SAM records a memory prediction for each task it dispatches to a VM                                                                                                                                                                                |
+| `operations.memoryPredictionRetentionDays`      | 180       | 1–365           | Days shadow memory predictions are kept                                                                                                                                                                                                                    |
+| `operations.memoryPredictionTimeoutMs`          | 5,000     | 100–30,000      | Longest a memory prediction may run after a dispatch; after that it is abandoned                                                                                                                                                                           |
+
+### Shadow memory predictions
+
+SAM is testing whether it can predict how much memory a task will need. When a task is dispatched to
+a VM, SAM records what each predictor would have said (`recordShadowMemoryPredictions()` in
+`apps/api/src/services/memory-prediction/shadow.ts`). It changes nothing else: the memory request, the
+reservation and the machine stay the same. It runs after the dispatch is saved, so it cannot delay a
+task. A predictor that fails leaves no record and one warning in the logs.
+
+Turn it off with `operations.memoryPredictionShadowEnabled` (on by default). Each record holds the
+predictor's probability for five memory sizes (up to 1 GB, 1–2, 2–4, 4–8 and over 8 GB), whether the
+task was a subtask, and the memory SAM really requested. It never holds text from the task. Records
+are deleted with their task. Instant tasks are not predicted, because SAM reserves no memory for them.
+
+| Predictor            | What it uses                                                                                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rules-v1`           | Words in the title and description, such as "implement" or "investigate", and whether the task is a subtask                                                        |
+| `project-history-v1` | Memory peaks of up to 300 finished tasks among the project's 2,000 newest, split by subtask when there are at least 10 of that kind. No record without any history |
+
+To compare the predictions with what tasks really used, sign in as a superadmin and open
+`https://api.<your-domain>/api/admin/memory-predictions/scorecard`. Add `?days=` (1–365, default 30)
+to change the period, and `?confidence=` (between 0 and 1, default 0.8) to change how sure a predictor
+must be. The answer has one entry per predictor:
+
+| Field                                                      | Meaning                                                                                                                               |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `predictions`, `scored`                                    | Tasks predicted, and those that have finished with a measured peak. Every other number covers only the scored ones                    |
+| `meanPeakGb`                                               | Average memory peak: the largest working set across all of a task's workspaces                                                        |
+| `topBucketAccuracy`                                        | Share of tasks whose peak was in the predictor's most likely size                                                                     |
+| `brierScore`                                               | Error of the whole set of probabilities. 0 is perfect, 0.8 is an even guess, 2 is worst                                               |
+| `predictedRequest`, `actualRequest` → `underRequestedRate` | Share of tasks that used more than the request: the one the predictor would have made at that confidence, and the one SAM really made |
+| `predictedRequest`, `actualRequest` → `meanRequestGb`      | Average size of those requests. `predictedRequest` counts "over 8 GB" as 12; `actualRequest` uses the real size                       |
+
+A predictor is better than today's requests when both its `underRequestedRate` and its
+`meanRequestGb` are lower. Compare two predictors only when they scored a similar number of tasks:
+`project-history-v1` skips projects without history. `actualRequest` is empty when none of the scored
+tasks recorded a memory reservation.
+
+The measured peaks are kept 180 days, and are deleted with their workspace. After that a task still
+counts in `predictions` but no longer in `scored`, or is scored on the workspaces that are left. Read
+the scorecard for recent periods, and note the numbers you want to compare later.
 
 ## If the database can't be read
 
@@ -1196,9 +1459,12 @@ The page shows an error instead of guessing. Meanwhile SAM fails safe: the Conne
 off, and cron sweeps, alarms, and the stalled-turn check stay switched off if they already
 were. Sign-in and security checks refuse rather than fall back, and so does anything that needs the
 linked-work, Account Map, GitHub trigger queue or workload identity limits. The SAM assistant
-switches off. The collaboration, chat, workflow, email and Connector read limits, and the AI-model
+switches off, and shadow memory predictions stop. The collaboration, chat, workflow, email and Connector read limits, and the AI-model
 settings, fall back to their code defaults; that includes the AI-model monthly limits, even ones you
-lowered. A single saved value that SAM can't read stops the whole page from loading.
+lowered. A sleep save keeps the size limit SAM read last, or else the variable or 1 GiB. A chat that
+goes to sleep meanwhile is kept for 365 days (longer if `SESSION_SNAPSHOT_TTL_DAYS` says so), so no
+save is deleted early, and agents are told no number of days (`resolveSessionSnapshotLimits`). A
+single saved value that SAM can't read stops the whole page from loading.
 
 ## Updating and rolling back
 
@@ -1278,8 +1544,8 @@ Nodes created before this change still boot from the flavor's local disk and kee
 | ----------------------------------------------------- | ------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `operations.provisioningAttemptsPerProviderTier`      | 8       | 1–50          | Most offerings one task tries from one provider source under `fallback-chain` before moving to the pool's next-ranked provider                                      |
 | `operations.workspacePlacementMaxRejections`          | 3       | 1–20          | Consecutive times the node a task selected may refuse its final workspace reservation per episode; an owned provisioned node gets one fallback before final failure |
-| `operations.workspacePlacementBacklogConflictRetries` | 3       | 1–20          | Times a task may pick again because its chosen node gained a queued workspace setup before the reservation, counted until one succeeds                              |
-| `operations.workspaceBuildQueueTimeoutMinutes`        | 60      | 5–1440        | Minutes a workspace may wait for its node's single build slot before it times out                                                                                   |
+| `operations.workspacePlacementBacklogConflictRetries` | 3       | 1–20          | Times a full-profile task may pick again because its chosen node gained a queued workspace setup before the reservation, counted until one succeeds                 |
+| `operations.workspaceBuildQueueTimeoutMinutes`        | 60      | 5–1440        | Minutes a full-profile workspace may wait for its node's build slot before it times out; lightweight setups skip the slot                                           |
 
 See [Provider order](/docs/guides/compute-pools/#provider-order). Each attempt is a create request
 to the provider, so this bounds the work one task does before it reaches the next provider.
@@ -1292,9 +1558,11 @@ refusal budget, plus ordinary provisioning and queue time. Empty rejected nodes 
 retention; occupied nodes stay active. The final failure names the refusal reasons, also recorded
 in placement diagnostics. Success or a genuinely new wake resets the episode.
 
-A node busy setting up another workspace does not refuse a reservation; the new workspace waits in
-that node's setup queue. When a task chose a node over another one with a longer queue and that
-node's queue grows before the reservation, the task picks again. That does not count toward
+A node busy setting up another workspace does not refuse a reservation; a new full-profile
+workspace waits in that node's setup queue. A lightweight workspace builds no container image, so
+it skips the queue, is not counted in it and carries no queue check. When a full-profile task
+chose a node over another one with a longer queue and that node's queue grows before the
+reservation, the task picks again. That does not count toward
 `operations.workspacePlacementMaxRejections`, never fails the task, and never starts a new machine.
 After `operations.workspacePlacementBacklogConflictRetries` such conflicts, the next reservation
 skips this check; every capacity check still applies. The conflicts are counted until a reservation

@@ -3,7 +3,7 @@ import {
   PlacementResolutionError,
 } from '@simple-agent-manager/scheduler-core';
 import { TASK_TERMINAL_STATUSES } from '@simple-agent-manager/shared';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/d1';
 
 import * as schema from '../db/schema';
@@ -44,6 +44,7 @@ import {
 } from './session-recovery-request';
 import { startRecoveryTask } from './session-recovery-task';
 import { type Db, SourceTaskNotWakeableError } from './session-recovery-task-guard';
+import { ownMachineWakeFailedAt } from './session-snapshot-recovery-budget';
 import {
   claimSessionSnapshotRecovery,
   failSessionSnapshotRecovery,
@@ -313,7 +314,19 @@ export async function ensureSessionRecovery(
     return recordSessionRecoveryRefusal(db, env, chatSessionId, reason, detail);
   };
   const context = await loadRecoveryContext(db, projectId, chatSessionId);
-  if (!context) return refuse('sleeping_snapshot_missing');
+  if (!context) {
+    const snapshot = await db
+      .select({ sleepingAt: schema.sessionSnapshots.sleepingAt })
+      .from(schema.sessionSnapshots)
+      .where(
+        and(
+          eq(schema.sessionSnapshots.projectId, projectId),
+          eq(schema.sessionSnapshots.chatSessionId, chatSessionId)
+        )
+      )
+      .get();
+    return refuse(snapshot?.sleepingAt ? 'sleeping_snapshot_missing' : 'never_slept');
+  }
   if (options.evictionFence && !(await evictionRecoveryFenceMatches(env, options.evictionFence))) {
     return { status: 'unavailable', reason: 'stale_eviction_generation' };
   }
@@ -353,6 +366,14 @@ export async function ensureSessionRecovery(
       }
       return refuse('provider_limit_blocked');
     }
+  }
+  // This message already tried the person's own machine. The snapshot keeps that failure's own
+  // words, so nothing is recorded over them.
+  const { requestedAt } = options;
+  const machineFailedAt =
+    requestedAt === undefined ? null : ownMachineWakeFailedAt(context.snapshot);
+  if (requestedAt !== undefined && machineFailedAt !== null && requestedAt <= machineFailedAt) {
+    return { status: 'unavailable', reason: 'own_machine_unavailable' };
   }
 
   const deletionSourceTaskId =
@@ -406,6 +427,7 @@ export async function ensureSessionRecovery(
     recoveryAttemptId,
     sourceTaskGuard,
     automaticEvictionRecovery: Boolean(options.evictionFence),
+    startNewBurst: machineFailedAt !== null,
   });
   if (claim.status === 'unavailable') return refuse(claim.reason);
   if (claim.status === 'waking') return claim;

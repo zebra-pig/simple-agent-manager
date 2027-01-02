@@ -13,6 +13,10 @@ You are an autonomous task executor. The user has described a task above. Your j
 
 ---
 
+In a SAM session, run every `gh` command below through `exec_with_secrets` with
+`github: { access: "read" }`, or `"write"` plus an `idempotencyKey` for a change, and
+`cwd` set to your worktree (the main checkout once Phase 7 removes it) (`CLAUDE.md`, "Git Workflow"). The shell has no GitHub token.
+
 For CI waits, default to `check_suite.completed` + `workflow_run.completed` for the
 full 40-character PR head SHA. Opt in to `check_run.completed` only for early
 per-job failure or job-specific progress. Reconcile all current GitHub checks on
@@ -45,6 +49,11 @@ You may add sub-tasks for implementation details, but these 7 phase-level items 
 
 Also create `.do-state.md` in the repo root (local-only, snapshot-visible; never commit) as a complementary external memory file. See `.claude/rules/14-do-workflow-persistence.md` for the full spec. Re-read it at every phase boundary.
 
+Keep it untracked and not Git-ignored so ordinary snapshot staging includes it.
+`.tmp/` does not survive sleep: put scripts and notes needed after a wake in
+`~/keep`, without credentials. Saves have size and retention limits and can fail;
+the task and PR remain the durable record.
+
 ---
 
 ## Phase 1: Research & Task Creation
@@ -62,14 +71,16 @@ Also create `.do-state.md` in the repo root (local-only, snapshot-visible; never
    - Use web search for external library/API docs if needed
    - Identify existing patterns, conventions, and test approaches in the affected areas
 
-3. **Create a task file** in `tasks/backlog/` using the format `YYYY-MM-DD-descriptive-name.md`:
+3. **Choose verification depth before design** under `.claude/rules/05-preflight.md`. Identify the intended behavior, invariants, competing writers and failure cases. Keep ordinary changes in existing criteria and tests. For meaningful state transitions or risky interleavings follow `.agent-instructions/reference/correctness.md` now. Model transitions, run TLC when indicated and resolve counterexamples before implementing that design.
+
+4. **Create a task file** in `tasks/backlog/` using the format `YYYY-MM-DD-descriptive-name.md`:
    - Problem statement (what and why)
    - Research findings (key files, patterns, dependencies discovered)
    - Detailed checklist of implementation steps
-   - Acceptance criteria
+   - Testable acceptance criteria. For modeled work include the property, assumptions, verification result or blocker, and planned enforcement and regression tests.
    - References to relevant docs, specs, or rules
 
-4. **Commit and push the task file directly to `main`:**
+5. **Commit and push the task file directly to `main`:**
    ```
    git add tasks/backlog/<file>.md
    git commit -m "task: add <descriptive-name>"
@@ -113,7 +124,8 @@ Execute the checklist from the task file. Follow these rules:
    - Obey the launch rules plus the path-scoped rules for the changed paths (`.claude/rules/00-rule-routing.md`). If a file edit enters a new app/package, read that directory's rules before continuing.
    - Respect build order: `shared` -> `providers` -> `cloud-init` -> `api` / `web`
    - Update documentation in the same commit as code changes
-   - Write tests that prove the feature works
+   - Enforce invariants at the state owner with types, constraints or atomic operations. Test observable outcomes, including refused transitions and counterexample schedules.
+   - If the implementation exposes new transitions, writers or failure windows, revisit verification depth and recheck the model before proceeding.
    - No hardcoded values (constitution Principle XI)
 
 3. **Push frequently.** After every meaningful unit of work:
@@ -139,14 +151,14 @@ Execute the checklist from the task file. Follow these rules:
    - `pnpm lint` after any code changes
    - `pnpm test` after adding/modifying tests
 
-5. **Playwright visual audit (MANDATORY for UI changes).** If this PR touches any files in `apps/web/`, `packages/ui/`, or `packages/terminal/`, you MUST run a local Playwright visual audit before proceeding to Phase 4. See `.claude/rules/17-ui-visual-testing.md` for full requirements.
+5. **Playwright visual audit (MANDATORY for UI changes).** If this PR touches any files in `apps/web/` or `packages/ui/`, you MUST run a local Playwright visual audit before proceeding to Phase 4. See `.claude/rules/17-ui-visual-testing.md` for full requirements.
    - Use mock data covering: normal data, long text (200+ char titles), empty states, many items (30+), error states
    - Capture screenshots at both mobile (375x667) and desktop (1280x800) viewports
    - Store screenshots in `.codex/tmp/playwright-screenshots/` (gitignored); upload the ones reviewers need to the SAM project Library under `/pr-evidence/<pr-number>/` and link them. Never commit screenshots or evidence files.
    - Assert no horizontal overflow (`scrollWidth <= innerWidth`)
    - Fix any issues found before continuing
 
-6. **Update `.do-state.md`** after every commit — check off completed implementation items and add notes.
+6. **Update `.do-state.md`** after every commit — check off completed implementation items and add notes. For modeled work link the task's current properties, model and evidence. Keep the PR's Validation section current with executed checks, bounds, implementation tests, limitations and open questions. Recover these on resume.
 
 ---
 
@@ -164,7 +176,7 @@ Before marking the PR ready for review, ensure everything is solid:
 
    Fix any failures before proceeding.
 
-2. **Verify documentation sync** — grep for references to anything you changed and update stale docs.
+2. **Verify documentation sync** — grep for references to anything you changed and update stale docs. Compare the final implementation to each modeled action and property. Rerun affected checks. A bounded pass cannot verify the code or replace any gate.
 
 3. **Run the task-completion-validator** (see `.claude/rules/09-task-tracking.md`). This validates that research findings became checklist items, checklist items are in the diff, acceptance criteria have tests, and UI inputs reach the backend. **CRITICAL/HIGH findings block merge — fix them now, do not defer to backlog.** The only exception is explicit human approval.
 
@@ -175,9 +187,10 @@ Before marking the PR ready for review, ensure everything is solid:
    ```
    gh pr ready <pr-number>
    gh pr edit <pr-number> --add-label coderabbit-review
+   gh workflow run coderabbit-bot-review.yml --ref main -f pr_number=<pr-number>
    ```
 
-   `ready_for_review` starts the full CI suite on the current commit. Every later push to the ready PR re-runs the full suite and cancels the superseded run, so batch review and staging fixes into as few pushes as practical. If the label run did not fire, dispatch `gh workflow run coderabbit-bot-review.yml --ref main -f pr_number=<pr-number>` once (see Phase 7, steps 4 and 5, for the wait rules).
+   `ready_for_review` starts the full CI suite on the current commit. Every later push to the ready PR re-runs the full suite and cancels the superseded run, so batch review and staging fixes into as few pushes as practical. The dispatch is what requests the review; the label alone triggers nothing. Confirm the run for your PR succeeded with `gh run list --workflow coderabbit-bot-review.yml --limit 3` (each run's title names its PR) (see Phase 7, steps 4 and 5, for the retry and wait rules).
 
    If the user asked for a draft PR or "do not merge", do not mark it ready. Get the full suite with `gh workflow run ci.yml --ref <branch-name>` instead (it runs the path-filtered jobs your change triggers, minus the PR-only Playwright visual audit and PR Evidence, and does not report the required merge check), and stop at the draft PR.
 
@@ -199,6 +212,8 @@ Run local subagent review based on what the PR touches. **Always include** the t
 | Business logic, config                | `$constitution-validator`    | No hardcoded values                                                |
 | Tests added/changed                   | `$test-engineer`             | Coverage, realism, TDD compliance                                  |
 
+Give reviewers the original intent and evidence. Ask them to independently challenge the chosen depth, missing invariants or schedules, assumptions, correspondence to actual writes and whether the claimed checks ran. Report unresolved questions.
+
 Address every bug or correctness issue raised. Push fixes and re-run quality checks.
 
 **HARD STOP: Wait for ALL local subagents to complete before proceeding.** If local reviewers are running in the background, you MUST wait for their results and address findings before moving to Phase 6. Do NOT use idle time to jump ahead to merging. Context compaction WILL make you forget outstanding reviewers — the tracking mechanisms below exist specifically to prevent this.
@@ -214,15 +229,29 @@ Address every bug or correctness issue raised. Push fixes and re-run quality che
 
 ---
 
-## Phase 6: Staging Verification (BLOCKING — DO NOT SKIP)
+## Phase 6: Verify the selected proof (blocking)
 
 > **Checkpoint**: Before entering Phase 6, re-read `.do-state.md` and verify the "Phase 5: Review Tracker" has ZERO reviewers with status `PENDING`. Every reviewer must show `PASS` or `ADDRESSED`. If any reviewer is still outstanding, STOP — go back to Phase 5 and wait for it. If you have lost track of reviewer status due to context compaction, assume they are NOT complete — re-read `.do-state.md` to recover state. If `.do-state.md` is also incomplete, add `needs-human-review` label and do NOT merge.
 
-If this PR includes **any code changes** (not just docs/tasks), deploy to staging and verify before merging the PR.
+Before reserving, read Secret Scan on the ready PR. If it selects CI proof per
+`scripts/quality/staging-video.md`, confirm the selected jobs passed in that run,
+link the run in the PR and finish Phase 6 without a staging turn. A skipped or
+missing proof job blocks merge. Recheck the selection after each push.
+If Secret Scan reports “Reused verified record”, keep the original evidence,
+verify all selected jobs passed again and take no new turn.
+For quality tests check the selected Code Quality Checks or Validate Deploy Scripts job.
+For public Markdown or MDX prose check both site jobs, including on reuse.
 
-> **Skip this phase** only for documentation-only, config-only, or task-file-only changes.
+Otherwise deploy and verify the branch. Plan and record the real staging run, including
+non-UI changes. Explain the problem, relevant iterations and outcome in the MP4. Zoom in and
+highlight decisive details. Review the downloaded Library copy and paste the verified block
+into the PR before merge. Keep the original recording after docs, tests or notes only when
+Secret Scan verifies the intervening history. Keep screenshot checks.
+No owner viewing pause is required.
 
-### 6a. Standard Verification (All Code Changes)
+For a millisecond collision agents cannot arrange live, see [rule 30](../rules/30-never-ship-broken-features.md#a-millisecond-collision-that-cannot-be-arranged-live). Keep the live run and video.
+
+### 6a. Standard verification for staging
 
 Staging deploys go through each installation's **installation service**; there is no GitHub
 Actions staging deploy. There are two installations, `staging` (`sammy.party`) and `staging2`
@@ -327,35 +356,33 @@ The PR is open as a draft from Phase 3 and ready from Phase 4, so CI and CodeRab
 
 1. **Make sure the PR is open and ready.** It was opened as a draft in Phase 3 and marked ready in Phase 4. If it does not exist yet, create it with `gh pr create` (title under 70 characters, body from `.github/pull_request_template.md`), not as a draft; if it is still a draft, run `gh pr ready <pr-number>`. Update the body with the review tracker and staging evidence.
 
-2. **Push and wait for the full CI run on the ready PR.** Quick-check results from draft runs do not count. The required `Durable Object Workers` check reports only after every job of the ready run has finished, and fails if any of them failed. Check GitHub Actions:
+2. **Push and wait for the full CI run on the ready PR.** Quick-check results from draft runs do not count. The required `Durable Object Workers` check reports only after every job of the ready run has finished, and fails if any of them failed. Check GitHub Actions, and wait on the event subscriptions between checks:
 
    ```
-   gh pr checks <pr-number> --watch
+   gh pr checks <pr-number>
    ```
 
 3. **If CI fails:** inspect logs, fix issues, commit, push, repeat.
 
-4. **CodeRabbit is requested when the PR is marked ready (Phase 4, step 5)**, in parallel with CI, local reviewers and staging, not after them. If that did not happen (for example the PR was created late), request it now. Use the repository's trusted GitHub Actions path, not a `@coderabbitai review` comment of your own. Apply the opt-in label first:
+4. **CodeRabbit is requested when the PR is marked ready (Phase 4, step 5)**, in parallel with CI, local reviewers and staging, not after them. If that did not happen (for example the PR was created late), request it now. Always request it by hand through the repository's trusted GitHub Action, dispatched from `main`, and add the opt-in label:
 
    ```
    gh pr edit <pr-number> --add-label coderabbit-review
-   ```
-
-   If the label-triggered run did not fire (the label path never fires on a draft PR), dispatch the same workflow from `main`:
-
-   ```
    gh workflow run coderabbit-bot-review.yml --ref main -f pr_number=<pr-number>
+   gh run list --workflow coderabbit-bot-review.yml --limit 3
    ```
+
+   The workflow has no label trigger, so only the dispatch reaches CodeRabbit. Confirm the run titled with your PR number succeeded. If it failed, read its log and retry once; if it still fails, record that and treat CodeRabbit as not reviewing.
 
    Agents MUST NOT post `@coderabbitai review` directly with their own GitHub App token; CodeRabbit ignores bot-authored review commands. The workflow is the human-identity bridge.
 
-5. **Wait about 15 minutes from the request for CodeRabbit, then follow whichever case applies.** The wait ends at once when CodeRabbit replies with a rate-limit, quota or `Review skipped` notice, or the request workflow fails. If you have nothing else to do while waiting, end your turn on the PR subscription from Phase 3 instead of sleeping in a loop (it expires after the MCP token lifetime, about 8 hours: list your subscriptions with `state: "any"` first; if it has expired, create a replacement with a new `idempotencyKey`, because the original key returns the expired record). Before ending the turn, make sure your single bounded fallback schedule is due at or after this wait's deadline: extend the existing one, or create one if none is active, and confirm it was accepted; only PR comment wakes of a live chat are verified so far, so still check the PR once when the wait ends and say if eventing did not wake you. If CodeRabbit has visibly started a review that is still in progress, let it finish, up to about 45 minutes in total. A CodeRabbit review is not required; requesting one and waiting is. See `.claude/rules/25-review-merge-gate.md`.
+5. **Wait about 15 minutes from the request for CodeRabbit, then follow whichever case applies.** The wait ends at once when CodeRabbit replies with a rate-limit, quota or `Review skipped` notice, or the dispatched request still fails after its one retry. If you have nothing else to do while waiting, end your turn on the PR subscription from Phase 3 instead of sleeping in a loop (it expires after the MCP token lifetime, about 8 hours: list your subscriptions with `state: "any"` first; if it has expired, create a replacement with a new `idempotencyKey`, because the original key returns the expired record). Before ending the turn, make sure your single bounded fallback schedule is due at or after this wait's deadline: extend the existing one, or create one if none is active, and confirm it was accepted; only PR comment wakes of a live chat are verified so far, so still check the PR once when the wait ends and say if eventing did not wake you. If CodeRabbit has visibly started a review that is still in progress, let it finish, up to about 45 minutes in total. A CodeRabbit review is not required; requesting one and waiting is. See `.claude/rules/25-review-merge-gate.md`.
    - **A review arrived: it blocks merge until its feedback is resolved.** Read every CodeRabbit review comment, thread, and summary. Implement valid feedback, push fixes, and re-run the affected validation/CI checks. For feedback you believe is not applicable, explicitly review it, document the reason, and resolve the thread. Keep the `coderabbit-review` label on the PR so pushed fixes get incremental reviews, and give each one the same wait. You are done when no CodeRabbit feedback is unresolved and you independently agree the PR is ready. CodeRabbit not re-reviewing your fixes within the wait does not block.
-   - **No review arrived: skip CodeRabbit and continue.** This covers silence after the wait, a `Review skipped` status (for example `bot user not eligible for review`), a rate-limit or quota notice, and a failed request workflow. Record what you observed in the PR's "CodeRabbit Review Evidence" section. **Do NOT add `needs-human-review`, call `request_human_input`, or wait for a waiver because CodeRabbit is silent.**
+   - **No review arrived: skip CodeRabbit and continue.** This covers silence after the wait, a `Review skipped` status (for example `bot user not eligible for review`), a rate-limit or quota notice, and a request workflow that still failed after its one retry. Record what you observed in the PR's "CodeRabbit Review Evidence" section. **Do NOT add `needs-human-review`, call `request_human_input`, or wait for a waiver because CodeRabbit is silent.**
 
-   Do not re-trigger CodeRabbit in a loop; request again only for a materially new ready state. A review that lands after you stopped waiting but before merge is binding. One that lands after merge goes through a follow-up PR.
+   Do not re-trigger CodeRabbit in a loop (the one retry of a failed request run is not a re-trigger); request again only for a materially new ready state. A review that lands after you stopped waiting but before merge is binding. One that lands after merge goes through a follow-up PR.
 
-6. **Once CI is fully green and the CodeRabbit step is complete** (its feedback resolved, or no review arrived within the wait), merge the PR:
+6. **Once CI is green and the CodeRabbit step is complete** (its feedback resolved, or no review arrived within the wait), merge the PR. Only `SonarCloud Code Analysis` may be other than green, and only under an accepted exception: red under `finding incorrect`, or with no result under `never ran`. Green CI is not enough for SonarCloud, because its job only warns on a missing result: read the `SonarCloud on PR head` job summary on the final head and merge only if its verdict is `pass` or `pass-with-exception`, the latter meaning it accepted a `SonarCloud exception:` comment (staging reference, "SonarCloud exception"; for "never ran", re-run that job right before merging and merge only on that run). If it failed with `could not decide`, the job could not read the result: re-run that job, and merge only once it says `pass` or `pass-with-exception`. Then:
 
    ```
    gh pr merge <pr-number> --squash --delete-branch
@@ -388,12 +415,12 @@ Merging to `main` does not deploy production. Production, like every installatio
 2. **Find and watch the CI run for your merge commit** to completion:
 
    ```bash
-   MERGE_SHA=$(gh pr view <pr-number> --json mergeCommit --jq .mergeCommit.oid)
-   gh run list --workflow=ci.yml --commit "$MERGE_SHA" --event=push --json databaseId,status,conclusion
-   gh run watch <run-id>
+   gh pr view <pr-number> --json mergeCommit --jq .mergeCommit.oid
+   gh run list --workflow=ci.yml --commit <merge-sha> --event=push --json databaseId,status,conclusion
+   gh run view <run-id> --json status,conclusion
    ```
 
-   The run can take a few seconds to appear after the merge: if the list is empty, check again about 30 seconds later. Record `MERGE_SHA` in `.do-state.md`, since shell variables do not survive between tool calls. Prefer a durable wait (`workflow_run.completed` / `check_suite.completed` on the full merge SHA) over a foreground watch when the run is long.
+   The run can take a few seconds to appear after the merge: if the list is empty, check again about 30 seconds later. Record the merge SHA in `.do-state.md`. Wait with a durable subscription (`workflow_run.completed` / `check_suite.completed` on the full merge SHA), not a foreground watch.
 
 3. **If `main` CI succeeds**: report that the change is merged with green `main` CI and will ship in the next release (the next 06:00 UTC `vYYYY.MM.DD` tag at or after the merge), once Raphaël approves that update on production's installation service. Do not describe it as live in production.
 

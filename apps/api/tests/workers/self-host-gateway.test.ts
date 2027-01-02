@@ -15,8 +15,16 @@ import worker from '../../src/index';
 import leaseDdl from '../../src/selfhost/migrations/0255_node_reverse_tunnel_leases.sql?raw';
 import { withReverseTunnel } from '../../src/selfhost/reverse-tunnel/entry';
 import { ensureReverseTunnelLease } from '../../src/selfhost/reverse-tunnel/leases';
-import { signPortAccessToken, signTerminalToken } from '../../src/services/jwt';
-import { seedNode, seedSignedInUser, seedUser, seedWorkspace } from './helpers/seed-d1';
+import { signPortAccessToken, signWorkspaceConnectionToken } from '../../src/services/jwt';
+import { verifyWorkspaceConnectionToken } from '../../src/services/jwt-verify';
+import {
+  seedInstallation,
+  seedNode,
+  seedProject,
+  seedSignedInUser,
+  seedUser,
+  seedWorkspace,
+} from './helpers/seed-d1';
 
 // Built at runtime so no secret-shaped literal sits in the source (gitleaks).
 const SECRET = ['gateway', 'fixture', 'value', 'for', 'self', 'host', 'tests'].join('-');
@@ -234,16 +242,26 @@ async function seedWorkspaceOn(node: SeededNode, userId: string, label: string) 
 describe('node WebSocket forward_auth', () => {
   it('authorizes a public-port preview socket and returns the loopback upstream, never fetching', async () => {
     await seedUser('rt-ws-pub');
+    await seedInstallation('port-install', 'rt-ws-pub');
+    await seedProject('port-project', 'rt-ws-pub', 'port-install');
     const node = await seedReverseNode('P', 'rt-ws-pub');
+    await env.DATABASE.prepare("UPDATE nodes SET agent_version='current' WHERE id=?")
+      .bind(node.nodeId)
+      .run();
     const workspaceId = await seedWorkspaceOn(node, 'rt-ws-pub', 'PB1');
-    await env.DATABASE.prepare('UPDATE workspaces SET ports_public_enabled = 1 WHERE id = ?')
+    await env.DATABASE.prepare(
+      "UPDATE workspaces SET ports_public_enabled = 1, project_id='port-project' WHERE id = ?"
+    )
       .bind(workspaceId)
       .run();
     const response = await call(
       gatewayCall(`ws-${workspaceId.toLowerCase()}--3000.${env.BASE_DOMAIN}`, '/hmr?revision=2', {
         Cookie: 'sam_port_access=stale; app=1',
-      })
+        'X-SAM-Preview-Country': 'XX',
+      }),
+      { ...testEnv(), VM_AGENT_REQUIRED_VERSION: 'current' }
     );
+    expect(response.headers.get('X-SAM-Preview-Country')).toBe('Unknown');
     expect(response.status).toBe(200);
     expect(response.headers.get('X-SAM-Upstream')).toBe(`127.0.0.1:${node.port}`);
     const uri = new URL(`http://x${response.headers.get('X-SAM-Upstream-Uri')}`);
@@ -285,7 +303,7 @@ describe('node WebSocket forward_auth', () => {
     expect(port.status).toBe(401);
     expect(port.headers.get('X-SAM-Upstream')).toBeNull();
     const terminal = await call(
-      gatewayCall(`ws-${workspaceId.toLowerCase()}.${env.BASE_DOMAIN}`, '/terminal/ws')
+      gatewayCall(`ws-${workspaceId.toLowerCase()}.${env.BASE_DOMAIN}`, '/agent/ws')
     );
     expect(terminal.status).toBe(401);
     expect(terminal.headers.get('X-SAM-Upstream')).toBeNull();
@@ -308,6 +326,26 @@ describe('node WebSocket forward_auth', () => {
     );
     expect(other.status).toBe(404);
     expect(other.headers.get('X-SAM-Upstream')).toBeNull();
+  });
+
+  it('names an empty upstream query, so Caddy cannot restore the token the Worker removed', async () => {
+    await seedUser('rt-ws-empty');
+    await seedUser('rt-ws-empty-other');
+    const node = await seedReverseNode('E', 'rt-ws-empty');
+    const workspaceId = await seedWorkspaceOn(node, 'rt-ws-empty', 'EQ1');
+    const host = `ws-${workspaceId.toLowerCase()}.${env.BASE_DOMAIN}`;
+    // Another user's token for this workspace, sent beside the owner's session: never forwarded.
+    const foreign = await signWorkspaceConnectionToken('rt-ws-empty-other', workspaceId, testEnv());
+    const response = await call(
+      gatewayCall(host, `/agent/ws?token=${foreign.token}`, {
+        Cookie: await seedSignedInUser('rt-ws-empty'),
+        Authorization: `Bearer ${foreign.token}`,
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get('X-SAM-Upstream')).toBe(`127.0.0.1:${node.port}`);
+    expect(response.headers.get('X-SAM-Upstream-Uri')).toBe('/agent/ws?');
+    expect(response.headers.get('X-SAM-Upstream-Authorization')).toBe('');
   });
 
   it('authorizes the node log stream for its owner and injects a node management token', async () => {
@@ -589,30 +627,47 @@ describe('gateway attack cases', () => {
     expect(response.headers.get('X-SAM-Upstream')).toBeNull();
   });
 
-  it('authorizes a terminal socket with a terminal token for its workspace only', async () => {
+  it('authorizes a terminal socket with a workspace connection token for its workspace only', async () => {
     await seedUser('rt-tt');
     const node = await seedReverseNode('T', 'rt-tt');
     const a = await seedWorkspaceOn(node, 'rt-tt', 'TA1');
     const b = await seedWorkspaceOn(node, 'rt-tt', 'TB1');
     const sessionToken = sessionTokenOf(await seedSignedInUser('rt-tt'));
-    const { token } = await signTerminalToken('rt-tt', a, testEnv(), { sessionToken });
+    const { token } = await signWorkspaceConnectionToken('rt-tt', a, testEnv(), { sessionToken });
     const ok = await call(
-      gatewayCall(`ws-${a.toLowerCase()}.${env.BASE_DOMAIN}`, `/terminal/ws?token=${token}`)
+      gatewayCall(`ws-${a.toLowerCase()}.${env.BASE_DOMAIN}`, `/agent/ws?token=${token}`)
     );
     expect(ok.status).toBe(200);
-    expect(ok.headers.get('X-SAM-Upstream-Uri')).toBe(`/terminal/ws?token=${token}`);
+    // The node gets a token the Worker re-signed: same workspace, user and expiry, verifiable by
+    // the node's checks (issuer, audience, signature), but without the browser's session claim.
+    const upstreamUri = new URL(`http://x${ok.headers.get('X-SAM-Upstream-Uri')}`);
+    expect(upstreamUri.pathname).toBe('/agent/ws');
+    expect(upstreamUri.searchParams.getAll('token')).toHaveLength(1);
+    const nodeToken = upstreamUri.searchParams.get('token') ?? '';
+    expect(nodeToken).not.toBe(token);
+    const browserClaims = await verifyWorkspaceConnectionToken(token, testEnv());
+    const nodeClaims = await verifyWorkspaceConnectionToken(nodeToken, testEnv());
+    expect(browserClaims.sessionToken).toBe(sessionToken);
+    expect(nodeClaims).toEqual(
+      expect.objectContaining({
+        workspace: a,
+        subject: 'rt-tt',
+        expiresAtSeconds: browserClaims.expiresAtSeconds,
+      })
+    );
+    expect(nodeClaims.sessionToken).toBeUndefined();
     expect(ok.headers.get('X-SAM-Upstream-Cookie')).toBe('');
+    expect(ok.headers.get('X-SAM-Upstream-Authorization')).toBe('');
     const otherWorkspace = await call(
-      gatewayCall(`ws-${b.toLowerCase()}.${env.BASE_DOMAIN}`, `/terminal/ws?token=${token}`)
+      gatewayCall(`ws-${b.toLowerCase()}.${env.BASE_DOMAIN}`, `/agent/ws?token=${token}`)
     );
     expect(otherWorkspace.status).toBe(401);
     expect(otherWorkspace.headers.get('X-SAM-Upstream')).toBeNull();
-    const portProxy = await signTerminalToken('port-proxy', a, testEnv(), { sessionToken });
+    const portProxy = await signWorkspaceConnectionToken('port-proxy', a, testEnv(), {
+      sessionToken,
+    });
     const asPortProxy = await call(
-      gatewayCall(
-        `ws-${a.toLowerCase()}.${env.BASE_DOMAIN}`,
-        `/terminal/ws?token=${portProxy.token}`
-      )
+      gatewayCall(`ws-${a.toLowerCase()}.${env.BASE_DOMAIN}`, `/agent/ws?token=${portProxy.token}`)
     );
     expect(asPortProxy.status).toBe(401);
   });

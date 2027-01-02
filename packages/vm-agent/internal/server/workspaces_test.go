@@ -24,8 +24,8 @@ import (
 	"github.com/workspace/vm-agent/internal/auth"
 	"github.com/workspace/vm-agent/internal/bootlog"
 	"github.com/workspace/vm-agent/internal/bootstrap"
+	"github.com/workspace/vm-agent/internal/cache"
 	"github.com/workspace/vm-agent/internal/config"
-	"github.com/workspace/vm-agent/internal/pty"
 )
 
 func TestWorkspaceManagementSourceContract(t *testing.T) {
@@ -153,38 +153,65 @@ func TestNewServerUsesDefaultWorkspaceBuildQueueDepthAboveMax(t *testing.T) {
 	}
 }
 
+func TestNewServerUsesTheDevcontainerCacheOnlyWhenEnabled(t *testing.T) {
+	if srv := newWorkspaceBuildQueueDepthTestServer(t, "node-no-cache", 1); srv.devcontainerCache != nil {
+		t.Fatal("a node with the cache off must not have a cache store")
+	}
+	srv := newWorkspaceBuildQueueDepthTestServer(t, "node-cache", 1, func(cfg *config.Config) {
+		cfg.DevcontainerCacheEnabled = true
+		cfg.DevcontainerCacheDir = t.TempDir()
+	})
+	if srv.devcontainerCache == nil {
+		t.Fatal("a node with the cache on has no cache store")
+	}
+}
+
+// The workspace's token must not be used: processes inside the devcontainer can read it.
+func TestDevcontainerCacheAsksWithTheNodeToken(t *testing.T) {
+	var asked string
+	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/devcontainer-cache/") {
+			asked = r.Header.Get("Authorization") + " " + r.URL.Path
+			_, _ = w.Write([]byte(`{"enabled":true,"download":null}`))
+		}
+	}))
+	t.Cleanup(controlPlane.Close)
+	srv := newWorkspaceBuildQueueDepthTestServer(t, "node-cache", 1, func(cfg *config.Config) {
+		cfg.DevcontainerCacheEnabled = true
+		cfg.DevcontainerCacheDir = t.TempDir()
+		cfg.CallbackToken = "node-token"
+		cfg.NodeControlPlaneURL = controlPlane.URL // Where the node's own token goes.
+	})
+	build, err := srv.devcontainerCache.Restore(context.Background(), cache.Scope{WorkspaceID: "ws-1"})
+	if err != nil || build == nil {
+		t.Fatalf("Restore: build=%v err=%v", build, err)
+	}
+	if want := "Bearer node-token /api/nodes/node-cache/workspaces/ws-1/devcontainer-cache/download-url"; asked != want {
+		t.Fatalf("asked %q, want %q", asked, want)
+	}
+}
+
 func newWorkspaceBuildQueueDepthTestServer(
 	t *testing.T,
 	nodeID string,
 	workspaceBuildQueueDepth int,
+	changes ...func(*config.Config),
 ) *Server {
 	t.Helper()
 
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate RSA key: %v", err)
-	}
-	jwks := buildWorkspaceCreateJWKS(privateKey.Public().(*rsa.PublicKey))
-	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(jwks)
-	}))
-	t.Cleanup(jwksServer.Close)
+	_, jwksURL := startWorkspaceCreateJWKSServer(t)
 
 	dir := t.TempDir()
 	cfg := &config.Config{
 		NodeID:                   nodeID,
 		ControlPlaneURL:          "http://localhost:8787",
-		JWKSEndpoint:             jwksServer.URL,
+		JWKSEndpoint:             jwksURL,
 		JWTIssuer:                "test-issuer",
 		JWTAudience:              "test-audience",
 		CookieName:               "vm_session",
 		SessionTTL:               time.Hour,
 		SessionCleanupInterval:   time.Hour,
 		SessionMaxCount:          10,
-		DefaultShell:             "/bin/sh",
-		DefaultRows:              24,
-		DefaultCols:              80,
 		WorkspaceDir:             dir,
 		PersistenceDBPath:        filepath.Join(dir, "persistence.db"),
 		ErrorReportDBPath:        filepath.Join(dir, "errors.db"),
@@ -196,6 +223,9 @@ func newWorkspaceBuildQueueDepthTestServer(
 		WorkspaceBuildQueueDepth: workspaceBuildQueueDepth,
 	}
 
+	for _, change := range changes {
+		change(cfg)
+	}
 	srv, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
@@ -632,9 +662,6 @@ func newWorkspaceCreateServer(t *testing.T, controlPlaneURL string, validator *a
 		config: &config.Config{
 			NodeID:            "node-1",
 			WorkspaceDir:      t.TempDir(),
-			DefaultShell:      "/bin/sh",
-			DefaultRows:       24,
-			DefaultCols:       80,
 			ContainerLabelKey: "devcontainer.local_folder",
 			ControlPlaneURL:   controlPlaneURL,
 			CallbackToken:     "callback-token",
@@ -651,24 +678,31 @@ func newWorkspaceCreateServer(t *testing.T, controlPlaneURL string, validator *a
 
 func newWorkspaceCreateJWTValidator(t *testing.T, nodeID string) (*auth.JWTValidator, *rsa.PrivateKey) {
 	t.Helper()
+	privateKey, jwksURL := startWorkspaceCreateJWKSServer(t)
+
+	validator, err := auth.NewJWTValidator(jwksURL, nodeID, "test-issuer", "test-audience")
+	if err != nil {
+		t.Fatalf("create JWT validator: %v", err)
+	}
+	t.Cleanup(validator.Close)
+	return validator, privateKey
+}
+
+// startWorkspaceCreateJWKSServer serves a fresh RSA key as a JWKS for the length of the test
+// and returns the private key and the JWKS URL.
+func startWorkspaceCreateJWKSServer(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
-
 	jwks := buildWorkspaceCreateJWKS(privateKey.Public().(*rsa.PublicKey))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(jwks)
 	}))
 	t.Cleanup(server.Close)
-
-	validator, err := auth.NewJWTValidator(server.URL, nodeID, "test-issuer", "test-audience")
-	if err != nil {
-		t.Fatalf("create JWT validator: %v", err)
-	}
-	t.Cleanup(validator.Close)
-	return validator, privateKey
+	return privateKey, server.URL
 }
 
 func buildWorkspaceCreateJWKS(pub *rsa.PublicKey) []byte {
@@ -764,13 +798,6 @@ func waitForProvisioningInactive(t *testing.T, s *Server, workspaceID string) {
 }
 
 func TestStopAllWorkspacesAndSessions(t *testing.T) {
-	ptyManager := pty.NewManager(pty.ManagerConfig{
-		DefaultShell: "/bin/sh",
-		DefaultRows:  24,
-		DefaultCols:  80,
-		WorkDir:      "/tmp",
-		BufferSize:   1024,
-	})
 
 	sessionManager := agentsessions.NewManager()
 	if _, _, err := sessionManager.Create("ws-1", "sess-1", "Session 1", ""); err != nil {
@@ -787,7 +814,6 @@ func TestStopAllWorkspacesAndSessions(t *testing.T) {
 				Status:    "running",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
-				PTY:       ptyManager,
 			},
 		},
 		nodeEvents:      make([]EventRecord, 0),
@@ -833,13 +859,6 @@ func TestWorkspaceManagementSourceContractIncludesRebuild(t *testing.T) {
 }
 
 func TestRebuildHandlerRejectsInvalidStatus(t *testing.T) {
-	ptyManager := pty.NewManager(pty.ManagerConfig{
-		DefaultShell: "/bin/sh",
-		DefaultRows:  24,
-		DefaultCols:  80,
-		WorkDir:      "/tmp",
-		BufferSize:   1024,
-	})
 
 	s := &Server{
 		config: &config.Config{
@@ -851,35 +870,30 @@ func TestRebuildHandlerRejectsInvalidStatus(t *testing.T) {
 				Status:    "creating",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
-				PTY:       ptyManager,
 			},
 			"ws-stopped": {
 				ID:        "ws-stopped",
 				Status:    "stopped",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
-				PTY:       ptyManager,
 			},
 			"ws-running": {
 				ID:        "ws-running",
 				Status:    "running",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
-				PTY:       ptyManager,
 			},
 			"ws-error": {
 				ID:        "ws-error",
 				Status:    "error",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
-				PTY:       ptyManager,
 			},
 			"ws-recovery": {
 				ID:        "ws-recovery",
 				Status:    "recovery",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
-				PTY:       ptyManager,
 			},
 		},
 		nodeEvents:      make([]EventRecord, 0),

@@ -82,10 +82,15 @@ lifecycleTimingsRoutes.post(
   }),
   async (c) => {
     const workspaceId = c.req.param('id');
-    await verifyWorkspaceCallbackAuth(c, workspaceId);
+    const callbackGeneration = await verifyWorkspaceCallbackAuth(c, workspaceId);
+    const body: unknown = await c.req.json().catch(() => {
+      throw errors.badRequest('Invalid lifecycle timing JSON');
+    });
     const workspace = await loadWorkspaceCallbackIdentity(c.env, workspaceId);
     if (
       !workspace ||
+      // The runtime can be replaced while its body is read.
+      workspace.callbackGeneration !== callbackGeneration ||
       !workspace.nodeId ||
       !workspace.nodeStatus ||
       nodeStatusTerminatesCallbacks(workspace.nodeStatus) ||
@@ -93,15 +98,13 @@ lifecycleTimingsRoutes.post(
     ) {
       throw errors.gone('Workspace is no longer active');
     }
-    const body: unknown = await c.req.json().catch(() => {
-      throw errors.badRequest('Invalid lifecycle timing JSON');
-    });
     if (!body || typeof body !== 'object' || !('operation' in body) || !('phases' in body)) {
       throw errors.badRequest('Invalid lifecycle timing summary');
     }
     const operation = body.operation;
     if (
       operation !== 'workspace' &&
+      operation !== 'github_cli' &&
       operation !== 'sleep' &&
       operation !== 'checkpoint' &&
       operation !== 'wake'
@@ -123,7 +126,7 @@ lifecycleTimingsRoutes.post(
       // that produced an incomplete snapshot did not.
       outcome === 'success' ? 'success' : 'error'
     );
-    if (operation !== 'workspace') {
+    if (operation !== 'workspace' && operation !== 'github_cli') {
       await recordSnapshotTraceForCallback(c.env, workspace, {
         operation,
         outcome,

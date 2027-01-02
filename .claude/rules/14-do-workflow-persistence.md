@@ -6,7 +6,11 @@ During long `/do` executions, context compaction drops earlier phases from the c
 
 ## Mandatory: Use the State File
 
-When executing the `/do` workflow, you MUST maintain a `.do-state.md` file in the repository root (local-only, snapshot-visible; never commit). This file is your **external memory** — it survives context compaction because you re-read it.
+During `/do`, maintain `.do-state.md` in the repository root as external memory.
+Keep it untracked and unignored so sleep saves it; never commit it. Re-read it after compaction.
+
+`.tmp/` does not survive sleep; keep needed scripts in `~/keep`, without credentials.
+Save limits apply; keep the PR current.
 
 ### Create It at Phase 1 Start
 
@@ -61,7 +65,7 @@ Phase 1: Research & Task Creation
 
 ## Notes
 
-<anything important discovered during execution>
+<discoveries and open risks, including links to any model and latest correctness evidence>
 ```
 
 ### Update It at Every Phase Transition
@@ -88,8 +92,6 @@ At the transition between Phase 3 (Implementation) and Phase 4 (Pre-PR Validatio
 2. Re-read the task file
 3. Verify all checklist items are actually done (not just checked off from memory)
 4. List what remains before the PR
-
-This forces a deliberate pause that prevents the "rush to PR" failure mode.
 
 ## Durable Subtask Waiting
 

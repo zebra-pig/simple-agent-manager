@@ -78,6 +78,29 @@ afterEach(() => {
 });
 
 describe('sync wrangler config', () => {
+  // Migration 0288 writes an immutable 60-second window into the activation record, and the
+  // Worker throws on every SAM tool call when its own window differs. The generated vars are
+  // what the deploy uploads, so this is where a differing window must stop the deploy.
+  it('refuses a SAM tools request window the activation record cannot hold', () => {
+    vi.stubEnv('RESOURCE_PREFIX', 's123abc');
+    const checkedIn = TOML.parse(
+      readFileSync(join(import.meta.dirname, '../../apps/api/wrangler.toml'), 'utf-8')
+    ) as WranglerToml;
+    expect(() =>
+      generateApiWorkerEnv(
+        { ...checkedIn, vars: { ...checkedIn.vars, MCP_RATE_LIMIT_WINDOW_SECONDS: '30' } },
+        outputs,
+        'prod',
+        false,
+        false,
+        null
+      )
+    ).toThrow(/MCP_RATE_LIMIT_WINDOW_SECONDS=30 differs from the 60-second window/);
+    // Control: the checked-in config, which leaves the window at the code default, deploys.
+    const generated = generateApiWorkerEnv(checkedIn, outputs, 'prod', false, false, null);
+    expect(generated.vars).not.toHaveProperty('MCP_RATE_LIMIT_WINDOW_SECONDS');
+  });
+
   it.each(['staging', 'prod'] as const)(
     'samples a tenth of native traces and keeps every log for %s',
     (environment) => {
@@ -1402,10 +1425,18 @@ describe('Worker vars omitted because they equal the code default', () => {
   // A question's window moved to the admin setting `inbox.questionTimeoutMinutes` with inbox
   // slice G (2026-11-16): questions are D1 `asks` rows, and nothing reads the variable.
   const RETIRED_WITH_QUESTION_ASKS = ['HUMAN_INPUT_TIMEOUT_MS'] as const;
+  // The devcontainer build cache moved from a container registry to R2 (2026-12-26), so these
+  // registry settings have no reader.
+  const RETIRED_WITH_REGISTRY_CACHE = [
+    'DEVCONTAINER_CACHE_REGISTRY_HOST',
+    'DEVCONTAINER_CACHE_REPOSITORY_PREFIX',
+    'DEVCONTAINER_CACHE_CREDENTIAL_EXPIRATION_MINUTES',
+  ] as const;
   const RETIRED_VARS: readonly string[] = [
     ...RETIRED_WITH_ANONYMOUS_TRIALS,
     ...RETIRED_WITH_BUSY_BUILD_WAIT,
     ...RETIRED_WITH_QUESTION_ASKS,
+    ...RETIRED_WITH_REGISTRY_CACHE,
   ];
 
   it('pins original bindings to retained values, deliberate retunes or proven runtime defaults', () => {

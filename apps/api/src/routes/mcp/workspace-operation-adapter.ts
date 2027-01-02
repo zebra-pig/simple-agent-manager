@@ -2,6 +2,7 @@ import type { OperationContext } from '@simple-agent-manager/operations';
 import { OperationError } from '@simple-agent-manager/operations';
 import {
   type platformOperations,
+  type projectEnvOperations,
   samChatRead,
   samChatsSearch,
   samIdeaCreate,
@@ -12,6 +13,9 @@ import {
   samKnowledgeSearch,
   samLinkedContextGet,
   samProfilesList,
+  samProjectEnvList,
+  samProjectEnvRemove,
+  samProjectEnvSet,
   samTaskGet,
   samTasksList,
 } from '@simple-agent-manager/operations';
@@ -23,12 +27,15 @@ import {
   INVALID_PARAMS,
   jsonRpcError,
   type JsonRpcResponse,
-  jsonRpcSuccess,
   type McpTokenData,
+  prettyJsonTextResult,
 } from './_helpers';
 
 /** Workspace `sam-mcp` adapter: maps workspace tool names onto shared operations. */
-const workspaceOperations: Record<string, (typeof platformOperations)[number]> = {
+const workspaceOperations: Record<
+  string,
+  (typeof platformOperations)[number] | (typeof projectEnvOperations)[number]
+> = {
   get_task_details: samTaskGet,
   list_tasks: samTasksList,
   search_tasks: samTasksList,
@@ -44,6 +51,9 @@ const workspaceOperations: Record<string, (typeof platformOperations)[number]> =
   list_idea_updates: samIdeaUpdatesList,
   search_knowledge: samKnowledgeSearch,
   list_agent_profiles: samProfilesList,
+  list_project_env_vars: samProjectEnvList,
+  set_project_env_var: samProjectEnvSet,
+  remove_project_env_var: samProjectEnvRemove,
 };
 
 export async function runWorkspaceOperation(
@@ -69,9 +79,7 @@ export async function runWorkspaceOperation(
     // Workspace schemas are kept in the existing MCP tool catalog. Validation there
     // preserves its historical error messages; operation schemas serve other adapters.
     const result = await operation.run(ctx, input as never);
-    return jsonRpcSuccess(requestId, {
-      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-    });
+    return prettyJsonTextResult(requestId, result);
   } catch (error) {
     if (error instanceof OperationError) return operationErrorToWorkspaceJsonRpc(requestId, error);
     throw error;

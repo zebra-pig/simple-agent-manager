@@ -1,16 +1,23 @@
 /** Read-only deployment gate. Never log configurations: they may contain launch secrets. */
 export const DEFAULT_CONTAINER_ROLLOUT_TIMEOUT_MS = 1_200_000;
 export const DEFAULT_CONTAINER_ROLLOUT_POLL_INTERVAL_MS = 10_000;
+/** Pre-deploy snapshot retries back off: 5 s, 10 s, 20 s, 40 s, then every 60 s. */
+export const DEFAULT_CONTAINER_SNAPSHOT_RETRY_INITIAL_MS = 5_000;
+export const DEFAULT_CONTAINER_SNAPSHOT_RETRY_MAX_MS = 60_000;
 const CLOUDFLARE_API_BASE_URL = 'https://api.cloudflare.com/client/v4';
 interface Application {
   id: string;
   name: string;
   version: number;
+  /** Image it runs or, during a rollout, still ran before it. Absent when the API names none. */
+  image?: string;
 }
 export interface Rollout {
   id: string;
   status: string;
   target_version: number;
+  /** Image it rolls out. Absent when the API names none. */
+  targetImage?: string;
   steps: { status: string; step_size: { percentage: number } }[];
 }
 export interface Snapshot {
@@ -42,6 +49,14 @@ function version(value: unknown): number {
   if (!Number.isSafeInteger(value) || (value as number) < 0)
     throw new Error('Unreadable container API version');
   return value as number;
+}
+/** Only the image leaves a configuration: the rest may contain launch secrets. */
+function imageOf(configuration: unknown): string | undefined {
+  const image =
+    configuration && typeof configuration === 'object'
+      ? (configuration as Record<string, unknown>).image
+      : undefined;
+  return typeof image === 'string' && image ? image : undefined;
 }
 export function parseSnapshot(value: unknown): Snapshot[] {
   if (!Array.isArray(value) || !value.length) throw new Error('Unreadable container snapshot');
@@ -80,6 +95,14 @@ export function readRolloutTiming(env: NodeJS.ProcessEnv) {
       'CONTAINER_ROLLOUT_POLL_INTERVAL_MS',
       DEFAULT_CONTAINER_ROLLOUT_POLL_INTERVAL_MS
     ),
+    retryInitialMs: positive(
+      'CONTAINER_SNAPSHOT_RETRY_INITIAL_MS',
+      DEFAULT_CONTAINER_SNAPSHOT_RETRY_INITIAL_MS
+    ),
+    retryMaxMs: positive(
+      'CONTAINER_SNAPSHOT_RETRY_MAX_MS',
+      DEFAULT_CONTAINER_SNAPSHOT_RETRY_MAX_MS
+    ),
   };
 }
 /** Only transport/HTTP availability failures may be retried by the wait gate. */
@@ -89,13 +112,14 @@ export function createRolloutApi(
   account: string,
   token: string,
   signal: AbortSignal,
-  fetcher = fetch
+  fetcher = fetch,
+  baseUrl = CLOUDFLARE_API_BASE_URL
 ): RolloutApi {
   async function request(path: string): Promise<unknown[]> {
     let response: Response;
     try {
       response = await fetcher(
-        `${CLOUDFLARE_API_BASE_URL}/accounts/${encodeURIComponent(account)}/containers/applications${path}`,
+        `${baseUrl}/accounts/${encodeURIComponent(account)}/containers/applications${path}`,
         {
           headers: { Authorization: `Bearer ${token}` },
           signal,
@@ -146,7 +170,15 @@ export function createRolloutApi(
       const found = (await request(''))
         .map((value) => record(value))
         .filter((a) => wanted.has(text(a.name)))
-        .map((a) => ({ id: text(a.id), name: text(a.name), version: version(a.version) }));
+        .map((a) => {
+          const image = imageOf(a.configuration);
+          return {
+            id: text(a.id),
+            name: text(a.name),
+            version: version(a.version),
+            ...(image ? { image } : {}),
+          };
+        });
       if (new Set(found.map((a) => a.name)).size !== found.length)
         throw new Error('Duplicate container application name');
       return found;
@@ -156,10 +188,12 @@ export function createRolloutApi(
         const r = record(value);
         if (!Array.isArray(r.steps) || !r.steps.length)
           throw new Error('Unreadable container rollout steps');
+        const targetImage = imageOf(r.target_configuration);
         return {
           id: text(r.id),
           status: text(r.status),
           target_version: version(r.target_version),
+          ...(targetImage ? { targetImage } : {}),
           steps: r.steps.map((value) => {
             const step = record(value);
             const percentage = version(record(step.step_size).percentage);
@@ -174,7 +208,7 @@ export function createRolloutApi(
 function latest(rollouts: Rollout[]): Rollout | undefined {
   return [...rollouts].sort((a, b) => b.target_version - a.target_version)[0];
 }
-export async function snapshotApplications(api: RolloutApi, names: string[]): Promise<Snapshot[]> {
+async function readSnapshot(api: RolloutApi, names: string[]): Promise<Snapshot[]> {
   const applications = await api.applications(names);
   return Promise.all(
     names.map(async (name) => {
@@ -187,6 +221,50 @@ export async function snapshotApplications(api: RolloutApi, names: string[]): Pr
       };
     })
   );
+}
+/**
+ * The pre-deploy baseline. It runs before the Worker is published, so a re-read only takes the
+ * baseline a little later in the same unchanged state. A transient read (transport, 429, 5xx) is
+ * retried with exponential backoff (`retryInitialMs`, doubling, capped at `retryMaxMs`) for up to
+ * the rollout timeout, a budget of its own separate from the wait gate's: one Cloudflare 500 here
+ * stopped a production update on 2026-12-24 after the web app was already live. With the defaults
+ * that is at most about 24 reads in 20 minutes. Anything else (401/403, unreadable or duplicate
+ * records) still fails at once. No read starts at or past the deadline, where the API's abort
+ * signal has usually fired and would replace the real status with a transport error.
+ */
+export async function snapshotApplications(
+  api: RolloutApi,
+  names: string[],
+  options: {
+    timeoutMs: number;
+    retryInitialMs: number;
+    retryMaxMs: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+    log?: (line: string) => void;
+  }
+): Promise<Snapshot[]> {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const log = options.log ?? console.log;
+  const deadline = now() + options.timeoutMs;
+  let delay = Math.min(options.retryInitialMs, options.retryMaxMs);
+  for (;;) {
+    try {
+      return await readSnapshot(api, names);
+    } catch (error) {
+      if (!(error instanceof TransientRolloutReadError)) throw error;
+      const timedOut = () =>
+        new Error(
+          `Container snapshot timed out after ${options.timeoutMs}ms; last read error ${error.message}`
+        );
+      if (now() >= deadline) throw timedOut();
+      log(`Container snapshot read failed; retry in ${delay}ms: ${error.message}`);
+      await sleep(Math.min(delay, deadline - now()));
+      if (now() >= deadline) throw timedOut();
+      delay = Math.min(delay * 2, options.retryMaxMs);
+    }
+  }
 }
 interface Target {
   applicationId: string;

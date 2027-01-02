@@ -37,18 +37,13 @@ func createWorkspaceRuntimeOptions(body createWorkspaceRequest, devcontainerConf
 		BaseBranch:             strings.TrimSpace(body.BaseBranch),
 		CloneURL:               strings.TrimSpace(body.CloneURL),
 		RepositoryHost:         strings.TrimSpace(body.RepositoryHost),
+		InternalGitURL:         strings.TrimSpace(body.InternalGitURL),
 		RepositoryPath:         strings.TrimSpace(body.RepositoryPath),
 		Lightweight:            lightweightOpt(body.Lightweight),
 		DevcontainerConfigName: devcontainerConfigName,
 		DefaultBranch:          strings.TrimSpace(body.DefaultBranch),
 		ProjectID:              strings.TrimSpace(body.ProjectID),
 		TaskID:                 strings.TrimSpace(body.TaskID),
-		DevcontainerCache: DevcontainerCacheCredentials{
-			Registry: strings.TrimSpace(body.DevcontainerCache.Registry),
-			Username: strings.TrimSpace(body.DevcontainerCache.Username),
-			Password: strings.TrimSpace(body.DevcontainerCache.Password),
-			Ref:      strings.TrimSpace(body.DevcontainerCache.Ref),
-		},
 	}
 }
 

@@ -55,10 +55,13 @@ type generationControlPlane struct {
 	messages  []string
 	gitTokens []string
 	respond   func(attempt int, old string) (int, string)
-	attempts  map[string]int
-	hold      chan struct{} // when set, rotation requests wait for it to close
-	held      int           // rotation requests that reached the hold
-	server    *httptest.Server
+	// rawRespond, when set, answers rotations instead of respond; it returns
+	// false to fall through to respond.
+	rawRespond func(w http.ResponseWriter, attempt int) bool
+	attempts   map[string]int
+	hold       chan struct{} // when set, rotation requests wait for it to close
+	held       int           // rotation requests that reached the hold
+	server     *httptest.Server
 }
 
 func newGenerationControlPlane(t *testing.T) *generationControlPlane {
@@ -84,7 +87,12 @@ func newGenerationControlPlane(t *testing.T) *generationControlPlane {
 			cp.mu.Lock()
 			cp.rotations = append(cp.rotations, rotationRequest{path: r.URL.Path, bearer: bearer, mcpToken: body.McpToken})
 			cp.attempts[body.McpToken]++
-			status, payload := cp.respond(cp.attempts[body.McpToken], body.McpToken)
+			attempt, raw := cp.attempts[body.McpToken], cp.rawRespond
+			if raw != nil && raw(w, attempt) {
+				cp.mu.Unlock()
+				return
+			}
+			status, payload := cp.respond(attempt, body.McpToken)
 			cp.mu.Unlock()
 			writeRenewalJSON(w, status, payload)
 		case strings.HasSuffix(r.URL.Path, "/messages"):
@@ -374,7 +382,7 @@ func TestWorkspaceRebuildRotatesSamMcpTokensBeforeProvisioning(t *testing.T) {
 	cp.respond = func(attempt int, old string) (int, string) {
 		switch {
 		case old == "old-forbidden":
-			return http.StatusForbidden, `{"error":"FORBIDDEN"}`
+			return http.StatusForbidden, `{"error":"FORBIDDEN","message":"Insufficient token scope"}`
 		case old == "old-flaky" && attempt == 1:
 			return http.StatusServiceUnavailable, `{"error":"UNAVAILABLE"}`
 		default:
@@ -493,29 +501,6 @@ func TestWorkspaceRestartRotationSurvivesRequestContextCancellation(t *testing.T
 	}, "rotation did not complete after the request context was cancelled")
 	finish(nil)
 	waitForRestartProvisionFailure(t, s)
-}
-
-func TestClassifySamMcpTokenRotation(t *testing.T) {
-	for _, tt := range []struct {
-		status int
-		token  string
-		err    error
-		want   mcpTokenRotationOutcome
-	}{
-		{http.StatusOK, "new", nil, mcpTokenRotated},
-		{http.StatusOK, "", nil, mcpTokenRotationTransientFailure},
-		{http.StatusOK, "", errors.New("bad json"), mcpTokenRotationTransientFailure},
-		{http.StatusUnauthorized, "", nil, mcpTokenRotationRefused},
-		{http.StatusForbidden, "", nil, mcpTokenRotationRefused},
-		{http.StatusNotFound, "", nil, mcpTokenRotationRefused},
-		{http.StatusGone, "", nil, mcpTokenRotationRefused},
-		{http.StatusTooManyRequests, "", nil, mcpTokenRotationTransientFailure},
-		{http.StatusBadGateway, "", nil, mcpTokenRotationTransientFailure},
-	} {
-		if got := classifySamMcpTokenRotation(tt.status, tt.token, tt.err); got != tt.want {
-			t.Errorf("status %d token %q: got %v, want %v", tt.status, tt.token, got, tt.want)
-		}
-	}
 }
 
 // Transient failures stop at the attempt limit (rule 54.13).

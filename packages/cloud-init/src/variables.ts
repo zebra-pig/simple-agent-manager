@@ -88,9 +88,14 @@ export interface CloudInitVariables {
   vmAgentRequiredVersion?: string;
   /** Timeout in seconds for fetching Cloudflare IP ranges at boot (default: 10) */
   cfIpFetchTimeout?: string;
-  /** Enable opportunistic devcontainer image caching via GHCR (default: false) */
+  /** Reuse built devcontainer images through R2 (default: false) */
   devcontainerCacheEnabled?: string;
-  /** Concurrent devcontainer build slots on a workspace VM (default: 1). */
+  /**
+   * Docker daemon the node runs workspaces on: "rootless" for a daemon owned by an ordinary user.
+   * Absent is the root daemon, and renders exactly what nodes rendered before this option.
+   */
+  dockerMode?: 'rootless';
+  /** Concurrent devcontainer build slots on a workspace VM (default: 1). Lightweight setups skip the slot. */
   workspaceBuildQueueDepth?: string;
   /** Swap file size in MB (default: 2048). Set to "0" to disable swap. */
   swapSizeMb?: string;

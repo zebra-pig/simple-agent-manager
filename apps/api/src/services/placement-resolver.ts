@@ -1,10 +1,10 @@
 import {
-  buildCapacityPoolSelection,
   capacityPlacementSnapshotForTaskStart,
   collectStoredResourceRequirementLayers,
   directPlacementAuditSnapshot,
   hasNoCapacityPoolCandidates,
   mergeResourceRequirementLayers,
+  needsRegisteredMachine,
   noEligibleCapacityCandidateMessage,
   normalizeCredentialAttribution,
   type PlacementCredentialAttribution,
@@ -14,10 +14,8 @@ import {
   type PlacementProfileDefaults,
   PlacementResolutionError,
   type PlacementRuntimeResolution,
-  preferCapacityCandidatesInLocation,
   resolveCredentialLookup,
   resolveDevcontainerConfigName,
-  resolveEffectiveNodeHostMemoryReserveMb,
   resolvePreferredVmLocation,
   resolveProvider,
   resolveTaskMode,
@@ -49,10 +47,13 @@ import { type drizzle } from 'drizzle-orm/d1';
 
 import type * as schema from '../db/schema';
 import type { Env } from '../env';
-import { log } from '../lib/logger';
 import { resolveCapacityPoolPlacementSettings } from './capacity-pool-placement-settings';
-import { resolveEffectiveDefaultCapacityPoolSummary } from './default-capacity-pools';
+import { SELF_HOSTED_CREDENTIAL_SOURCE } from './node-usage-common';
 import { resolveCredentialSource } from './provider-credentials';
+import { INSTANT_MACOS_CONFLICT } from './required-os';
+import { resolveTaskStartCapacityPoolSelection } from './task-start-capacity-pool';
+
+export { resolveTaskStartCapacityPoolSelection };
 
 export {
   type CapacityAwareNodePlacementRow,
@@ -63,6 +64,7 @@ export {
   capacityPoolSnapshotForPool,
   directPlacementAuditSnapshot,
   hasNoCapacityPoolCandidates,
+  needsRegisteredMachine,
   type PlacementCredentialAttribution,
   type PlacementCredentialAttributionInput,
   type PlacementCredentialLookup,
@@ -150,6 +152,8 @@ function resolvePlacementReservation(
     const storedResourceLayers = collectStoredResourceRequirementLayers({
       project: input.project.resourceRequirementsJson,
     });
+    // Legacy deployments without a manifest reservation inherit project sizing only.
+    if (input.workloadRole === 'deployment') delete storedResourceLayers.project?.requiredOs;
     const resourceRequirements = mergeResourceRequirementLayers(
       storedResourceLayers,
       input.resourceRequirements ?? {}
@@ -224,6 +228,9 @@ export function resolveTaskStartPlacement(input: TaskStartPlacementInput): TaskS
     input.profileVmSizeSource ?? 'agent-profile'
   );
   const resolvedReservation = resolvePlacementReservation(input, vmSize, vmSizeSource);
+  if (runtime.isInstantRuntime && resolvedReservation.requiredOs === 'macos') {
+    throw new PlacementResolutionError('invalid-resource-requirements', INSTANT_MACOS_CONFLICT, []);
+  }
 
   return {
     entryPoint: input.entryPoint,
@@ -265,7 +272,9 @@ export function resolvePlacementCredentialAttribution(
   credential: PlacementCredentialSourceResult
 ): PlacementCredentialAttribution {
   const inherited = placement.inheritedCredentialAttribution;
-  const credentialAttributionSource = inherited.source ?? credential.credentialSource;
+  // Where the parent ran says nothing about who pays for a cloud VM.
+  const inheritedSource = inherited.source === 'self-hosted' ? null : inherited.source;
+  const credentialAttributionSource = inheritedSource ?? credential.credentialSource;
   const credentialAttributionProjectId =
     credentialAttributionSource === 'project'
       ? (inherited.projectId ?? placement.credentialLookup.projectId ?? placement.projectId)
@@ -277,59 +286,6 @@ export function resolvePlacementCredentialAttribution(
     credentialAttributionProjectId,
     credentialAttributionSource,
   };
-}
-
-export async function resolveTaskStartCapacityPoolSelection(
-  db: Db,
-  placement: TaskStartPlacement,
-  options: { ensure?: boolean; failOpen?: boolean; env?: Env } = {}
-): Promise<TaskStartCapacityPoolSelection | null> {
-  if (placement.runtime.isInstantRuntime) return null;
-
-  try {
-    const resolvedSettings = options.env
-      ? await resolveCapacityPoolPlacementSettings(db, options.env)
-      : null;
-    const summary = await resolveEffectiveDefaultCapacityPoolSummary(db, {
-      userId: placement.userId,
-      projectId: placement.projectId,
-      ensure: options.ensure ?? true,
-      initializeOnly: true,
-      env: options.env,
-      // Allocation filters by the requested role; editor summaries hide deployment mirrors.
-      workloadRoles: 'all',
-    });
-    if (!summary) return null;
-
-    const selection = buildCapacityPoolSelection(
-      summary,
-      {
-        ...placement,
-        placementSettings: resolvedSettings?.placementSettings ?? placement.placementSettings,
-      },
-      placement.workloadRole,
-      resolvedSettings?.placementSettings ?? placement.placementSettings ?? undefined,
-      resolveEffectiveNodeHostMemoryReserveMb(options.env ?? {})
-    );
-    return selection && placement.preferredVmLocation
-      ? {
-          ...selection,
-          candidates: preferCapacityCandidatesInLocation(
-            selection.candidates,
-            placement.preferredVmLocation
-          ),
-        }
-      : selection;
-  } catch (error) {
-    if (options.failOpen === false) throw error;
-    log.warn('placement_resolver.capacity_pool_unavailable', {
-      taskId: placement.taskId,
-      projectId: placement.projectId,
-      userId: placement.userId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
 }
 
 export function resolveCapacityAwareCredentialLookup(
@@ -446,6 +402,20 @@ export async function resolveTaskStartPlacementCredentialAttributionFromPlacemen
       };
     }
     throw err;
+  }
+  if (needsRegisteredMachine(capacityPoolSelection)) {
+    // No cloud account is involved, so none is required and no quota applies.
+    return {
+      placement,
+      credential: null,
+      capacityPoolSelection,
+      quotaCredentialSource: SELF_HOSTED_CREDENTIAL_SOURCE,
+      capacityPlacementSnapshot: capacityPlacementSnapshotForTaskStart(capacityPoolSelection),
+      effectiveProvider: null,
+      credentialAttributionUserId: placement.userId,
+      credentialAttributionProjectId: null,
+      credentialAttributionSource: SELF_HOSTED_CREDENTIAL_SOURCE,
+    };
   }
   const credential = await resolveCredentialSource(
     db,

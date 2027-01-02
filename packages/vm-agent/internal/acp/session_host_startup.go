@@ -25,6 +25,7 @@ func (h *SessionHost) startAgentForCrashRecovery(ctx context.Context, agentType 
 }
 
 func (h *SessionHost) startAgentWithSessionMode(ctx context.Context, agentType string, cred *agentCredential, settings *agentSettingsPayload, previousAcpSessionID string, requireLoadSession bool) error {
+	h.stateFailure.Store(nil)
 	if h.preservationFenced {
 		return fmt.Errorf("agent startup is fenced for workspace preservation")
 	}
@@ -39,7 +40,13 @@ func (h *SessionHost) startAgentWithSessionMode(ctx context.Context, agentType s
 			return err
 		}
 	}
-	if err := h.writeAgentStartupConfig(ctx, agentType, cred, startup); err != nil {
+	h.prepareSamToolsProxy(ctx, startup.containerID)
+	startup.envVars = h.withSamToolsURLEnv(startup.envVars)
+	startup.envVars = h.withLocalRoutesUnproxied(ctx, startup.containerID, startup.envVars)
+	if err := h.writeAgentStartupConfig(ctx, agentType, startup.cred, startup); err != nil {
+		return err
+	}
+	if err := h.prepareAgentStateCheck(ctx, agentType, startup); err != nil {
 		return err
 	}
 
@@ -49,6 +56,8 @@ func (h *SessionHost) startAgentWithSessionMode(ctx context.Context, agentType s
 	}
 
 	h.process = process
+	h.stateProbeExitedProcess = nil
+	h.stateProbeExitIntentional = false
 	h.secretExecContainerID = startup.containerID
 	h.attachACPConnection(process, agentType)
 	go h.monitorStderr(process)
@@ -73,7 +82,11 @@ func (h *SessionHost) startAgentWithSessionMode(ctx context.Context, agentType s
 }
 
 type agentStartup struct {
+	networkAudit networkAuditSettings
 	containerID  string
+	// cred is the credential as the agent process gets it: the one SAM returned, or its copy pointed
+	// at the local AI route (prepareAIRoute). Restarts begin from the original again.
+	cred         *agentCredential
 	info         agentCommandInfo
 	envVars      []string
 	secretEnvKey map[string]bool
@@ -105,7 +118,7 @@ func (h *SessionHost) prepareAgentStartup(ctx context.Context, agentType string,
 	}
 	envVars := h.resolveAgentEnvVars(ctx, containerID)
 	secretEnvKeys := make(map[string]bool)
-	envVars, err = h.applyRuntimeAssets(ctx, containerID, envVars, secretEnvKeys)
+	envVars, audit, err := h.applyRuntimeAssets(ctx, containerID, envVars, secretEnvKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +126,11 @@ func (h *SessionHost) prepareAgentStartup(ctx context.Context, agentType string,
 	envVars = removeEnvVar(envVars, codexC2CandidateEnv)
 	h.trackCredentialInjection(agentType, info, cred)
 
+	// Before the credential reaches any environment: this start may replace it with a stand-in.
+	cred, err = h.prepareAIRoute(ctx, containerID, agentType, cred)
+	if err != nil {
+		return nil, err
+	}
 	envVars, settings, err = h.injectAgentCredential(ctx, containerID, agentType, cred, settings, info, envVars)
 	if err != nil {
 		return nil, err
@@ -128,6 +146,8 @@ func (h *SessionHost) prepareAgentStartup(ctx context.Context, agentType string,
 
 	return &agentStartup{
 		containerID:  containerID,
+		networkAudit: audit,
+		cred:         cred,
 		info:         info,
 		envVars:      envVars,
 		secretEnvKey: secretEnvKeys,
@@ -135,59 +155,25 @@ func (h *SessionHost) prepareAgentStartup(ctx context.Context, agentType string,
 	}, nil
 }
 
-func (h *SessionHost) applyRuntimeAssets(ctx context.Context, containerID string, envVars []string, secretEnvKeys map[string]bool) ([]string, error) {
+func (h *SessionHost) applyRuntimeAssets(ctx context.Context, containerID string, envVars []string, secretEnvKeys map[string]bool) ([]string, networkAuditSettings, error) {
 	// Fresh processes receive the current per-session ENV overlay, including on
 	// an existing container. VM runtime FILES retain their bootstrap-only behavior.
 	if h.config.RuntimeAssetsProvider == nil {
-		return envVars, nil
+		return envVars, networkAuditSettings{}, nil
 	}
 	assets, err := h.config.RuntimeAssetsProvider(ctx)
 	if err != nil {
 		// Fail closed even in existing containers: their cached env may contain
 		// legacy values or lack the current profile's protected names.
-		return envVars, fmt.Errorf("failed to fetch runtime assets: %w", err)
+		return envVars, networkAuditSettings{}, fmt.Errorf("failed to fetch runtime assets: %w", err)
 	}
 	if containerID == "" {
 		if err := applyStandaloneRuntimeFiles(h.config.ContainerWorkDir, assets.Files); err != nil {
-			return envVars, fmt.Errorf("failed to apply runtime files: %w", err)
+			return envVars, networkAuditSettings{}, fmt.Errorf("failed to apply runtime files: %w", err)
 		}
 	}
 	envVars, err = appendRuntimeEnvVars(envVars, secretEnvKeys, assets.EnvVars)
-	if err != nil {
-		return envVars, err
-	}
-	return envVars, nil
-}
-
-func (h *SessionHost) resolveAgentEnvVars(ctx context.Context, containerID string) []string {
-	var envVars []string
-	if containerID != "" {
-		envVars = ReadContainerEnvFiles(ctx, containerID)
-	}
-	envVars = mergeSAMEnvFallback(envVars, h.samEnvFallbackSnapshot())
-
-	if h.config.GitTokenFetcher != nil && !hasManagedSecretPlaceholder(envVars, "GH_TOKEN") {
-		envVars = removeEnvVar(envVars, "GH_TOKEN")
-		if token, err := h.config.GitTokenFetcher(ctx); err == nil && token != "" {
-			envVars = append(envVars, "GH_TOKEN="+token)
-			slog.Info("Injected GH_TOKEN via runtime fetch", "workspaceId", h.config.WorkspaceID)
-		} else if err != nil {
-			slog.Warn("Failed to fetch GH_TOKEN for ACP session — agent will run without GitHub access",
-				"workspaceId", h.config.WorkspaceID, "sessionId", h.config.SessionID, "error", err)
-		}
-	}
-	return envVars
-}
-
-func removeEnvVar(envVars []string, key string) []string {
-	prefix := key + "="
-	filtered := envVars[:0]
-	for _, entry := range envVars {
-		if !strings.HasPrefix(entry, prefix) {
-			filtered = append(filtered, entry)
-		}
-	}
-	return filtered
+	return envVars, networkAuditSettings{enabled: assets.NetworkAudit, maxRows: assets.NetworkAuditMaxRows}, err
 }
 
 func (h *SessionHost) trackCredentialInjection(agentType string, info agentCommandInfo, cred *agentCredential) {
@@ -219,6 +205,8 @@ func (h *SessionHost) injectAgentCredential(
 		return h.injectPassthroughProxyCredential(agentType, cred, settings, envVars)
 	case "callback-token":
 		return h.injectPlatformProxyCredential(agentType, cred, settings, envVars)
+	case aiRouteKeySource:
+		return h.injectProxyCredential(agentType, cred, settings, envVars, "local AI route", cred.credential, "standInLen")
 	default:
 		return append(envVars, fmt.Sprintf("%s=%s", credentialEnvVarName(agentType, settings, info), cred.credential)), settings, nil
 	}
@@ -281,12 +269,21 @@ func (h *SessionHost) injectAuthFileCredential(
 	return envVars, nil
 }
 
+// codexRefreshEndpoint is SAM's address for renewing a Codex subscription sign-in. SAM keeps one
+// shared sign-in per person and serializes its renewals there.
+func (h *SessionHost) codexRefreshEndpoint() string {
+	return strings.TrimSuffix(h.config.ControlPlaneURL, "/") + "/api/auth/codex-refresh"
+}
+
 func (h *SessionHost) codexRefreshProxyEnv(agentType string, cred *agentCredential) (string, bool) {
 	if agentType != "openai-codex" || cred.credentialKind != "oauth-token" ||
 		h.config.ControlPlaneURL == "" || h.callbackToken() == "" {
 		return "", false
 	}
-	u, err := url.Parse(strings.TrimSuffix(h.config.ControlPlaneURL, "/") + "/api/auth/codex-refresh")
+	if cred.codexRefreshURL != "" {
+		return "CODEX_REFRESH_TOKEN_URL_OVERRIDE=" + cred.codexRefreshURL, true
+	}
+	u, err := url.Parse(h.codexRefreshEndpoint())
 	if err != nil {
 		slog.Warn("Invalid ControlPlaneURL for Codex refresh proxy",
 			"error", err, "workspaceId", h.config.WorkspaceID)
@@ -470,7 +467,7 @@ func (h *SessionHost) startAgentProcess(startup *agentStartup) (agentProcess, er
 	if launcher == nil {
 		launcher = DockerExecLauncher{}
 	}
-	return launcher.Start(ProcessConfig{
+	return h.launchObservedProcess(launcher, startup.networkAudit, ProcessConfig{
 		ContainerID:   startup.containerID,
 		ContainerUser: h.config.ContainerUser,
 		AcpCommand:    startup.info.command,

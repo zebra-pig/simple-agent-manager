@@ -52,6 +52,8 @@ vi.mock('../../../src/services/project-data', () => ({
   persistMessage: vi.fn<(...args: unknown[]) => Promise<undefined>>(async () => undefined),
   transitionAcpSession: vi.fn<(...args: unknown[]) => Promise<undefined>>(async () => undefined),
   prepareAcpSessionForFreshStart: vi.fn(async () => ({ id: 'acp-1' })),
+  // No person's message is queued: a fresh start keeps the wake's own prompt.
+  getFreshStartQueuedPrompt: vi.fn(async () => null),
 }));
 
 const { startSamAwareAgentSession } = await import('../../../src/services/agent-session-bootstrap');
@@ -495,6 +497,8 @@ describe('recovery task runner transport preserves completion and delivery mode'
             outputBranch: 'sam/original',
             chatSessionId: 'chat-1',
             resumeSnapshotChatSessionId: 'chat-1',
+            // Where its files may still be, for a wake on a person's own machine.
+            sleptIn: { workspaceId: 'ws-1', nodeId: context.workspace.nodeId },
             model: 'gpt-6.1-sol',
             effort: 'max',
             permissionMode: 'plan',

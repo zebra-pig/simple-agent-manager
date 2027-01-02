@@ -11,26 +11,36 @@ import (
 	"time"
 
 	"github.com/workspace/vm-agent/internal/bootlog"
+	"github.com/workspace/vm-agent/internal/chatengine"
 	"github.com/workspace/vm-agent/internal/config"
 	"github.com/workspace/vm-agent/internal/deploy"
 	"github.com/workspace/vm-agent/internal/errorreport"
 	"github.com/workspace/vm-agent/internal/logging"
+	"github.com/workspace/vm-agent/internal/machine"
 	"github.com/workspace/vm-agent/internal/provision"
 	"github.com/workspace/vm-agent/internal/server"
 )
 
 func main() {
 	logging.Setup()
+	if code, ok := chatengine.Main(os.Args); ok {
+		os.Exit(code)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "machine" {
+		os.Exit(machine.Main(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == machine.SlotInitCommand {
+		os.Exit(machine.RunSlotInit())
+	}
 	slog.Info("Starting VM Agent...")
-
-	// Load configuration
-	cfg, err := config.Load()
-	if err != nil {
-		slog.Error("Failed to load configuration", "error", err)
+	if err := machine.ConnectSlot(); err != nil {
+		slog.Error("Failed to connect to this machine", "error", err)
 		os.Exit(1)
 	}
-	if err := cfg.Validate(); err != nil {
-		slog.Error("Configuration validation failed", "error", err)
+
+	cfg, err := loadAgentConfig()
+	if err != nil {
+		slog.Error("Failed to start", "error", err)
 		os.Exit(1)
 	}
 
@@ -61,11 +71,11 @@ func runStandaloneMode(cfg *config.Config) {
 		os.Exit(1)
 	}
 
-	// Configure git and gh to authenticate by exchanging through the local
+	// Configure git to authenticate by exchanging through the local
 	// vm-agent endpoint. Without this, the agent's `git` commands prompt for a username
 	// and fail in the non-interactive container. Non-fatal — the agent can still
 	// run without git access.
-	server.ConfigureStandaloneGitCredentialHelper(cfg.WorkspaceID, cfg.GitCredentialTimeout)
+	server.ConfigureStandaloneGitCredentialHelper(cfg)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -78,6 +88,7 @@ func runStandaloneMode(cfg *config.Config) {
 	}()
 
 	srv.SendNodeReady()
+	srv.ResumeRememberedSessions()
 
 	select {
 	case err := <-errCh:
@@ -229,6 +240,9 @@ func runDeploymentMode(cfg *config.Config) {
 func runWorkspaceMode(cfg *config.Config) {
 	reporter := bootlog.NewWithHTTPTimeout(cfg.ControlPlaneURL, cfg.NodeID, cfg.BootLogHTTPTimeout)
 
+	// Point every docker command at the node's daemon before anything can run one.
+	rootless, dockerReporter, workspaceNetwork := prepareDockerDaemon(cfg)
+
 	// Create server BEFORE bootstrap so /health and /boot-log/ws are available
 	// while the workspace is still being provisioned.
 	srv, err := server.New(cfg)
@@ -236,6 +250,8 @@ func runWorkspaceMode(cfg *config.Config) {
 		slog.Error("Failed to create server", "error", err)
 		os.Exit(1)
 	}
+	srv.SetDockerModeReporter(dockerReporter)
+	srv.SetWorkspaceNetwork(workspaceNetwork)
 
 	// Wire boot-log reporter into ACP gateway for agent error reporting
 	srv.SetBootLog(reporter)
@@ -249,6 +265,8 @@ func runWorkspaceMode(cfg *config.Config) {
 
 	// Register the build barrier before HTTP can accept dynamic workspaces.
 	finishSystemProvisioning := srv.BeginSystemProvisioning()
+	// SAM gives up a chat that this agent does not list, so the chats of an earlier run come first.
+	srv.ResumeRememberedSessions()
 	// Start server in goroutine — HTTP liveness and boot logs are available immediately.
 	errCh := make(chan error, 1)
 	go func() {
@@ -262,6 +280,7 @@ func runWorkspaceMode(cfg *config.Config) {
 	provisionStatus, provisionErr := provision.Run(provisionCtx, provision.Config{
 		VMAgentPort:      fmt.Sprintf("%d", cfg.Port),
 		CFIPFetchTimeout: fmt.Sprintf("%.0f", cfg.CFIPFetchTimeout.Seconds()),
+		Rootless:         rootless,
 	}, srv.GetEventStore())
 	provisionCancel()
 	finishSystemProvisioning(provisionErr)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/workspace/vm-agent/internal/bootlog"
 	"github.com/workspace/vm-agent/internal/bootstrap"
+	"github.com/workspace/vm-agent/internal/cache"
 	"github.com/workspace/vm-agent/internal/config"
 )
 
@@ -84,12 +85,6 @@ func TestRecoverWorkspaceRuntimeUsesRuntimeConfig(t *testing.T) {
 		ContainerWorkDir:    "/workspaces/WS_TEST",
 		ContainerUser:       "node",
 		CallbackToken:       "workspace-callback-token",
-		DevcontainerCache: DevcontainerCacheCredentials{
-			Registry: "registry.cloudflare.com",
-			Username: "cache-user",
-			Password: "cache-password",
-			Ref:      "registry.cloudflare.com/acct/octo-repo:devcontainer-cache",
-		},
 	}
 
 	s := &Server{
@@ -99,7 +94,8 @@ func TestRecoverWorkspaceRuntimeUsesRuntimeConfig(t *testing.T) {
 			CallbackToken:   "node-callback-token",
 			ControlPlaneURL: controlPlane.URL,
 		},
-		workspaces: map[string]*WorkspaceRuntime{runtime.ID: runtime},
+		workspaces:        map[string]*WorkspaceRuntime{runtime.ID: runtime},
+		devcontainerCache: &cache.Store{},
 	}
 
 	if err := s.recoverWorkspaceRuntime(context.Background(), runtime); err != nil {
@@ -127,20 +123,8 @@ func TestRecoverWorkspaceRuntimeUsesRuntimeConfig(t *testing.T) {
 	if capturedCfg.CallbackToken != runtime.CallbackToken {
 		t.Fatalf("CallbackToken = %q, want %q", capturedCfg.CallbackToken, runtime.CallbackToken)
 	}
-	if !capturedCfg.DevcontainerCacheEnabled {
-		t.Fatal("DevcontainerCacheEnabled = false, want true")
-	}
-	if capturedCfg.DevcontainerCacheRegistry != runtime.DevcontainerCache.Registry {
-		t.Fatalf("DevcontainerCacheRegistry = %q, want %q", capturedCfg.DevcontainerCacheRegistry, runtime.DevcontainerCache.Registry)
-	}
-	if capturedCfg.DevcontainerCacheUsername != runtime.DevcontainerCache.Username {
-		t.Fatalf("DevcontainerCacheUsername = %q, want %q", capturedCfg.DevcontainerCacheUsername, runtime.DevcontainerCache.Username)
-	}
-	if capturedCfg.DevcontainerCachePassword != runtime.DevcontainerCache.Password {
-		t.Fatalf("DevcontainerCachePassword = %q, want %q", capturedCfg.DevcontainerCachePassword, runtime.DevcontainerCache.Password)
-	}
-	if capturedCfg.DevcontainerCacheRef != runtime.DevcontainerCache.Ref {
-		t.Fatalf("DevcontainerCacheRef = %q, want %q", capturedCfg.DevcontainerCacheRef, runtime.DevcontainerCache.Ref)
+	if capturedState.DevcontainerCache == nil || capturedState.DevcontainerCache != s.devcontainerCache {
+		t.Fatal("recovery did not get the node's devcontainer cache")
 	}
 	if capturedState.GitHubToken != "" {
 		t.Fatalf("expected empty recovery git token for empty repository, got %q", capturedState.GitHubToken)
@@ -186,7 +170,9 @@ func TestProvisionWorkspaceRuntimeAppliesDetectedContainerUser(t *testing.T) {
 	originalPrepare := prepareWorkspaceForRuntime
 	defer func() { prepareWorkspaceForRuntime = originalPrepare }()
 
-	prepareWorkspaceForRuntime = func(_ context.Context, cfg *config.Config, _ bootstrap.ProvisionState, _ *bootlog.Reporter) (bool, error) {
+	var capturedState bootstrap.ProvisionState
+	prepareWorkspaceForRuntime = func(_ context.Context, cfg *config.Config, state bootstrap.ProvisionState, _ *bootlog.Reporter) (bool, error) {
+		capturedState = state
 		cfg.ContainerUser = "vscode"
 		return false, nil
 	}
@@ -212,26 +198,25 @@ func TestProvisionWorkspaceRuntimeAppliesDetectedContainerUser(t *testing.T) {
 		ContainerLabelValue: "/workspace/WS_TEST",
 		ContainerWorkDir:    "/workspaces/WS_TEST",
 		CallbackToken:       callbackToken,
-		PTY:                 nil,
 	}
 
 	s := &Server{
 		config: &config.Config{
-			ContainerMode:       true,
-			ControlPlaneURL:     controlPlane.URL,
-			WorkspaceDir:        "/workspace",
-			DefaultShell:        "/bin/bash",
-			DefaultRows:         24,
-			DefaultCols:         80,
-			ContainerLabelKey:   "devcontainer.local_folder",
-			PTYOutputBufferSize: 1024,
+			ContainerMode:     true,
+			ControlPlaneURL:   controlPlane.URL,
+			WorkspaceDir:      "/workspace",
+			ContainerLabelKey: "devcontainer.local_folder",
 		},
-		workspaces:      map[string]*WorkspaceRuntime{runtime.ID: runtime},
-		workspaceEvents: map[string][]EventRecord{},
+		workspaces:        map[string]*WorkspaceRuntime{runtime.ID: runtime},
+		workspaceEvents:   map[string][]EventRecord{},
+		devcontainerCache: &cache.Store{},
 	}
 
 	if _, err := s.provisionWorkspaceRuntime(context.Background(), runtime); err != nil {
 		t.Fatalf("provisionWorkspaceRuntime() error = %v", err)
+	}
+	if capturedState.DevcontainerCache != s.devcontainerCache {
+		t.Fatal("a new workspace does not get the node's devcontainer cache")
 	}
 
 	if runtime.ContainerUser != "vscode" {
@@ -275,14 +260,10 @@ func TestProvisionWorkspaceRuntimeFailsWhenGitTokenFetchFailsForGitHubRepo(t *te
 
 	s := &Server{
 		config: &config.Config{
-			ContainerMode:       true,
-			ControlPlaneURL:     controlPlane.URL,
-			WorkspaceDir:        "/workspace",
-			DefaultShell:        "/bin/bash",
-			DefaultRows:         24,
-			DefaultCols:         80,
-			ContainerLabelKey:   "devcontainer.local_folder",
-			PTYOutputBufferSize: 1024,
+			ContainerMode:     true,
+			ControlPlaneURL:   controlPlane.URL,
+			WorkspaceDir:      "/workspace",
+			ContainerLabelKey: "devcontainer.local_folder",
 		},
 		workspaces:      map[string]*WorkspaceRuntime{runtime.ID: runtime},
 		workspaceEvents: map[string][]EventRecord{},
@@ -347,15 +328,11 @@ func TestRecoverWorkspaceRuntimeHydratesMetadataAndAdoptsLegacyLayout(t *testing
 
 	s := &Server{
 		config: &config.Config{
-			ContainerMode:       true,
-			WorkspaceDir:        tmpDir,
-			CallbackToken:       callbackToken,
-			ControlPlaneURL:     controlPlane.URL,
-			DefaultShell:        "/bin/bash",
-			DefaultRows:         24,
-			DefaultCols:         80,
-			ContainerLabelKey:   "devcontainer.local_folder",
-			PTYOutputBufferSize: 1024,
+			ContainerMode:     true,
+			WorkspaceDir:      tmpDir,
+			CallbackToken:     callbackToken,
+			ControlPlaneURL:   controlPlane.URL,
+			ContainerLabelKey: "devcontainer.local_folder",
 		},
 		workspaces: map[string]*WorkspaceRuntime{runtime.ID: runtime},
 	}
@@ -426,15 +403,11 @@ func TestRecoverWorkspaceRuntimeAdoptsLegacyLayoutFromBaseWorkspaceDir(t *testin
 
 	s := &Server{
 		config: &config.Config{
-			ContainerMode:       true,
-			WorkspaceDir:        baseDir,
-			CallbackToken:       callbackToken,
-			ControlPlaneURL:     controlPlane.URL,
-			DefaultShell:        "/bin/bash",
-			DefaultRows:         24,
-			DefaultCols:         80,
-			ContainerLabelKey:   "devcontainer.local_folder",
-			PTYOutputBufferSize: 1024,
+			ContainerMode:     true,
+			WorkspaceDir:      baseDir,
+			CallbackToken:     callbackToken,
+			ControlPlaneURL:   controlPlane.URL,
+			ContainerLabelKey: "devcontainer.local_folder",
 		},
 		workspaces: map[string]*WorkspaceRuntime{runtime.ID: runtime},
 	}
@@ -572,4 +545,18 @@ func TestRecoverWorkspaceRuntimePropagatesFallbackFlag(t *testing.T) {
 	}
 	// The fallback flag is consumed internally; the test verifies no error
 	// when prepareWorkspaceForRuntime returns (true, nil).
+}
+
+// Recovery tests acquire the lifecycle lock that production callers already
+// hold before entering recoverWorkspaceRuntimeLocked.
+func (s *Server) recoverWorkspaceRuntime(ctx context.Context, runtime *WorkspaceRuntime) error {
+	if runtime == nil {
+		return errors.New("workspace runtime is required")
+	}
+	lock := s.workspaceLifecycleLock(runtime.ID)
+	if err := lock.Lock(ctx); err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	return s.recoverWorkspaceRuntimeLocked(ctx, runtime)
 }

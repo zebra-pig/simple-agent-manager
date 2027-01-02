@@ -292,6 +292,28 @@ export const DEFAULT_MCP_TOKEN_TTL_SECONDS = 8 * 60 * 60; // 8 hours (inactivity
  * Override via MCP_TOKEN_MAX_LIFETIME_SECONDS env var. */
 export const DEFAULT_MCP_TOKEN_MAX_LIFETIME_SECONDS = 24 * 60 * 60; // 24 hours
 
+/** Default seconds a replaced MCP token's record keeps naming its replacement, so an
+ * exchange repeated after a lost answer gets the same replacement back. Admin setting
+ * `operations.mcpTokenExchangeReplayWindowSeconds`; KV enforces a 60-second minimum. */
+export const DEFAULT_MCP_TOKEN_EXCHANGE_REPLAY_WINDOW_SECONDS = 10 * 60;
+
+/** Default seconds before an MCP token's hard lifetime at which the VM agent may renew it
+ * (`POST /api/workspaces/:id/mcp-token/renew`). Admin setting
+ * `operations.mcpTokenRenewalLeadSeconds`. Six hours leaves room for a long agent turn to
+ * finish, because the renewed token reaches the agent only when the session is idle. */
+export const DEFAULT_MCP_TOKEN_RENEWAL_LEAD_SECONDS = 6 * 60 * 60;
+
+/** Default renewal requests one workspace may make per hour. Admin setting
+ * `operations.mcpTokenRenewalLimitPerHour`. A healthy agent asks once per session at most
+ * once an hour while a renewal is not due, far below this. */
+export const DEFAULT_MCP_TOKEN_RENEWAL_LIMIT_PER_HOUR = 60;
+
+/** Default seconds a SAM MCP token must exist before it can be renewed, whatever the lead.
+ * Admin setting `operations.mcpTokenRenewalMinAgeSeconds`. It bounds how often an idle
+ * agent that holds the token itself is restarted for a renewal (agents on the local SAM tools
+ * address are not) when the lead is close to, or above, the hard lifetime. */
+export const DEFAULT_MCP_TOKEN_RENEWAL_MIN_AGE_SECONDS = 5 * 60;
+
 // =============================================================================
 // Report Issue
 // =============================================================================
@@ -312,7 +334,7 @@ export const DEFAULT_REPORT_ISSUE_CONTENT_MAX_LENGTH = 65_536;
 // IndexedDB so a full page reload paints from cache instead of refetching the
 // world. See apps/web/src/lib/query-persistence.ts.
 
-/** How long a persisted query cache entry may be restored after it was written.
+/** How long the persisted query cache may be restored after it was last saved.
  * `persistQueryClientRestore` discards (and deletes) anything older. Matches
  * TanStack's own documented default. Override via VITE_QUERY_PERSIST_MAX_AGE_MS. */
 export const DEFAULT_QUERY_PERSIST_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -341,15 +363,15 @@ export const DEFAULT_QUERY_PERSIST_RESTORE_TIMEOUT_MS = 250;
 export const DEFAULT_CHAT_TRANSCRIPT_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 /** Most chat transcripts the browser keeps at once. Opening a chat evicts the
- * least recently updated ones beyond this, which bounds memory, the persisted
- * record, and the cost of serializing that record on every write.
+ * least recently updated ones beyond this, which bounds memory and the records
+ * persisted for them.
  * Override via VITE_CHAT_TRANSCRIPT_CACHE_MAX_SESSIONS. */
 export const DEFAULT_CHAT_TRANSCRIPT_CACHE_MAX_SESSIONS = 20;
 
 /** Newest rows of one chat transcript written to the persisted query cache. Paging
  * back can grow a transcript in memory without limit; on disk each keeps only the
- * page a cold open would load, so a persisted write stays bounded by this times
- * the transcript count. Override via VITE_CHAT_TRANSCRIPT_PERSIST_MAX_ROWS. */
+ * page a cold open would load, so writing a transcript stays bounded by this
+ * however far back it was read. Override via VITE_CHAT_TRANSCRIPT_PERSIST_MAX_ROWS. */
 export const DEFAULT_CHAT_TRANSCRIPT_PERSIST_MAX_ROWS = DEFAULT_CHAT_SESSION_MESSAGE_LIMIT;
 
 // =============================================================================

@@ -19,7 +19,12 @@ import {
   runScheduledSessionSnapshotPurge,
   runSessionSnapshotPurge,
 } from '../../../src/scheduled/session-snapshot-purge';
-import { createMemoryKv, createSchemaTables, createSqliteD1 } from '../../helpers/sqlite-d1';
+import {
+  applySqliteMigration,
+  createMemoryKv,
+  createSchemaTables,
+  createSqliteD1,
+} from '../../helpers/sqlite-d1';
 
 describe('D1 retention sweeps', () => {
   let sqlite: Database.Database;
@@ -32,7 +37,10 @@ describe('D1 retention sweeps', () => {
       schema.deploymentReleases,
       schema.deploymentReleaseEvents,
       schema.sessionSnapshots,
+      schema.sessionSnapshotKeptSaves,
       schema.tasks,
+      schema.workspaces,
+      schema.sessionSummaries,
       // Read by the snapshot-expiry sweep to leave archived and fenced sessions alone.
       schema.projectDataSessionLocations,
     ]);
@@ -40,6 +48,10 @@ describe('D1 retention sweeps', () => {
       DATABASE: createSqliteD1(sqlite),
       KV: createMemoryKv(),
     } as unknown as Env;
+    applySqliteMigration(
+      sqlite,
+      new URL('../../../src/db/migrations/0289_session_snapshot_purge_objects.sql', import.meta.url)
+    );
   });
 
   afterEach(() => {

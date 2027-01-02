@@ -44,9 +44,13 @@
 //
 // =============================================================================
 
-import { DEFAULT_WORKSPACE_PROFILE } from '@simple-agent-manager/shared';
+import {
+  DEFAULT_WORKSPACE_PROFILE,
+  INBOX_CONVERSATION_ENTRY_KINDS,
+} from '@simple-agent-manager/shared';
 import { sql } from 'drizzle-orm';
 import {
+  type AnySQLiteColumn,
   index,
   integer,
   primaryKey,
@@ -124,6 +128,10 @@ export const users = sqliteTable('users', {
   status: text('status').notNull().default('active'), // 'active' | 'pending' | 'suspended'
   /** Start of the current suspension; null unless suspended (migration 0270). */
   suspendedAt: integer('suspended_at', { mode: 'timestamp_ms' }),
+  /** At least one confirmed second factor (migration 0273). Read with every session. */
+  twoFactorEnabled: integer('two_factor_enabled', { mode: 'boolean' }).notNull().default(false),
+  /** When a second factor or the recovery codes last changed (migration 0284). */
+  twoFactorChangedAt: integer('two_factor_changed_at'),
   createdAt: integer('created_at', { mode: 'timestamp_ms' })
     .notNull()
     .default(sql`(cast(unixepoch() * 1000 as integer))`),
@@ -176,6 +184,18 @@ export const workspaceCallbackTokenRenewalRateLimits = sqliteTable(
   }
 );
 
+/** Per-workspace counters for SAM MCP token renewal (migration 0283). */
+export const workspaceMcpTokenRenewalRateLimits = sqliteTable(
+  'workspace_mcp_token_renewal_rate_limits',
+  {
+    workspaceId: text('workspace_id')
+      .primaryKey()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    windowStart: integer('window_start').notNull(),
+    count: integer('count').notNull(),
+  }
+);
+
 // =============================================================================
 // Sessions (BetterAuth)
 // =============================================================================
@@ -201,11 +221,85 @@ export const sessions = sqliteTable(
      * NULL for every other session. Enforced by `session.update.before` in auth.ts.
      */
     hardExpiresAt: integer('hard_expires_at', { mode: 'timestamp_ms' }),
+    /**
+     * When and how this session proved a second factor (migration 0273). NULL for a user with
+     * two-factor on means the session is still waiting for it (`services/two-factor/`).
+     */
+    twoFactorVerifiedAt: integer('two_factor_verified_at', { mode: 'timestamp_ms' }),
+    twoFactorMethod: text('two_factor_method'),
   },
   (table) => ({
     userIdIdx: index('idx_sessions_user_id').on(table.userId),
   })
 );
+
+// =============================================================================
+// Two-factor authentication (migration 0273, services/two-factor/). Times are ms.
+// =============================================================================
+/** One authenticator app per user; the secret is AES-GCM encrypted with ENCRYPTION_KEY. */
+export const userTotpFactors = sqliteTable('user_totp_factors', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  secretCiphertext: text('secret_ciphertext').notNull(),
+  secretIv: text('secret_iv').notNull(),
+  /** NULL while setup is unconfirmed; such a row is not a factor. */
+  confirmedAt: integer('confirmed_at'),
+  /** Last accepted TOTP time step: a code for this step or earlier is a replay. */
+  lastUsedStep: integer('last_used_step'),
+  createdAt: integer('created_at').notNull(),
+});
+
+/** WebAuthn credentials registered as a second factor (base64url ids and keys). */
+export const userPasskeys = sqliteTable(
+  'user_passkeys',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    credentialId: text('credential_id').notNull(),
+    publicKey: text('public_key').notNull(),
+    counter: integer('counter').notNull().default(0),
+    transports: text('transports'),
+    deviceType: text('device_type'),
+    backedUp: integer('backed_up', { mode: 'boolean' }).notNull().default(false),
+    name: text('name').notNull(),
+    createdAt: integer('created_at').notNull(),
+    lastUsedAt: integer('last_used_at'),
+  },
+  (table) => ({
+    userIdIdx: index('idx_user_passkeys_user_id').on(table.userId),
+    credentialIdIdx: uniqueIndex('idx_user_passkeys_credential_id').on(table.credentialId),
+  })
+);
+
+/** Single-use recovery codes, stored only as keyed hashes. */
+export const userRecoveryCodes = sqliteTable(
+  'user_recovery_codes',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    codeHash: text('code_hash').notNull(),
+    usedAt: integer('used_at'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({
+    userHashIdx: uniqueIndex('idx_user_recovery_codes_user_hash').on(table.userId, table.codeHash),
+  })
+);
+
+/** Consecutive failed second-factor attempts per user, across sessions. */
+export const userTwoFactorAttempts = sqliteTable('user_two_factor_attempts', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  failedCount: integer('failed_count').notNull().default(0),
+  lockedUntil: integer('locked_until'),
+  updatedAt: integer('updated_at').notNull(),
+});
 
 /**
  * Accepted agent sign-ins through workload identity (`services/agent-sign-in/`). Each row is
@@ -477,8 +571,9 @@ export const projects = sqliteTable(
     defaultBranch: text('default_branch').notNull().default('main'),
     /** Repo provider: 'github' (default) or 'artifacts' (Cloudflare Artifacts). */
     repoProvider: text('repo_provider').notNull().default('github'),
-    /** Cloudflare Artifacts repo ID. Null for GitHub-backed projects. */
+    /** SAM Git repository name, including a reservation before creation completes. */
     artifactsRepoId: text('artifacts_repo_id'),
+    internalGitUrl: text('internal_git_url'),
     githubRepoId: integer('github_repo_id'),
     githubRepoNodeId: text('github_repo_node_id'),
     // Per-project defaults (null = use platform defaults from env vars).
@@ -1319,6 +1414,8 @@ export const tasks = sqliteTable(
      * provider-limit admission; validated at submit (`validateRunAgentConfiguration`).
      */
     agentConfigurationId: text('agent_configuration_id'),
+    /** Resolved dispatch run settings and explicit override field names; no credentials. */
+    agentRunSettingsJson: text('agent_run_settings_json'),
     startedAt: text('started_at'),
     completedAt: text('completed_at'),
     terminalTransitionId: text('terminal_transition_id'),
@@ -2063,6 +2160,82 @@ export const operationsActionApprovals = sqliteTable(
   })
 );
 
+/**
+ * A person's own machine joining a compute pool. One row per single-use join code; once used it is
+ * the machine's credential record. The machine itself is a `nodes` row of class `user-owned`.
+ */
+export const machineEnrollments = sqliteTable(
+  'machine_enrollments',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    /** Whose pool the code is for. After joining, the node's own pool columns count. */
+    poolScope: text('pool_scope').notNull(),
+    poolProjectId: text('pool_project_id').references(() => projects.id, { onDelete: 'set null' }),
+    /** SHA-256 of the join code. The code is shown once and never stored. */
+    codeHash: text('code_hash').notNull().unique(),
+    expiresAt: text('expires_at').notNull(),
+    /** The install that used the code. Only it may retry with the same code. */
+    installId: text('install_id'),
+    nodeId: text('node_id')
+      .unique()
+      .references((): AnySQLiteColumn => nodes.id, { onDelete: 'cascade' }),
+    /** SHA-256 of the machine's lasting key, which only buys fresh node callback tokens. */
+    machineKeyHash: text('machine_key_hash'),
+    factsJson: text('facts_json'),
+    /** What the machine last said about its owner's tools (migration 0284). */
+    toolsJson: text('tools_json'),
+    /** What the machine last said about its lock (migration 0285). The machine has the keys. */
+    lockJson: text('lock_json'),
+    /** A new passkey on its way from the browser to the machine. */
+    lockSetupJson: text('lock_setup_json'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => ({
+    userIdx: index('idx_machine_enrollments_user').on(table.userId, table.createdAt),
+    poolProjectIdx: index('idx_machine_enrollments_pool_project').on(table.poolProjectId),
+  })
+);
+
+/** Updates of a tool on a person's own machine, each confirmed with a second factor (0284). */
+export const machineToolUpdates = sqliteTable(
+  'machine_tool_updates',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    nodeId: text('node_id').references((): AnySQLiteColumn => nodes.id, { onDelete: 'set null' }),
+    machineName: text('machine_name').notNull(),
+    /** A name from the list built into the program on the machine. Never a command. */
+    tool: text('tool').notNull(),
+    status: text('status').notNull(),
+    /** Session and moment of the second factor. One confirmation starts one update. */
+    confirmation: text('confirmation').notNull().unique(),
+    /** For a machine with a lock: what its passkey signed for this update. */
+    signatureJson: text('signature_json'),
+    fromVersion: text('from_version'),
+    toVersion: text('to_version'),
+    problem: text('problem'),
+    packagesJson: text('packages_json'),
+    requestedAt: text('requested_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    startedAt: text('started_at'),
+    finishedAt: text('finished_at'),
+  },
+  (table) => ({
+    nodeIdx: index('idx_machine_tool_updates_node').on(table.nodeId, table.requestedAt),
+    userIdx: index('idx_machine_tool_updates_user').on(table.userId, table.requestedAt),
+    openIdx: uniqueIndex('idx_machine_tool_updates_open')
+      .on(table.nodeId)
+      .where(sql`status IN ('requested', 'running')`),
+  })
+);
+
 export const nodes = sqliteTable(
   'nodes',
   {
@@ -2135,6 +2308,15 @@ export const nodes = sqliteTable(
     taskProvisioned: integer('task_provisioned', { mode: 'boolean' }).notNull().default(false),
     /** Reachability transport: 'vm-public-dns' | 'cloudflare-tunnel'. Null for implicit transport. */
     transport: text('transport'),
+    /**
+     * Docker daemon this machine runs workspaces on, chosen at creation (migration 0286): null is
+     * the root daemon, 'rootless' a daemon owned by an ordinary machine user.
+     */
+    dockerMode: text('docker_mode'),
+    /** Docker mode the machine's agent last reported ('root' | 'rootless'); null before any report. */
+    dockerModeApplied: text('docker_mode_applied'),
+    /** Why the agent could not run the recorded Docker mode safely, as it last reported. */
+    dockerModeProblem: text('docker_mode_problem'),
     /** Cloudflare Tunnel UUID for tunnel-transport nodes (user-owned or managed). Null otherwise. */
     tunnelId: text('tunnel_id'),
     /** Cloudflare Tunnel name for tunnel-transport nodes (user-owned or managed). Null otherwise. */
@@ -2326,7 +2508,7 @@ export const workspaces = sqliteTable(
     dispatchedAt: text('dispatched_at'),
     /** When the current attempt entered 'creating' (`workspace-creating-deadline.ts`). */
     creatingStartedAt: text('creating_started_at'),
-    /** When the VM agent took the build slot for the current attempt; first write wins. */
+    /** When the VM agent started provisioning the current attempt (took the build slot, or at once for a lightweight setup); first write wins. */
     buildStartedAt: text('build_started_at'),
     /** Agent profile ID used for this workspace's task — drives GitHub CLI policy enforcement. */
     agentProfileHint: text('agent_profile_hint'),
@@ -2474,6 +2656,35 @@ export const workspaceResourceSummaries = sqliteTable(
       table.taskId,
       table.endedAt
     ),
+  })
+);
+
+/**
+ * Shadow memory predictions made at dispatch, one row per task and predictor (migration 0279).
+ * Compared later with `workspaceResourceSummaries`; nothing decides anything from them. No column
+ * may hold the title or prompt.
+ */
+export const taskMemoryPredictions = sqliteTable(
+  'task_memory_predictions',
+  {
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    predictor: text('predictor').notNull(),
+    pUpTo1Gb: real('p_up_to_1gb').notNull(),
+    p1To2Gb: real('p_1_to_2gb').notNull(),
+    p2To4Gb: real('p_2_to_4gb').notNull(),
+    p4To8Gb: real('p_4_to_8gb').notNull(),
+    pOver8Gb: real('p_over_8gb').notNull(),
+    sampleCount: integer('sample_count'),
+    isSubtask: integer('is_subtask', { mode: 'boolean' }).notNull(),
+    requestedMemoryMb: integer('requested_memory_mb'),
+    requestedMemorySource: text('requested_memory_source'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.taskId, table.predictor] }),
+    createdIdx: index('idx_task_memory_predictions_created').on(table.createdAt),
   })
 );
 
@@ -2769,11 +2980,19 @@ export const sessionSnapshots = sqliteTable(
     sleepRequiredEpisodeStartedAt: text('sleep_required_episode_started_at'),
     /** The bounded-failure decision record (`SessionSleepFallbackRecord`), or NULL. */
     sleepFallbackJson: text('sleep_fallback_json'),
+    /** What SAM last asked the agent before a sleep (`SleepQuestionRecord`), or NULL. */
+    sleepQuestionJson: text('sleep_question_json'),
     /** Exact startup-failure runtime/agent scope retained across queued sleep retries. */
     startupFailureIntentJson: text('startup_failure_intent_json'),
     cleanupIdentityJson: text('cleanup_identity_json'),
     snapshotGeneration: text('snapshot_generation'),
     captureGeneration: text('capture_generation'),
+    /**
+     * The save size limit `prepare` gave the agent for `captureGeneration`, in bytes. The
+     * capture's uploads and completion are checked against it. NULL: not recorded (a capture
+     * prepared before migration 0286), so the limit as it is now applies.
+     */
+    captureBudgetBytes: integer('capture_budget_bytes'),
     captureError: text('capture_error'),
     authorizedHomeBytes: integer('authorized_home_bytes'),
     authorizedHomeSha256: text('authorized_home_sha256'),
@@ -2819,6 +3038,44 @@ export const sessionSnapshots = sqliteTable(
       table.sleepStatus,
       table.expiresAt
     ),
+  })
+);
+
+/**
+ * Saves kept after a wake could not restore their files (`apps/api/src/services/session-kept-saves.ts`,
+ * migration 0281). Each row protects one replaced generation's R2 objects until `expiresAt`.
+ */
+export const sessionSnapshotKeptSaves = sqliteTable(
+  'session_snapshot_kept_saves',
+  {
+    id: text('id').primaryKey(),
+    chatSessionId: text('chat_session_id').notNull(),
+    snapshotGeneration: text('snapshot_generation').notNull(),
+    /** NULL once the project or user is deleted; the purge then deletes the objects. */
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    userId: text('user_id').references(() => users.id, { onDelete: 'set null' }),
+    homeR2Key: text('home_r2_key'),
+    wipR2Key: text('wip_r2_key'),
+    manifestR2Key: text('manifest_r2_key').notNull(),
+    homeSha256: text('home_sha256'),
+    wipSha256: text('wip_sha256'),
+    totalBytes: integer('total_bytes'),
+    baseCommit: text('base_commit'),
+    gitBranch: text('git_branch'),
+    /** What the failed wake reported as restored; NULL when the VM agent did not say. */
+    homeRestored: integer('home_restored', { mode: 'boolean' }),
+    repositoryRestored: integer('repository_restored', { mode: 'boolean' }),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+  },
+  (table) => ({
+    generationUnique: uniqueIndex('idx_session_snapshot_kept_saves_generation').on(
+      table.chatSessionId,
+      table.snapshotGeneration
+    ),
+    expiresAtIdx: index('idx_session_snapshot_kept_saves_expires_at').on(table.expiresAt),
+    projectIdIdx: index('idx_session_snapshot_kept_saves_project_id').on(table.projectId),
+    userIdIdx: index('idx_session_snapshot_kept_saves_user_id').on(table.userId),
   })
 );
 
@@ -3464,6 +3721,7 @@ export type AgentSession = typeof agentSessions.$inferSelect;
 export type NewAgentSession = typeof agentSessions.$inferInsert;
 export type CredentialLimitWindow = typeof credentialLimitWindows.$inferSelect;
 export type NewCredentialLimitWindow = typeof credentialLimitWindows.$inferInsert;
+export type SessionSnapshotKeptSave = typeof sessionSnapshotKeptSaves.$inferSelect;
 export type SessionSnapshot = typeof sessionSnapshots.$inferSelect;
 export type NewSessionSnapshot = typeof sessionSnapshots.$inferInsert;
 export type UIStandard = typeof uiStandards.$inferSelect;
@@ -6405,6 +6663,38 @@ export const installationCostSync = sqliteTable('installation_cost_sync', {
   rowsWritten: integer('rows_written').notNull().default(0),
 });
 
+/**
+ * What an inbox item's conversation shows beyond chat messages and comment bodies (0278): the
+ * note of each `inbox_write update` and the links attached to each agent response.
+ */
+export const inboxConversationEntries = sqliteTable(
+  'inbox_conversation_entries',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    itemRef: text('item_ref').notNull(),
+    kind: text('kind', { enum: INBOX_CONVERSATION_ENTRY_KINDS }).notNull(),
+    threadId: text('thread_id'),
+    sessionId: text('session_id').notNull(),
+    detailJson: text('detail_json').notNull(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({
+    itemIdx: index('idx_inbox_conversation_entries_item').on(
+      table.projectId,
+      table.itemRef,
+      table.kind,
+      table.createdAt,
+      table.id
+    ),
+    threadIdx: uniqueIndex('idx_inbox_conversation_entries_thread')
+      .on(table.projectId, table.threadId)
+      .where(sql`thread_id IS NOT NULL`),
+  })
+);
+
 /** Inbox visibility ledger; bodies remain canonical ProjectData chat messages (0263). */
 export const inboxReplies = sqliteTable(
   'inbox_replies',
@@ -6419,6 +6709,8 @@ export const inboxReplies = sqliteTable(
     repliedAt: integer('replied_at').notNull(),
     agentActedAt: integer('agent_acted_at'),
     permissionRejected: integer('permission_rejected').notNull().default(0),
+    /** Set on the rejection row when the person archives the declined permission (0280). */
+    archivedAt: integer('archived_at'),
     deliveryState: text('delivery_state', { enum: ['pending', 'delivered', 'failed'] })
       .notNull()
       .default('pending'),
@@ -6431,7 +6723,7 @@ export const inboxReplies = sqliteTable(
     ),
     latestIdx: index('idx_inbox_replies_latest').on(table.projectId, table.itemRef, table.id),
     permissionIdx: index('idx_inbox_replies_permissions')
-      .on(table.projectId, table.itemRef, table.repliedAt)
+      .on(table.projectId, table.itemRef, table.repliedAt, table.archivedAt)
       .where(sql`permission_rejected = 1`),
   })
 );

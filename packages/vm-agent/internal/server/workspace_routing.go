@@ -41,10 +41,10 @@ type workspaceRuntimeOpts struct {
 	BaseBranch             string
 	CloneURL               string
 	RepositoryHost         string
+	InternalGitURL         string
 	RepositoryPath         string
 	Lightweight            *bool // nil leaves the runtime's existing flag unchanged
 	DevcontainerConfigName string
-	DevcontainerCache      DevcontainerCacheCredentials
 	DefaultBranch          string // project's actual default branch; used by the push guard
 	ProjectID              string
 	ChatSessionID          string
@@ -53,7 +53,7 @@ type workspaceRuntimeOpts struct {
 	// CreateStatus is the status to give the runtime only when this call creates it
 	// (rebuilding it from persisted metadata after an agent restart). An existing
 	// runtime keeps its status. Attach paths use it instead of the positional status,
-	// which overwrites: a browser opening the agent or terminal WebSocket must not turn
+	// which overwrites: a browser opening the agent WebSocket must not turn
 	// a stopped or errored workspace back into "running". Empty means not supplied.
 	// A non-empty positional status takes precedence on create, and persisted state
 	// found while hydrating (a metadata read failure, an evicted flag) overrides both.
@@ -156,6 +156,10 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 			runtime.RepositoryHost = opt.RepositoryHost
 			metadataChanged = true
 		}
+		if opt.InternalGitURL != "" {
+			runtime.InternalGitURL = opt.InternalGitURL
+			metadataChanged = true
+		}
 		if opt.RepositoryPath != "" {
 			runtime.RepositoryPath = opt.RepositoryPath
 			metadataChanged = true
@@ -165,9 +169,6 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 		}
 		if opt.DevcontainerConfigName != "" {
 			runtime.DevcontainerConfigName = opt.DevcontainerConfigName
-		}
-		if opt.DevcontainerCache.Ref != "" {
-			runtime.DevcontainerCache = opt.DevcontainerCache
 		}
 		if opt.DefaultBranch != "" {
 			runtime.DefaultBranch = opt.DefaultBranch
@@ -206,8 +207,8 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 	var persistedCallbackToken string
 	var persistedProjectID, persistedChatSessionID, persistedEvictionGeneration string
 	var persistedBaseBranch, persistedDefaultBranch string
-	var persistedRepoProvider, persistedCloneURL, persistedRepositoryHost, persistedRepositoryPath string
-	var persistedLightweight, metadataUnavailable bool
+	var persistedRepoProvider, persistedCloneURL, persistedRepositoryHost, persistedRepositoryPath, persistedInternalGitURL string
+	var persistedLightweight, metadataUnavailable, previousAgents bool
 	var persistedDevcontainerConfigName string
 
 	if s.store != nil {
@@ -216,6 +217,7 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 			slog.Warn("Failed to read persisted workspace metadata", "workspace", workspaceID, "error", err)
 			metadataUnavailable = true
 			status = "error"
+			previousAgents = s.config.ContainerMode // nothing says this workspace is new
 		} else if meta != nil {
 			slog.Info("Hydrated workspace metadata from SQLite",
 				"workspace", workspaceID, "repository", meta.Repository,
@@ -236,6 +238,7 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 			persistedDefaultBranch = meta.DefaultBranch
 			persistedCloneURL = meta.CloneURL
 			persistedRepositoryHost = meta.RepositoryHost
+			persistedInternalGitURL = meta.InternalGitURL
 			persistedRepositoryPath = meta.RepositoryPath
 			persistedProjectID = meta.ProjectID
 			persistedChatSessionID = meta.ChatSessionID
@@ -243,6 +246,7 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 			if meta.Evicted {
 				status = "evicted"
 			}
+			previousAgents = s.config.ContainerMode
 			persistedLightweight = meta.Lightweight
 			persistedDevcontainerConfigName = meta.DevcontainerConfigName
 		}
@@ -265,8 +269,6 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 		containerUser = strings.TrimSpace(s.config.ContainerUser)
 	}
 
-	manager := s.newPTYManagerForWorkspace(workspaceID, workspaceDir, containerWorkDir, containerLabelValue, containerUser)
-
 	runtime = &WorkspaceRuntime{
 		ID:                     workspaceID,
 		Repository:             effectiveRepo,
@@ -275,6 +277,7 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 		RepoProvider:           firstNonEmpty(opt.RepoProvider, persistedRepoProvider),
 		CloneURL:               firstNonEmpty(opt.CloneURL, persistedCloneURL),
 		RepositoryHost:         firstNonEmpty(opt.RepositoryHost, persistedRepositoryHost),
+		InternalGitURL:         firstNonEmpty(opt.InternalGitURL, persistedInternalGitURL),
 		RepositoryPath:         firstNonEmpty(opt.RepositoryPath, persistedRepositoryPath),
 		Status:                 status,
 		CreatedAt:              time.Now().UTC(),
@@ -288,6 +291,7 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 		ChatSessionID:          firstNonEmpty(opt.ChatSessionID, persistedChatSessionID),
 		EvictionGeneration:     firstNonEmpty(persistedEvictionGeneration, opt.EvictionGeneration),
 		MetadataUnavailable:    metadataUnavailable,
+		PreviousAgents:         previousAgents,
 		TaskID:                 opt.TaskID,
 		GitUserName:            opt.GitUserName,
 		GitUserEmail:           opt.GitUserEmail,
@@ -295,8 +299,6 @@ func (s *Server) upsertWorkspaceRuntime(workspaceID, repository, branch, status,
 		Lightweight:            (opt.Lightweight != nil && *opt.Lightweight) || persistedLightweight,
 		DevcontainerConfigName: firstNonEmpty(opt.DevcontainerConfigName, persistedDevcontainerConfigName),
 		DefaultBranch:          firstNonEmpty(opt.DefaultBranch, persistedDefaultBranch),
-		DevcontainerCache:      opt.DevcontainerCache,
-		PTY:                    manager,
 	}
 	s.workspaces[workspaceID] = runtime
 	adoptedCallbackToken = runtime.CallbackToken
@@ -339,26 +341,18 @@ func (s *Server) removeWorkspaceRuntime(workspaceID string) {
 		s.clearRemovedWorkspaceRestores(workspaceID)
 	}()
 
-	if runtime, ok := s.workspaces[workspaceID]; ok {
-		runtime.PTY.CloseAllSessions()
+	if _, ok := s.workspaces[workspaceID]; ok {
 		delete(s.workspaces, workspaceID)
 	}
 	delete(s.workspaceEvents, workspaceID)
 	s.agentSessions.RemoveWorkspace(workspaceID)
+	s.forgetRememberedSessions(workspaceID)
 
 	if s.store != nil {
 		if err := s.store.DeleteWorkspaceMetadata(workspaceID); err != nil {
 			slog.Warn("Failed to delete persisted workspace metadata", "workspace", workspaceID, "error", err)
 		}
 	}
-}
-
-func (s *Server) workspaceSessionCount(workspaceID string) int {
-	runtime, ok := s.getWorkspaceRuntime(workspaceID)
-	if !ok {
-		return 0
-	}
-	return runtime.PTY.SessionCount()
 }
 
 func (s *Server) workspaceDirForRuntime(workspaceID string) string {

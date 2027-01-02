@@ -49,6 +49,8 @@ vi.mock('../../../src/services/project-data', () => ({
   persistMessage: vi.fn(async () => undefined),
   transitionAcpSession: vi.fn(async () => undefined),
   prepareAcpSessionForFreshStart: vi.fn(async () => ({ id: 'acp-1' })),
+  // No person's message is queued: a fresh start keeps the wake's own prompt.
+  getFreshStartQueuedPrompt: vi.fn(async () => null),
 }));
 
 const { startSamAwareAgentSession } = await import('../../../src/services/agent-session-bootstrap');
@@ -110,6 +112,7 @@ beforeEach(() => {
     schema.projects,
     schema.agentSettings,
     schema.sessionSnapshots,
+    schema.sessionSnapshotKeptSaves,
     schema.workspaces,
   ]);
   db = drizzle(createSqliteD1(sqlite), { schema });
@@ -240,9 +243,9 @@ describe('bring-your-own MCP servers reach the vm-agent request', () => {
       'proj-1',
       'chat-1',
       'system',
-      expect.stringContaining('degraded snapshot'),
+      expect.stringContaining('The last sleep saved no files for this conversation'),
       null,
-      expect.stringMatching(/^degraded-wake-/)
+      expect.stringMatching(/^degraded-wake-.+-none-nothing_saved$/)
     );
     expect(projectDataService.prepareAcpSessionForFreshStart).toHaveBeenCalledWith(
       expect.anything(),

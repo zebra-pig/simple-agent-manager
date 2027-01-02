@@ -17,6 +17,7 @@ import {
   seedProjectWithMember,
   seedUser,
 } from '../routes/capacity-pool-test-seeds';
+import { expectDispatchLayers, seedDispatchLayers } from '../routes/dispatch-resource-layers';
 
 const mocks = vi.hoisted(() => ({
   createSession: vi.fn(),
@@ -97,6 +98,44 @@ describe('SAM session dispatch_task current project authority', () => {
     await pickStarterMachines(drizzle(env.DATABASE, { schema }) as never);
     return env;
   }
+
+  it('keeps task OS and inherited sizing through a retry even if project defaults change', async () => {
+    const sqlite = new Database(':memory:');
+    try {
+      const env = await seedRunnableProject(sqlite);
+      const ctx = makeContext(env, 'owner-1');
+      sqlite
+        .prepare('UPDATE projects SET resource_requirements_json = ?')
+        .run(JSON.stringify({ requiredOs: 'macos', minDiskGb: 1 }));
+      await dispatchTask(
+        {
+          projectId: 'project-1',
+          description: 'Build on Linux',
+          resourceRequirements: { requiredOs: 'linux' },
+        },
+        ctx
+      );
+      const original = sqlite.prepare('SELECT id FROM tasks').get() as { id: string };
+      sqlite.prepare("UPDATE tasks SET status = 'failed'").run();
+      sqlite.prepare('UPDATE projects SET resource_requirements_json = NULL').run();
+      await retrySubtask({ taskId: original.id }, ctx);
+      expect(mocks.startTaskRunnerDO).toHaveBeenCalledTimes(2);
+      expect(mocks.startTaskRunnerDO.mock.calls[1]?.[1].resolvedReservation).toMatchObject({
+        requiredOs: 'linux',
+        diskMb: 1024,
+        fieldProvenance: { requiredOs: { source: 'task', value: 'linux' } },
+      });
+      const row = sqlite
+        .prepare('SELECT resource_requirement_plan_json FROM tasks WHERE id != ?')
+        .get(original.id) as { resource_requirement_plan_json: string };
+      expect(JSON.parse(row.resource_requirement_plan_json).intent).toMatchObject({
+        project: { requiredOs: 'macos', minDiskGb: 1 },
+        task: { requiredOs: 'linux' },
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
 
   it.each([
     ['completed', 'completed'],
@@ -363,7 +402,7 @@ describe('SAM session dispatch_task current project authority', () => {
 
       await expect(
         retrySubtask({ taskId: 'original-task' }, makeContext(env, 'owner-1'))
-      ).rejects.toThrow('Agent profile');
+      ).resolves.toEqual({ error: expect.stringContaining('Agent profile') });
       expect(sqlite.prepare('SELECT COUNT(*) AS count FROM tasks').get()).toEqual({ count: 1 });
       expect(mocks.createSession).not.toHaveBeenCalled();
       expect(mocks.startTaskRunnerDO).not.toHaveBeenCalled();
@@ -551,33 +590,7 @@ describe('SAM session dispatch_task current project authority', () => {
   it('persists skill, profile, and project resource layers in session dispatch plans', async () => {
     const sqlite = new Database(':memory:');
     try {
-      createAllSchemaTables(sqlite, schema);
-      seedUser(sqlite, 'user-1');
-      seedProjectWithMember(sqlite, { projectId: 'project-1', userId: 'user-1', role: 'owner' });
-      seedCloudCredential(sqlite, {
-        id: 'project-cloud-1',
-        userId: 'user-1',
-        projectId: 'project-1',
-      });
-      sqlite
-        .prepare(`UPDATE projects SET resource_requirements_json = ? WHERE id = 'project-1'`)
-        .run(JSON.stringify({ minDiskGb: 0, exclusiveNode: false }));
-      sqlite
-        .prepare(
-          `INSERT INTO agent_profiles (
-             id, project_id, user_id, name, agent_type, effort, resource_requirements_json
-           )
-           VALUES ('profile-1', 'project-1', 'user-1', 'Profile One', 'claude-code', 'auto', ?)`
-        )
-        .run(JSON.stringify({ minMemoryGb: 12 }));
-      sqlite
-        .prepare(
-          `INSERT INTO skills (
-             id, project_id, user_id, name, agent_type, resource_requirements_json
-           )
-           VALUES ('skill-1', 'project-1', 'user-1', 'Skill One', 'claude-code', ?)`
-        )
-        .run(JSON.stringify({ minVcpu: 4 }));
+      seedDispatchLayers(sqlite);
       const env = createEnv(sqlite);
       await ensureDefaultCapacityPoolsForExistingCredentials(drizzle(env.DATABASE, { schema }), {
         userId: 'user-1',
@@ -600,45 +613,7 @@ describe('SAM session dispatch_task current project authority', () => {
         taskId: expect.any(String),
         status: 'queued',
       });
-      const taskRow = sqlite
-        .prepare(
-          `SELECT resource_requirements_json, resource_requirement_plan_json,
-            resource_requirements_source, resolved_reservation_json
-           FROM tasks`
-        )
-        .get() as {
-        resource_requirements_json: string | null;
-        resource_requirement_plan_json: string;
-        resource_requirements_source: string | null;
-        resolved_reservation_json: string;
-      };
-      expect(JSON.parse(taskRow.resource_requirements_json ?? '{}')).toEqual({ minVcpu: 4 });
-      expect(taskRow.resource_requirements_source).toBe('skill');
-      const plan = JSON.parse(taskRow.resource_requirement_plan_json) as {
-        intent: Record<string, unknown>;
-      };
-      expect(plan.intent).toMatchObject({
-        skill: { minVcpu: 4 },
-        agentProfile: { minMemoryGb: 12 },
-        project: { minDiskGb: 0, exclusiveNode: false },
-      });
-      const reservation = JSON.parse(taskRow.resolved_reservation_json) as {
-        cpuMillis: number;
-        memoryMb: number;
-        diskMb: number;
-        exclusiveNode: boolean;
-        fieldProvenance: Record<string, { source: string; value: unknown }>;
-      };
-      expect(reservation).toMatchObject({
-        cpuMillis: 4000,
-        memoryMb: 12 * 1024,
-        diskMb: 0,
-        exclusiveNode: false,
-      });
-      expect(reservation.fieldProvenance.minMemoryGb).toMatchObject({
-        source: 'agent-profile',
-        value: 12,
-      });
+      expectDispatchLayers(sqlite);
     } finally {
       sqlite.close();
     }

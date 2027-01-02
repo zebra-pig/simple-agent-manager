@@ -6,6 +6,7 @@
  * the DO's step table keeps one import site. See rule 18.
  */
 import { resolveEffectiveNodeHostMemoryReserveMb } from '@simple-agent-manager/scheduler-core';
+import { formatRequiredOs } from '@simple-agent-manager/shared';
 
 import { log } from '../../lib/logger';
 import {
@@ -13,16 +14,30 @@ import {
   normalizeAgentVersion,
 } from '../../services/node-agent-compatibility';
 import {
+  describeNodeDockerModeRefusal,
+  NODE_DOCKER_MODE_COLUMNS_SQL,
+  nodeDockerModeRefusal,
+  type NodeDockerModeState,
+} from '../../services/node-docker-mode';
+import {
   type CapacityAwareNodePlacementRow,
   capacityPoolNoCandidatesError,
   hasNoCapacityPoolCandidates,
+  needsRegisteredMachine,
   resolveReusableNodeCapacitySnapshot,
 } from '../../services/placement-resolver';
+import { requiredOsConditionSql } from '../../services/required-os';
 import { filterReusableNodesByCurrentAuthority } from '../../services/reusable-node-authority';
 import { trustedWorkspaceNodeCapacityColumnsSql } from '../../services/workspace-admission-sql';
 import { shouldProvisionSpreadNode } from './capacity-pool-node-limit';
+import { isMachineUpdating, noAvailableMachineError } from './machine-pool-error';
 import {
-  findNodeWithCapacity,
+  findMachineWithFiles,
+  findUsableRunningNode,
+  machineAnswers,
+  waitForMachineUpdate,
+} from './machine-selection';
+import {
   getTaskReservation,
   hasReusableNodeReservationCapacity,
   nodeSatisfiesTaskResources,
@@ -51,21 +66,26 @@ export async function handleNodeSelection(
     preferredNodeId: state.config.preferredNodeId,
   });
 
-  // Revalidate persisted plans created before usable-memory filtering was deployed.
+  // Recheck stored plans before they can select a cloud VM, including under spread.
   const selection = state.config.capacityPoolSelection;
-  if (selection?.workloadRole === 'workspace') {
-    const reservation = getTaskReservation(state);
+  const reservation = getTaskReservation(state);
+  const { requiredOs } = reservation;
+  const macOnly = requiredOs === 'macos';
+  if (macOnly) {
+    if (!selection?.machineCount) throw noAvailableMachineError(state, false, requiredOs);
+    selection.candidates = [];
+  } else if (selection?.workloadRole === 'workspace') {
     const reserve = resolveEffectiveNodeHostMemoryReserveMb(rc.env, state.config.projectScaling);
     selection.candidates = selection.candidates.filter(
       (candidate) => candidate.providerInstanceMemoryMb - reserve >= reservation.memoryMb
     );
   }
 
-  if (
-    state.config.capacityPoolSelection &&
-    hasNoCapacityPoolCandidates(state.config.capacityPoolSelection)
-  ) {
-    throw capacityPoolNoCandidatesError(state.config.capacityPoolSelection);
+  if (selection && hasNoCapacityPoolCandidates(selection)) {
+    if (requiredOs === 'linux' && !selection.hasCloudAccount) {
+      throw noAvailableMachineError(state, false, requiredOs);
+    }
+    throw capacityPoolNoCandidatesError(selection);
   }
 
   if (state.config.preferredNodeId) {
@@ -108,22 +128,28 @@ export async function handleNodeSelection(
          last_metrics AS lastMetrics,
          last_heartbeat_at AS lastHeartbeatAt,
          agent_version AS agentVersion,
-         agent_ready_at AS agentReadyAt
-       FROM nodes WHERE id = ? AND user_id = ?`
+         agent_ready_at AS agentReadyAt,
+         ${NODE_DOCKER_MODE_COLUMNS_SQL}
+       FROM nodes WHERE id = ? AND user_id = ? AND ${requiredOsConditionSql(requiredOs)}`
     )
       .bind(state.config.preferredNodeId, state.userId)
       .first<
-        | (CapacityAwareNodePlacementRow & {
-            id: string;
-            status: string;
-            agentVersion: string | null;
-            agentReadyAt: string | null;
-          })
+        | (CapacityAwareNodePlacementRow &
+            NodeDockerModeState & {
+              id: string;
+              status: string;
+              agentVersion: string | null;
+              agentReadyAt: string | null;
+            })
         | null
       >();
 
     if (!node || !['creating', 'running'].includes(node.status)) {
-      throw Object.assign(new Error('Specified node is not available'), { permanent: true });
+      const os = requiredOs === 'any' ? null : formatRequiredOs(requiredOs);
+      const suffix = os ? ` for ${os}` : '';
+      throw Object.assign(new Error(`Specified node is not available${suffix}`), {
+        permanent: true,
+      });
     }
     // Missing version is boot progress, not evidence of a different build. Keep
     // the shared compatibility predicate strict for reuse, dispatch and cleanup.
@@ -137,9 +163,22 @@ export async function handleNodeSelection(
         { permanent: true }
       );
     }
+    // A node whose Docker setup failed or diverged from its record gets no new work; one
+    // that has not reported its Docker mode yet is still booting.
+    const dockerModeRefusal = nodeDockerModeRefusal(node);
+    if (dockerModeRefusal && dockerModeRefusal !== 'docker_mode_unreported') {
+      throw Object.assign(
+        new Error(
+          `Specified node is unusable: ${describeNodeDockerModeRefusal(dockerModeRefusal)}`
+        ),
+        { permanent: true }
+      );
+    }
     const waitingForVersion =
       !agentVersion && !!normalizeAgentVersion(rc.env.VM_AGENT_REQUIRED_VERSION);
-    const awaitingReadiness = node.status === 'creating' || !node.agentReadyAt || waitingForVersion;
+    const waitingForDockerMode = dockerModeRefusal === 'docker_mode_unreported';
+    const awaitingReadiness =
+      node.status === 'creating' || !node.agentReadyAt || waitingForVersion || waitingForDockerMode;
     if (awaitingReadiness || state.agentReadyStartedAt !== null) {
       // Stay in selection: each alarm must revalidate ownership, placement and
       // reservation capacity before adopting a user-pinned node. Never replace it.
@@ -148,6 +187,8 @@ export async function handleNodeSelection(
       let reason = 'agent readiness deadline exceeded';
       if (waitingForVersion) {
         reason = 'agent has not reported a version yet';
+      } else if (waitingForDockerMode) {
+        reason = 'agent has not reported its Docker mode yet';
       } else if (awaitingReadiness) {
         reason = 'agent has not become ready yet';
       }
@@ -190,7 +231,7 @@ export async function handleNodeSelection(
       node,
       projectId: state.projectId,
       requestedVmSize: state.config.vmSize,
-      requestedReservation: getTaskReservation(state),
+      requestedReservation: reservation,
     });
     if (capacityPlacementSnapshot === undefined) {
       throw Object.assign(new Error('Specified node is outside the selected capacity pool'), {
@@ -211,7 +252,11 @@ export async function handleNodeSelection(
     }
 
     // Verify the VM agent is actually reachable before reusing
-    if (await verifyNodeAgentHealthy(node.id, rc)) {
+    const answers =
+      capacityPlacementSnapshot?.nodeClass === 'user-owned'
+        ? await machineAnswers(node.id, rc)
+        : await verifyNodeAgentHealthy(node.id, rc);
+    if (answers) {
       // An explicit pin has no alternative node, so it carries no backlog guard.
       adoptReusableNodeSelection(state, { nodeId: node.id, capacityPlacementSnapshot });
       await persistPlacementDiagnostics(state, rc, { queue: {} });
@@ -223,6 +268,36 @@ export async function handleNodeSelection(
       nodeId: node.id,
     });
     throw Object.assign(new Error('Specified node is not reachable'), { permanent: true });
+  }
+
+  // Only a registered machine can take this run: use one that can do so now, or fail with the
+  // reason. No cloud VM is rented and no other runtime is tried. The one thing worth waiting for is a
+  // machine that is on and updating itself, as each one does after an update of SAM.
+  if (selection && needsRegisteredMachine(selection)) {
+    const { node: machine, silentMachine } = await findUsableRunningNode(state, rc);
+    if (machine) {
+      adoptReusableNodeSelection(state, machine);
+      await persistPlacementDiagnostics(state, rc, { queue: {} });
+      await rc.advanceToStep(state, 'workspace_creation');
+      return;
+    }
+    await persistPlacementDiagnostics(state, rc);
+    // Once it waits, it looks until the time is over: a machine that restarts with its new version
+    // is away for a moment, and then no look shows that it was updating.
+    const waits = isMachineUpdating(state) || state.machineUpdateWaitStartedAt !== undefined;
+    if (waits && (await waitForMachineUpdate(state, rc))) return;
+    // A missing cloud offering matters only for runs that can use Linux.
+    throw !macOnly && selection.hasCloudAccount && !isMachineUpdating(state)
+      ? capacityPoolNoCandidatesError(selection)
+      : noAvailableMachineError(state, silentMachine, requiredOs);
+  }
+
+  const machineWithFiles = await findMachineWithFiles(state, rc);
+  if (machineWithFiles) {
+    adoptReusableNodeSelection(state, machineWithFiles);
+    await persistPlacementDiagnostics(state, rc, { queue: {} });
+    await rc.advanceToStep(state, 'workspace_creation');
+    return;
   }
 
   // Spread deliberately grows the selected pool until its explicit limit. Once
@@ -252,9 +327,10 @@ export async function handleNodeSelection(
   }
 
   // Try existing running nodes with capacity. A node busy building another workspace is
-  // still a candidate: this start queues behind its build slot, and ranking prefers the
+  // still a candidate: a full start queues behind its build slot (a lightweight start skips
+  // it), and ranking prefers the
   // shortest queue. Nothing here provisions because a build queue is long.
-  const existingNode = await findNodeWithCapacity(state, rc);
+  const { node: existingNode } = await findUsableRunningNode(state, rc);
   if (existingNode) {
     if (await verifyNodeAgentHealthy(existingNode.nodeId, rc)) {
       adoptReusableNodeSelection(state, existingNode);

@@ -164,6 +164,16 @@ func (s *Server) listWorktrees(ctx context.Context, workspaceID, containerID, us
 	return worktrees, nil
 }
 
+// worktreesRoot is the folder that holds a workspace's extra worktrees. On someone's own machine a
+// workspace has a folder of its own instead of /workspaces, and they go beside its repository.
+func worktreesRoot(primaryWorkDir string) string {
+	const shared = "/workspaces"
+	if dir := filepath.Clean(primaryWorkDir); filepath.IsAbs(dir) && dir != shared && !strings.HasPrefix(dir, shared+"/") {
+		return filepath.Dir(dir)
+	}
+	return shared
+}
+
 func (s *Server) validateWorktreePath(ctx context.Context, workspaceID, containerID, user, primaryWorkDir, requestedPath string) (*WorktreeInfo, error) {
 	requestedPath = strings.TrimSpace(requestedPath)
 	if requestedPath == "" {
@@ -172,7 +182,7 @@ func (s *Server) validateWorktreePath(ctx context.Context, workspaceID, containe
 	if strings.ContainsRune(requestedPath, 0) || strings.Contains(requestedPath, "..") {
 		return nil, fmt.Errorf("invalid worktree path")
 	}
-	if !strings.HasPrefix(requestedPath, "/workspaces/") {
+	if !strings.HasPrefix(requestedPath, worktreesRoot(primaryWorkDir)+"/") {
 		return nil, fmt.Errorf("invalid worktree path")
 	}
 
@@ -191,6 +201,9 @@ func (s *Server) validateWorktreePath(ctx context.Context, workspaceID, containe
 
 func (s *Server) resolveWorktreeWorkDir(r *http.Request, workspaceID, containerID, user, defaultWorkDir string) (string, error) {
 	requested := strings.TrimSpace(r.URL.Query().Get("worktree"))
+	if r.URL.Query().Get(pathConfinementParam) == pathConfinementWorkDir {
+		return s.confinedWorkDir(r.Context(), containerID, user, defaultWorkDir, requested)
+	}
 	return s.resolveExplicitWorktreeWorkDir(r.Context(), workspaceID, containerID, user, defaultWorkDir, requested)
 }
 
@@ -287,7 +300,7 @@ func (s *Server) handleCreateWorktree(w http.ResponseWriter, r *http.Request) {
 	}
 
 	repoDirName := filepath.Base(workDir)
-	targetPath := filepath.Join("/workspaces", fmt.Sprintf("%s-wt-%s", repoDirName, sanitizeBranchToDirectoryName(req.Branch)))
+	targetPath := filepath.Join(worktreesRoot(workDir), fmt.Sprintf("%s-wt-%s", repoDirName, sanitizeBranchToDirectoryName(req.Branch)))
 
 	if req.CreateBranch {
 		base := strings.TrimSpace(req.BaseBranch)
@@ -361,6 +374,7 @@ func (s *Server) stopAgentSessionsBoundToWorktree(workspaceID, worktreePath stri
 	for _, target := range targets {
 		if s.agentSessions != nil {
 			_, _ = s.agentSessions.Stop(workspaceID, target.sessionID)
+			s.rememberSessionStatus(workspaceID, target.sessionID)
 		}
 		if s.store != nil {
 			_ = s.store.DeleteTab(target.sessionID)

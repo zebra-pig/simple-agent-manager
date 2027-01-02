@@ -3,8 +3,8 @@ title: Compute Pools
 description: How SAM decides which cloud machine to run your work on — pools, scopes, strategies, exhaustion policies, and resource requirements.
 ---
 
-A **compute pool** is the set of cloud machines SAM is allowed to rent on your behalf. When you
-start work, SAM looks at how much machine that work asks for, looks at the pool that governs it,
+A **compute pool** is the set of machines your work may run on: cloud machines SAM is allowed to
+rent on your behalf, and [machines you add yourself](#your-own-machines). When you start work, SAM looks at how much machine that work asks for, looks at the pool that governs it,
 and either reuses a machine you already have or provisions one of the specific instance types the
 pool permits.
 
@@ -43,7 +43,7 @@ These are settings tabs. **Infrastructure** in the main navigation is something 
 **Nodes** page, which lists your machines.
 
 A pool you can edit opens straight into its editor (`ComputePoolEditor`). A status chip says
-**Ready · N in pool** or **Empty · Instant sessions only**. Below it:
+**Ready · N in pool**, **Your own machines only** or **Empty · Instant sessions only**. Below it:
 
 - **In your pool** (**In this project's pool** or **In the shared pool** for those scopes) lists the
   cloud accounts with the machines picked from each (machine · region · price), a switch per
@@ -74,7 +74,8 @@ vCPU, memory and disk), not for the task that first started it; a machine whose 
 known yet is just called **Machine**. Its chart covers the last hour by default:
 memory rises above the middle line, CPU hangs below it, and the dashed lines mark what SAM set aside
 for the sessions running there. Stopped sessions stay in the list, but what was set aside for them
-no longer counts. When a running session has no reading yet, the machine's totals say **partial**. Under the chart, each session is a row with its chat's title (select
+no longer counts. When a running session has no reading yet, the machine's totals say **partial**, or **no reading yet** when
+none has one. Under the chart, each session is a row with its chat's title (select
 it to open the chat), who started it, the project and how long it has been running, a small chart of
 its own, and what it is using against what was set aside, for example **2.8/4.0 GB** and
 **0.7/2.0 vCPU**.
@@ -132,7 +133,9 @@ work. (`resolveProvider()` and `resolveVmLocation()` in
 **Waking a sleeping session** keeps the resources the session originally resolved, not its machine
 type or region. The region it slept in is a preference: a running machine there is reused first,
 but a machine with room in any other region the pool allows is reused before a new one is started,
-and the whole pool stays available if one has to be. A snapshot restores in any region. Only a
+and the whole pool stays available if one has to be. A chat that slept on
+[your own machine](/docs/guides/own-machines/#when-a-chat-sleeps) goes back to that machine first, if
+it can take it. A snapshot restores in any region. Only a
 conversation whose first run explicitly requested a region (through the API or an agent's
 `dispatch_task`) is woken back into that region. A workspace moved off its machine by eviction is
 placed like new work, with no preference for its old region.
@@ -185,6 +188,29 @@ that needs a VM cannot start" ("This project's compute pool…" or "The shared c
 those scopes; `emptyCapacityPoolMessage()`), naming the two ways forward: add machines (for the
 shared pool, ask an admin to), or run it as an Instant session. An empty pool is still authoritative: SAM does not fall
 back to another pool.
+
+### Your own machines
+
+A Linux machine or a Mac you already have can join your own pool, or a project's pool if you are an owner or
+admin of the project. [Your Own Machines](/docs/guides/own-machines/) shows how to add one, and how to
+rename, move or remove it.
+
+- **Only your own work runs on your machine**, also in a project's pool.
+- **A pool that has only machines decides only for the people who have one in it.** Their work needs
+  no cloud account, and it fails at once with a clear message when no machine is online or has room.
+  Everyone else's work, and app deployments, use the next pool as if this one did not exist.
+- **In a pool with cloud accounts**, your machine is used when it has room, and otherwise the pool
+  rents one if the work can run on Linux. For work that needs a Mac, set **Required OS** to
+  **macOS** in [Chat options or your defaults](#where-you-can-set-them).
+- Joining creates the pool if there is none. Removing the last machine from a pool that never had a
+  cloud account removes the pool again.
+- The pool's page lists the machines you have in it, and has a link to add one. In a pool that has only
+  machines there is nothing else to set, so it shows no editor.
+
+Workspaces on your machine do not use your repository's devcontainer, and agents have no `sudo`. On Linux
+they use SAM's default image and can run containers. On a Mac each one is a hidden user account, with
+Xcode, and with Docker only after you [switch it on](/docs/guides/own-machines/#docker-on-a-mac). See
+[what such a machine can and cannot reach](/docs/architecture/security/#machines-people-add-themselves).
 
 ## What is inside a pool
 
@@ -442,8 +468,10 @@ A few things worth knowing:
 - "Projected utilization" means how full a host would be _after_ placing this work, measured on
   its fullest dimension (CPU, memory, or disk).
 - **For agent workspaces, SAM prefers the existing machine with the shortest setup queue before
-  applying strategy.** Each machine sets up one workspace at a time, so new work waits behind
-  every workspace still being set up there. Among existing machines that already fit, the one with fewer workspaces waiting goes
+  applying strategy.** Each machine builds one full workspace at a time, so new full work waits
+  behind every full workspace still being set up there. Lightweight workspaces build no container
+  image: they skip that queue and are not counted in it. Among existing machines that already fit,
+  the one with fewer workspaces waiting goes
   first; strategy breaks ties. A machine that is busy setting up is still used when it is the only
   one that fits: SAM queues the work there and does not start a new machine just to avoid the
   wait. A location you asked for explicitly still comes before the queue. (`compareReusableHosts()` in `apps/api/src/durable-objects/task-runner/task-placement-strategy.ts`)
@@ -559,10 +587,11 @@ So **Fail** is not a guarantee of an immediate error in every capacity situation
 
 **What counts as "sold out".** On Hetzner, a placement or resource-unavailable error for that
 machine type and location. On Google Cloud, a zone that "does not have enough resources available"
-(`ZONE_RESOURCE_POOL_EXHAUSTED`). Some failures are not sold out and stop the work at once whatever
+(`ZONE_RESOURCE_POOL_EXHAUSTED`). On Scaleway, an explicit out-of-stock or insufficient-capacity
+response before a server was created. Some failures are not sold out and stop the work at once whatever
 the policy: a rejected credential or missing permission, an invalid request, and on Google Cloud a
 project quota (for example regional CPUs) once no Google Cloud offering outside that quota remains,
-unless the pool's provider order has a source ranked after this one, in which case SAM moves to it. A Google Cloud create request that fails with a plain
+unless the pool's provider order has a source ranked after this one, in which case SAM moves to it. A Google Cloud or Scaleway create request that fails with a plain
 "service unavailable" also stops the work, because SAM cannot tell whether the machine was created
 anyway, and trying another one could leave you paying for two.
 
@@ -582,6 +611,17 @@ _needs_. SAM resolves them, then keeps only the offerings and nodes that satisfy
 | **Memory (GB)**    | Minimum RAM                              | 4                |
 | **Disk (GB)**      | Minimum disk                             | 15               |
 | **Exclusive node** | The work must have the machine to itself | Off              |
+| **Required OS**    | Which operating system the work needs    | Any              |
+
+**Required OS** needs a release after `v2026.12.28`. For example, set it to **macOS** on a skill that
+builds an iPhone app. SAM can use any available Mac of yours in the active pool. Other skills in the same project can still use
+Linux. Choose **Linux** for work that needs a Linux machine or a cloud VM.
+
+![The Resources part of a new chat's Chat options: Required OS set to macOS with "Requires an available Mac in your compute pool." under it, vCPU, memory and disk on Auto, and Exclusive node.](/images/docs/chat-options-required-os.png)
+
+**Inherit** uses the next setting below. **Any** clears an inherited restriction for this run
+without changing memory, disk or CPU. If no suitable machine is available, SAM tells you why.
+It never sends work that requires macOS to a Linux machine. Instant containers run Linux.
 
 The disk default reserves 15 GB, leaving growth room over measured full SAM workspaces
 (about 4.4 GB including caches) while fitting a 20 GB offering. It remains configurable
@@ -681,7 +721,8 @@ A node accepts additional work only if **all** of these hold:
   from the machine's budget above. Measured CPU therefore only blocks placement once the machine is
   **saturated** (85% by default); below that, the reservations decide. A machine with no workspaces
   on it yet, including a warm one, is never refused for being busy: a new machine is often busy
-  setting itself up, and nothing is there to slow down. It still needs a valid CPU reading, like
+  setting itself up, and nothing is there to slow down. Neither is
+  [your own machine](/docs/guides/own-machines/). It still needs a valid CPU reading, like
   any machine. SAM also gives its own agent
   a larger share of the CPU than the workspace containers get, so a busy machine slows the work down
   without making the machine look unreachable.
@@ -777,7 +818,7 @@ problem as a warning in plain words:
 | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Available**                                      | _(no warning)_                                                                                                                                                                                              | Nothing to do.                                                                                                                                                                                                                                                               |
 | **Not configured**                                 | "No machines yet" or "You're using shared machines" (on a project: "No machines for this project yet" or "This project uses shared machines"; on the installation pool: "No platform cloud account yet")    | If it says you're using shared machines, nothing is needed. To get machines of your own, connect a cloud credential to the project or your account, and the pool is created for you. For the installation pool, a platform superadmin selects **Add a platform credential**. |
-| **Empty — no eligible offerings**                  | "Your pool is empty, so only Instant sessions can run." ("This project's pool…" or "The shared pool…" for those scopes; read-only views: "No machines are allowed, so SAM can't start any from this pool.") | Add a machine from **Available machines**, switch an account back on, or attach a credential.                                                                                                                                                                                |
+| **Empty — no eligible offerings**                  | "Your pool is empty, so only Instant sessions can run." ("This project's pool…" or "The shared pool…" for those scopes; read-only views: "No machines are allowed, so SAM can't start any from this pool.") | Add a machine from **Available machines**, switch an account back on, attach a credential, or [add your own machine](/docs/guides/own-machines/).                                                                                                                            |
 | **Unavailable — compute source disabled**          | "The cloud account behind this pool is turned off or was removed."                                                                                                                                          | Reconnect or re-enable the credential. The pool updates when you do.                                                                                                                                                                                                         |
 | **Unavailable — catalog refresh needed**           | "SAM couldn't read the provider's machine list. Try Refresh."                                                                                                                                               | **Refresh**, then add a machine that is still available.                                                                                                                                                                                                                     |
 | **Available, but the machine list didn't refresh** | "Machine list refresh failed. Check the connected cloud accounts, then select Refresh to retry." The pool keeps working from the list it last read.                                                         | Check that the cloud accounts are still connected and valid, then **Refresh**.                                                                                                                                                                                               |
@@ -788,20 +829,20 @@ remove it so a lower scope applies.
 
 ## Troubleshooting
 
-| Symptom                                                                | Likely cause                                                                                                                                                                                                                                                                                                                                                                                            |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| "Waiting for capacity" that never clears                               | With **Queue**, SAM tries one offering per cloud account, so the work waits while that offering is sold out even if another allowed machine or region has room. Switch the policy to **Fallback chain** so it tries the others, or add machines or regions.                                                                                                                                             |
-| Work fails immediately with a capacity error                           | Exhaustion policy is **Fail**, or the pool has no allowed offering that satisfies the requirements.                                                                                                                                                                                                                                                                                                     |
-| "Capacity pool node limit (N) reached and no node can fit the request" | The user is at the pool's **Machine limit** and no running node has room. Raise the limit, lower the requirements so an existing node fits, or free a node.                                                                                                                                                                                                                                             |
-| No offering satisfies the request                                      | Requirements exceed every allowed machine — remember the host memory reserve, so a 4 GiB offering tops out at a 3072 MiB reservation. Lower the requirements or add a bigger instance type.                                                                                                                                                                                                             |
-| A new machine starts although an existing one looks free               | The existing machine's disk is at or above the deployment's disk-pressure threshold (80% by default, `TASK_RUN_NODE_DISK_PRESSURE_THRESHOLD_PERCENT`), it already runs work and its CPU is saturated (85% by default, or the project's **Node CPU Threshold**), or it hasn't reported fresh health readings. SAM won't add work to it until that clears; check the machine's page for its disk and CPU. |
-| A new machine is provisioned for every task                            | Requirements ask for an exclusive node, each request fills a machine, or **Spread** has not reached the pool's **Machine limit**.                                                                                                                                                                                                                                                                       |
-| Workspace machines are bigger or pricier than expected                 | Check the resolved requirements in the chat's infrastructure panel — a profile, skill, or project default may be raising the floor. Then open **Resources** on a finished session to see what it actually used ([Session Resource History](/docs/guides/session-resources/)).                                                                                                                           |
-| A deployment machine is bigger than expected                           | Check the service CPU and memory limits in its deployment manifest, the pool's deployment strategy, and which smaller offerings the pool allows.                                                                                                                                                                                                                                                        |
-| The pool cannot be edited                                              | The project has no pool of its own and shows the one it falls back to, read-only: follow **Edit your pool** (or **Edit the shared pool**), or connect a cloud account to the project to give it its own. Otherwise, editing a project's pool takes the project's owner or admin role (everyone who joins through an invitation is an admin), and the installation pool takes a superadmin.              |
-| The project ignores your personal pool                                 | The project has its own pool. Remove it if you want the personal pool to apply.                                                                                                                                                                                                                                                                                                                         |
-| Too many, or too few, workspaces share a machine                       | Adjust explicit CPU, memory, and disk requirements, use **Exclusive node** for isolation, or change the pool strategy and **Machine limit**. [Session Resource History](/docs/guides/session-resources/) is the evidence for what the requirements should be.                                                                                                                                           |
-| Work waits for capacity even though the policy is **Fail**             | The provider reported an account limit (server or vCPU core limit, the latter after trying smaller offerings under Fallback chain), or the pool's [Machine limit](#machine-limit) is reached. Both always wait.                                                                                                                                                                                         |
+| Symptom                                                                | Likely cause                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "Waiting for capacity" that never clears                               | With **Queue**, SAM tries one offering per cloud account, so the work waits while that offering is sold out even if another allowed machine or region has room. Switch the policy to **Fallback chain** so it tries the others, or add machines or regions.                                                                                                                                                                                 |
+| Work fails immediately with a capacity error                           | Exhaustion policy is **Fail**, or the pool has no allowed offering that satisfies the requirements.                                                                                                                                                                                                                                                                                                                                         |
+| "Capacity pool node limit (N) reached and no node can fit the request" | The user is at the pool's **Machine limit** and no running node has room. Raise the limit, lower the requirements so an existing node fits, or free a node.                                                                                                                                                                                                                                                                                 |
+| No offering satisfies the request                                      | Requirements exceed every allowed machine — remember the host memory reserve, so a 4 GiB offering tops out at a 3072 MiB reservation. Lower the requirements or add a bigger instance type.                                                                                                                                                                                                                                                 |
+| A new machine starts although an existing one looks free               | The existing machine's disk is at or above the deployment's disk-pressure threshold (80% by default, `TASK_RUN_NODE_DISK_PRESSURE_THRESHOLD_PERCENT`), it already runs work and its CPU is saturated (85% by default, or the project's **Node CPU Threshold**; never a reason on your own machine), or it hasn't reported fresh health readings. SAM won't add work to it until that clears; check the machine's page for its disk and CPU. |
+| A new machine is provisioned for every task                            | Requirements ask for an exclusive node, each request fills a machine, or **Spread** has not reached the pool's **Machine limit**.                                                                                                                                                                                                                                                                                                           |
+| Workspace machines are bigger or pricier than expected                 | Check the resolved requirements in the chat's infrastructure panel — a profile, skill, or project default may be raising the floor. Then open **Resources** on a finished session to see what it actually used ([Session Resource History](/docs/guides/session-resources/)).                                                                                                                                                               |
+| A deployment machine is bigger than expected                           | Check the service CPU and memory limits in its deployment manifest, the pool's deployment strategy, and which smaller offerings the pool allows.                                                                                                                                                                                                                                                                                            |
+| The pool cannot be edited                                              | The project has no pool of its own and shows the one it falls back to, read-only: follow **Edit your pool** (or **Edit the shared pool**), or connect a cloud account to the project to give it its own. Otherwise, editing a project's pool takes the project's owner or admin role (everyone who joins through an invitation is an admin), and the installation pool takes a superadmin.                                                  |
+| The project ignores your personal pool                                 | The project has its own pool. Remove it if you want the personal pool to apply.                                                                                                                                                                                                                                                                                                                                                             |
+| Too many, or too few, workspaces share a machine                       | Adjust explicit CPU, memory, and disk requirements, use **Exclusive node** for isolation, or change the pool strategy and **Machine limit**. [Session Resource History](/docs/guides/session-resources/) is the evidence for what the requirements should be.                                                                                                                                                                               |
+| Work waits for capacity even though the policy is **Fail**             | The provider reported an account limit (server or vCPU core limit, the latter after trying smaller offerings under Fallback chain), or the pool's [Machine limit](#machine-limit) is reached. Both always wait.                                                                                                                                                                                                                             |
 
 ## Where to look when you want the details
 

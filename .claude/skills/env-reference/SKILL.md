@@ -26,11 +26,9 @@ Uses `GH_*` prefix because GitHub Actions secret names cannot start with `GITHUB
 | Variable | `D1_MIGRATION_CHURNING_TABLE_MAX_DECREASE_PERCENT` | No (default: `50`; range: 0–100)                                                                                                                                                                                                                                                                                                                                        |
 | Variable | `D1_MIGRATION_READ_ATTEMPTS`                       | No (default: `3`; range: 1–5; verification reads only)                                                                                                                                                                                                                                                                                                                  |
 | Variable | `D1_MIGRATION_READ_RETRY_DELAY_MS`                 | No (default: `10000`; range: 0–60000)                                                                                                                                                                                                                                                                                                                                   |
-| Secret   | `CF_API_TOKEN`                                     | Yes (requires Account → SSL and Certificates → Edit for Origin CA; optional Account Analytics → Read for Admin Analytics and the Cloudflare cost snapshot)                                                                                                                                                                                                              |
+| Secret   | `CF_API_TOKEN`                                     | Yes (requires Account → Cloudflare One Connector: cloudflared → Edit for VM tunnels, the default transport; Account → SSL and Certificates → Edit for Origin CA on public-IP nodes; optional Account Analytics → Read for Admin Analytics and the Cloudflare cost snapshot)                                                                                             |
 | Secret   | `CF_ACCOUNT_ID`                                    | Yes                                                                                                                                                                                                                                                                                                                                                                     |
 | Secret   | `CF_ZONE_ID`                                       | Yes                                                                                                                                                                                                                                                                                                                                                                     |
-| Secret   | `DEVCONTAINER_CACHE_CLOUDFLARE_API_TOKEN`          | No (falls back to `CF_API_TOKEN`)                                                                                                                                                                                                                                                                                                                                       |
-| Secret   | `DEVCONTAINER_CACHE_CLOUDFLARE_ACCOUNT_ID`         | No (falls back to `CF_ACCOUNT_ID`)                                                                                                                                                                                                                                                                                                                                      |
 | Secret   | `R2_ACCESS_KEY_ID`                                 | Yes                                                                                                                                                                                                                                                                                                                                                                     |
 | Secret   | `R2_SECRET_ACCESS_KEY`                             | Yes                                                                                                                                                                                                                                                                                                                                                                     |
 | Secret   | `PULUMI_CONFIG_PASSPHRASE`                         | Yes                                                                                                                                                                                                                                                                                                                                                                     |
@@ -135,7 +133,7 @@ or set a GitHub Environment variable when the name is forwarded. See `.claude/ru
 - `WRANGLER_PORT` — Local dev port (default: 8787)
 - `BASE_DOMAIN` — Set automatically by sync scripts
 - `SAM_INSTALLATION_ID` — Pulumi-generated, non-secret exact installation identity injected by generated deployment config. Missing or malformed values disable destructive provider-side orphan reconciliation; operators do not set this manually.
-- `GITHUB_INSTALLATION_TOKEN_CACHE_TTL_SECONDS` — KV cache TTL for GitHub App installation tokens minted for workspace git access (default: `3000`)
+- `GITHUB_INSTALLATION_TOKEN_CACHE_TTL_SECONDS` — KV cache TTL for GitHub App installation tokens minted for workspace git access, and for the App's granted permissions (default: `3000`)
 - `GITHUB_INSTALLATION_TOKEN_REFRESH_MARGIN_SECONDS` — Cached GitHub App installation tokens at or inside this margin before `expiresAt` are ignored and refreshed (default: `300`; capped at `1800`, half the one-hour token lifetime)
 - `CF_CONTAINER_ENABLED` — Enables Cloudflare Container instant-session runtime in generated deployment envs (default: `true`; set `false` to force VM runtime)
 - `CF_CONTAINER_SLEEP_AFTER` — Container idle sleep duration for instant-session runtime (default: `1h`)
@@ -144,13 +142,13 @@ or set a GitHub Environment variable when the name is forwarded. See `.claude/ru
 - `CF_CONTAINER_VM_AGENT_PORT` — vm-agent standalone HTTP port inside the raw container (default: `8080`)
 - `CF_CONTAINER_PORT_READY_TIMEOUT_MS` — Max wait for vm-agent port readiness (default: `30000`)
 - `CF_CONTAINER_WAKE_TIMEOUT_MS` — Max wait for launch, snapshot restore, and request readiness (default: `120000`)
-- `CF_CONTAINER_RECOVERY_MAX_ATTEMPTS` — Max restore attempts before terminal status reconciliation (default and deployment-safety minimum: `2`)
+- `CF_CONTAINER_RECOVERY_MAX_ATTEMPTS` — Max restore attempts before a fresh agent (files not restored, save kept) or terminal status reconciliation (any other failure) (default and deployment-safety minimum: `2`)
 - `INSTANT_STALE_CALLBACK_MARGIN_MS` — Freshness margin for rejecting destructive callbacks from superseded Instant containers (default: `60000`)
 - `CF_CONTAINER_CREATE_WORKSPACE_TIMEOUT_MS` — Synchronous workspace creation and clone budget (default: `120000`)
 - `CF_CONTAINER_CLONE_FILTER` — Git partial-clone filter (default: `blob:none`; `off` disables partial clone)
-- `SESSION_SNAPSHOT_TTL_DAYS` — Retention from actual sleep; the scheduled Worker terminalizes the chat and deletes R2 state (default: `7`)
-- `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES` — Maximum combined bytes accepted for snapshot artifacts (default: `268435456`)
-- `SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES` — Per-file threshold before snapshot content is visibly skipped (default: `268435456`)
+- `SESSION_SNAPSHOT_TTL_DAYS` — Retention from actual sleep; the scheduled Worker terminalizes the chat and deletes R2 state (default: `7`). Used until an admin saves `sessionSnapshots.keepDays`
+- `SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES` — Maximum combined bytes accepted for snapshot artifacts; HOME counts compressed (default: `1073741824`). Used until an admin saves `sessionSnapshots.saveMaxMb` (default: `1024`). The uncompressed limit is the admin setting `sessionSnapshots.uncompressedMaxMb` (default: `2048`)
+- `SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES` — Per-file threshold for uncommitted repository files; for compressed HOME files it applies only when set below the total budget (default: the save size limit)
 - `SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS` — Progress-idle timeout for snapshot upload/download (default: `30000`)
 - `SESSION_SNAPSHOT_UPLOAD_URL_TTL_SECONDS` — Lifetime of direct R2 snapshot upload URLs (default: `900`)
 - `SESSION_SNAPSHOT_REQUEST_TIMEOUT_MS` — Budget for vm-agent acceptance of the final checkpoint request (default: `300000`)
@@ -201,6 +199,8 @@ Activity coalescing and binding caches are per Worker isolate. Delayed flushes c
 - `SESSION_LIFECYCLE_ERROR_MAX_LENGTH` — Maximum stored session lifecycle and agent activity failure diagnostic length (default: `2048`)
 - `SESSION_SNAPSHOT_PURGE_ENABLED` — Kill switch for expired snapshot cleanup in D1 and R2 (default: enabled)
 - `SESSION_SNAPSHOT_PURGE_BATCH_SIZE` — Maximum expired snapshot rows deleted per run (default: `250`)
+
+Admin → Settings controls object-cleanup retries through `sessionSnapshots.objectCleanupMaxRetryDelayMs` (default `86400000` milliseconds; range `600000`–`604800000`). `purgeSnapshotObjectIntents` uses `max(sleep claim lease, min(intent age, cap))`, or the cap for unreadable age, always respecting the lease floor. Keys stay queued for automatic retry.
 
 ### Deployment Storage Retention
 
@@ -259,13 +259,14 @@ Activity coalescing and binding caches are per Worker isolate. Delayed flushes c
 - `NODE_UNHEALTHY_FLEET_MIN_NODES` — Minimum managed workspace VMs before the fleet-wide guard applies (default: `3`)
 - `NODE_UNHEALTHY_PRESERVATION_TIMEOUT_MS` — Per-node deadline for attempting chat notices and sleep requests before release proceeds (default: `5000`)
 - `NODE_UNHEALTHY_RETRY_MS` — Backoff after failed provider deletion of an unhealthy node (default: `60000`)
+- Admin setting `operations.providerOrphanListMaxAttempts` — Per-account orphan inventory reads in `discoverServers`: default and safety ceiling `2`; set `1` to defer immediately to the next tick. Retries still obey the existing request and sweep deadlines. Failures persist safe account/provider/operation diagnostics; no provider bodies or credential values are stored.
 - `NODE_STOPPED_HANDOFF_SWEEP_BUDGET_MS` — Wall-clock budget for the stopped-node handoff phase; unstarted candidates remain eligible for the next sweep (default: `20000`)
 - `NODE_STOPPED_HANDOFF_REQUEST_TIMEOUT_MS` — Per-candidate provider/DNS deadline during stopped-node handoff, capped by remaining sweep time; provider failures enter cleanup backoff (default: `5000`)
 - `IDLE_CLEANUP_MAX_RESIDENCE_MS` — Maximum ProjectData idle-cleanup schedule residence before preserved/error outcomes stop re-arming and surface attention (default: `7200000`)
 - `IDLE_CLEANUP_MAX_CANDIDATES_PER_SWEEP` — Maximum idle-cleanup schedules or workspace idle checks one ProjectData alarm pass takes, and maximum reporter-scoped task candidates inspected per check (default: `5`)
 - `WORKSPACE_RESOURCE_TIMELINE_MAX_CHUNKS` — Max chunks the session resource timeline lists; older ones are disclosed as omitted (default: `1000`)
 - `WORKSPACE_RESOURCE_ROLLUP_BUCKET_MS` / `WORKSPACE_RESOURCE_ROLLUP_MAX_BUCKETS` — Per-chunk rollup bucket width computed on upload, and the bucket cap that widens it (defaults: `60000` / `60`)
-- `WORKSPACE_IDLE_TIMEOUT_MS` — Installation default for how long an active chat session's workspace can go without messages or terminal activity before ProjectData retires it, once its runtime is conclusively dead; the project Workspace Idle Timeout setting overrides it (default: `7200000`)
+- `WORKSPACE_IDLE_TIMEOUT_MS` — Installation default for how long an active chat session's workspace can go without messages before ProjectData retires it, once its runtime is conclusively dead; the project Workspace Idle Timeout setting overrides it (default: `7200000`)
 - `WORKSPACE_IDLE_BACKOFF_BASE_MS` — First retry delay after a ProjectData workspace-idle check finds an idle workspace it cannot retire yet: inconclusive task candidates, a live or unprovable runtime, a missing project identity, or a failed check (default: `600000`; `packages/project-data/src/do/workspace-idle-timeouts.ts`)
 - `WORKSPACE_IDLE_BACKOFF_MAX_MS` — Maximum workspace-idle retry delay; the delay doubles from the base and resets on new activity or when the session wakes (default: `21600000`)
 - `DIAGNOSIS_COMPLETED_STEP_MIN_DELAY_MS` — Minimum re-arm delay for completed diagnosis steps (default: `1000`)
@@ -444,8 +445,8 @@ per-slice and per-run admission budgets, and the verified R2 manifest writes.
 - `PROJECT_EVENT_DELIVERY_ATTEMPT_MAX_PER_BATCH` — Maximum recorded delivery attempts for one event delivery batch (default: `10`)
 - `PROJECT_EVENT_SCHEDULE_MAX_SCHEDULES` — Maximum active schedules per project (default: `128`)
 - `PROJECT_EVENT_SCHEDULE_MAX_WATCHES` — Maximum active or paused standing watches per project (default: `64`)
-- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES` — Maximum retained schedule records of all states per project; cancelling does not free retained capacity (default: `4096`)
-- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES` — Maximum retained watch records of all states per project; revoking does not free retained capacity (default: `256`)
+- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_SCHEDULES` — Maximum schedules created per project in the last 24 hours, in any state; cancelling does not free a place, older records do not count (default: `4096`)
+- `PROJECT_EVENT_SCHEDULE_MAX_RETAINED_WATCHES` — Maximum standing watches created per project in the last 24 hours, in any state; revoking does not free a place, older records do not count (default: `256`)
 - `PROJECT_EVENT_SCHEDULE_PROMPT_MAX_BYTES` — Maximum scheduled action prompt size in UTF-8 bytes; task submission also enforces MAX_TASK_MESSAGE_LENGTH (default: `32768`)
 - `PROJECT_EVENT_SCHEDULE_MAX_HORIZON_MS` — Maximum future scheduling horizon (30 days) (default: `2592000000`)
 - `PROJECT_EVENT_SCHEDULE_LATE_GRACE_MS` — Maximum late admission grace after due time (default: `86400000`)
@@ -524,10 +525,7 @@ by the read-only cron-liveness check.
 
 ### Devcontainer Cache
 
-- `DEVCONTAINER_CACHE_ENABLED` — Enables opportunistic devcontainer image caching
-- `DEVCONTAINER_CACHE_REGISTRY_HOST` — Managed registry host (default: `registry.cloudflare.com`)
-- `DEVCONTAINER_CACHE_REPOSITORY_PREFIX` — Prefix for generated cache repository names (default: empty, shipped: `sam-`; changing it orphans existing cache images)
-- `DEVCONTAINER_CACHE_CREDENTIAL_EXPIRATION_MINUTES` — TTL for short-lived registry credentials minted by the API
+- `DEVCONTAINER_CACHE_ENABLED` — `true` keeps built devcontainer images in the installation's R2 bucket so a fresh node can reuse them (code default: off; shipped: `true`; self-host sets `false`). The admin setting `devcontainerCache.enabled` wins over it. Size and link lifetime are admin settings: `devcontainerCache.maxArchiveMb`, `devcontainerCache.urlMinutes`. VM-agent tunables: `DEVCONTAINER_CACHE_DIR`, `DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT`, `DEVCONTAINER_CACHE_PUSH_TIMEOUT`, `DEVCONTAINER_CACHE_MIN_FREE_BYTES` (`packages/vm-agent/.env.example`)
 
 ### Google OAuth and GCP
 
@@ -661,7 +659,7 @@ by the read-only cron-liveness check.
 - `TASK_RUNNER_WORKSPACE_DISPATCH_TIMEOUT_MS` — Max wait for VM-agent workspace dispatch acknowledgement (default: 600000)
 - `TASK_RUNNER_WORKSPACE_DISPATCH_BASE_DELAY_MS` — Base delay for workspace dispatch retry backoff (default: 30000)
 - `TASK_RUNNER_WORKSPACE_DISPATCH_MAX_DELAY_MS` — Maximum delay for workspace dispatch retry backoff (default: 120000)
-- `TASK_RUNNER_WORKSPACE_READY_TIMEOUT_MS` — Max time from a workspace's build start (the VM agent taking the node's build slot) to its ready callback (default: 1800000). Time queued for the slot is governed by the `operations.workspaceBuildQueueTimeoutMinutes` admin setting
+- `TASK_RUNNER_WORKSPACE_READY_TIMEOUT_MS` — Max time from a workspace's build start (the VM agent taking the node's build slot, or starting a lightweight setup, which skips it) to its ready callback (default: 1800000). Time queued for the slot is governed by the `operations.workspaceBuildQueueTimeoutMinutes` admin setting
 - `TASK_RUNNER_WORKSPACE_READY_POLL_INTERVAL_MS` — D1 poll interval during the TaskRunner workspace-ready step (default: 30000)
 - `TASK_RUNNER_PROVISION_POLL_INTERVAL_MS` — TaskRunner provision status poll interval (default: 10000)
 - `TASK_RUNNER_PROVISION_TIMEOUT_MS` — Max time for TaskRunner node provisioning before permanent failure (default: 900000)
@@ -728,7 +726,7 @@ Transfer is counted before Git buffers a body. Expanded bytes include delta inst
 - `LIBRARY_LIST_DEFAULT_PAGE_SIZE` — Default file-list page size (default: 50)
 - `LIBRARY_LIST_MAX_PAGE_SIZE` — Maximum file-list page size (default: 200)
 - `LIBRARY_TAG_QUERY_BATCH_SIZE` — File IDs per tag metadata lookup query (default: 80, capped below D1 bind-variable limits)
-- `LIBRARY_PROJECT_DELETE_CLEANUP_BATCH_SIZE` — Maximum project-owned R2 library objects listed and deleted per page after project deletion (default: `1000`, capped at R2's page maximum)
+- `LIBRARY_PROJECT_DELETE_CLEANUP_BATCH_SIZE` — Maximum project-owned library and chat-attachment objects listed and deleted per R2 page after project deletion (default: `1000`, capped at R2's page maximum)
 - Other library upload, directory, search, preview, and encryption settings are listed in `apps/api/.env.example`.
 
 ### Codex OAuth Refresh Proxy (`CodexRefreshLock` DO + `/api/auth/codex-refresh`)
@@ -795,7 +793,7 @@ configurable.
 
 - `DEPLOY_PUBLISH_HEARTBEAT_INTERVAL` — VM publish-job heartbeat interval (default `1m`), independent of slow Docker build/save/upload progress. Each callback is bounded by `HTTP_CALLBACK_TIMEOUT`; API stall recovery starts only after a heartbeat has been recorded. Keep the API stall setting above interval plus callback/network grace. The API default deadline is `30m`, above the VM `DEPLOY_BUILD_PUBLISH_TIMEOUT` default `20m`; operators increasing the VM timeout must also raise the API deadline.
 
-- `WORKSPACE_BUILD_QUEUE_DEPTH` — Concurrent devcontainer build slots per workspace VM (default: `1`, supported range: `1` through `16`). Generated cloud-init passes this from the Worker env to newly provisioned VM Agent systemd services. Invalid values do not enable additional build slots and fall back to the default one-slot behavior.
+- `WORKSPACE_BUILD_QUEUE_DEPTH` — Concurrent devcontainer build slots per workspace VM (default: `1`, supported range: `1` through `16`). Only full-profile setups take a slot; lightweight setups skip it, and standalone agents never take it. Generated cloud-init passes this from the Worker env to newly provisioned VM Agent systemd services. Invalid values do not enable additional build slots and fall back to the default one-slot behavior.
 
 ### Physical Workspace Deletion and Image-transfer Scratch
 
@@ -820,6 +818,7 @@ Scratch variables are read by the VM agent process; malformed values disable its
 - `GIT_TOKEN_RETRY_DELAY` — initial exponential retry delay (default: `500ms`), capped by the total budget. Transport failures, interrupted bodies, HTTP 408/429/5xx retry; other 4xx and invalid responses fail immediately. Telemetry reports category/status/attempt counts without remote bodies or credential-bearing URLs.
 - `GIT_CREDENTIAL_TIMEOUT` — Go duration for credential-helper callbacks to the local VM agent, such as `30s` or `1750ms` (default: `30s`). Validation requires `GIT_TOKEN_ATTEMPT_TIMEOUT <= GIT_TOKEN_TIMEOUT < GIT_CREDENTIAL_TIMEOUT`, the attempt budget no greater than the shared 10s header deadline, and `GIT_TOKEN_RETRY_DELAY < GIT_TOKEN_TIMEOUT`. Inverted configurations fail startup with the relevant variable names; lower overrides must adjust all dependent budgets. Existing devcontainer helpers retain their rendered deadline until reinstalled/recreated; verify the installed script during rollout, not just the agent version.
 - `GIT_EXEC_TIMEOUT` — Timeout for git commands via docker exec (default: 30s)
+- `GH_CLI_INSTALL_TIMEOUT` — Go duration SAM waits for one background GitHub CLI install in a workspace container before recording it as failed; setup does not wait for the install. The install inside the container is stopped at the same deadline when the image has a usable `timeout` (`internal/bootstrap/github_cli.go`). Nonpositive or unparseable values use the default (default: `5m`; `internal/server/github_cli_install.go`)
 - `GIT_WORKTREE_TIMEOUT` — Timeout for git worktree create/remove (default: 30s)
 - `WORKTREE_CACHE_TTL` — Cache duration for parsed `git worktree list` results (default: 5s)
 - `MAX_WORKTREES_PER_WORKSPACE` — Max worktrees allowed per workspace (default: 5)
@@ -834,6 +833,11 @@ Generated deployments validate and pass these values through cloud-init to newly
 - `SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT` — Timeout for each best-effort progress callback to the control plane (default: `5s`)
 - `SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT` — Wait for response headers after a snapshot artifact upload body; progress is reported while waiting (default: `2m`)
 
+These additional settings apply directly to the VM-agent process (VM or standalone/Instant). They use the same code defaults in both runtimes and are not Worker bindings or forwarded launch settings:
+
+- `SESSION_SNAPSHOT_HOME_RETRY_TIMEOUT` — Extra required-HOME consistency retry window after the first changed file or incomplete required JSONL record (default: `2m`). The original operation deadline still wins; every failed attempt is discarded before re-inventorying (`session_snapshot_home_consistency.go:captureConsistentHome`)
+- `SESSION_SNAPSHOT_HOME_RETRY_INTERVAL` — Quiet wait between required-HOME consistency attempts (default: `250ms`). Optional files and repository bundles are not repeated
+
 ### Workspace Callback Token Renewal
 
 The agent renews each workspace callback token after a successful node heartbeat once the token is past the refresh ratio (`internal/server/workspace_callback_token_renewal.go`). These use their defaults unless set in the agent service environment.
@@ -846,6 +850,18 @@ The agent renews each workspace callback token after a successful node heartbeat
 - `MCP_TOKEN_ROTATION_MAX_ATTEMPTS` — Attempts per SAM MCP token on transient failures (default: `3`, capped at `10`)
 - `MCP_TOKEN_ROTATION_RETRY_DELAY` — First backoff between exchange attempts, doubling per attempt (default: `1s`)
 - `MCP_TOKEN_ROTATION_BUDGET` — Total time the exchange pass may delay provisioning (default: `1m`)
+- `MCP_TOKEN_RENEWAL_TIMEOUT` — Timeout for one SAM MCP token renewal request, made after a successful heartbeat (default: `10s`)
+- `MCP_TOKEN_RENEWAL_RETRY_DELAY` — First delay before retrying a failed renewal; doubles per failure (default: `1m`)
+- `MCP_TOKEN_RENEWAL_MAX_RETRY_DELAY` — Longest delay between renewal checks or retries (default: `1h`)
+- `MCP_TOKEN_RENEWAL_SETTLING_WINDOW` — How long after the last harness background work or agent output a session still counts as busy, so a renewal restart waits; agents on a local SAM tools address (rented VMs, own Linux machines and Macs) are never restarted for renewal (default: `5m`)
+- `SAM_TOOLS_PROXY_ENABLED` — Give devcontainer agents (rented VMs) a local SAM tools address with no token; the VM agent adds the chat's token and forwards. `false` restores the direct configuration. On own Linux machines and Macs the machine service opens the listener and these settings do not apply (default: `true`)
+- `SAM_AI_PROXY_LOCAL_ENABLED` — Give devcontainer agents that use SAM as their AI provider, or an own key at a custom address, the same local address and a stand-in key, and Codex subscriptions a local sign-in renewal address; the VM agent adds the workspace's credential. `false` restores the direct configuration and records each such start. Temporary; separate from `SAM_TOOLS_PROXY_ENABLED`, but the other `SAM_TOOLS_PROXY_*` settings apply to both (default: `true`)
+- `SAM_TOOLS_FILTER_CHECK_INTERVAL` — Own Macs: how often the machine service (`vm-agent machine run`) checks the packet filter rules that keep each chat's SAM tools port to its workspace, closes every listener while they are not in force, and retries ports and listeners it lacks; a Go duration (default: `15s`). The service definition SAM installs sets none, and an update rewrites it
+- `SAM_TOOLS_PROXY_RESPONSE_HEADER_TIMEOUT` — How long the SAM tools proxy waits for the control plane's response headers; streamed bodies are not limited (default: `10m`)
+- `SAM_TOOLS_PROXY_READ_HEADER_TIMEOUT` — How long the SAM tools proxy waits for an agent's request headers (default: `30s`)
+- `SAM_TOOLS_PROXY_MAX_IDLE_CONNS_PER_HOST` — Idle connections the SAM tools proxy keeps open to the control plane (default: `16`)
+- `SAM_TOOLS_PROXY_INSPECT_TIMEOUT` — How long one try at finding the devcontainer's network namespace and confirming it may take; a failed try is repeated once (default: `15s`)
+- `SAM_TOOLS_PROXY_IDLE_TIMEOUT` — How long the SAM tools proxy keeps an agent's idle keep-alive connection open; requests in flight are not limited (default: `2m`)
 - `MSG_AUTH_RENEWAL_WAIT` — How long chat-message delivery may stay paused on a rejected (401) workspace token before the pause is reported as an error (default: `15m`). Held messages are kept either way.
 
 ### File Operations
@@ -892,8 +908,30 @@ Generated deployments validate and pass these values through cloud-init to newly
 
 ### ACP (Agent Communication Protocol)
 
+Credential lookup uses the shared `callbackretry` helper, with an outer deadline
+that also cancels an in-flight request. These are VM-agent service bootstrap
+settings (read once by `config.Load`, not API Worker vars); existing nodes keep
+their boot configuration until replacement. Both devcontainer and standalone
+hosts receive them through `server_constructor.go`.
+
+- `AGENT_CREDENTIAL_RETRY_TIMEOUT` — Whole credential lookup deadline (default: `30s`)
+- `AGENT_CREDENTIAL_REQUEST_TIMEOUT` — Timeout per credential request (default: `5s`)
+- `AGENT_CREDENTIAL_RETRY_INITIAL_DELAY` — First backoff (default: `1s`)
+- `AGENT_CREDENTIAL_RETRY_MAX_DELAY` — Exponential backoff cap before jitter (default: `5s`)
+- `AGENT_CREDENTIAL_RETRY_MAX_ATTEMPTS` — Total attempts, including the first (default: `6`)
+
+The helper adds 0–50% jitter. Default delays before attempts 2–6 are 1–1.5,
+2–3, 4–6, 5–7.5 and 5–7.5 seconds, clipped by the 30-second total deadline.
+Only transport/timeouts, no response and HTTP 5xx retry. Missing credentials,
+401/403/404/410, other non-200 responses and a well-formed incomplete credential
+response stop immediately. Exhaustion retains the saved agent session.
+
 - `CODEX_RUNTIME_INSTALL_KILL_GRACE` — Additional grace after the container install deadline before forced termination (default: 5s; nonpositive values use the default).
 - `CODEX_RUNTIME_INSTALL_TIMEOUT` — VM-agent host setting bounding opted-in pinned Codex download/install (default: 5m; nonpositive values use the default). Enforced inside the devcontainer as well as on the host. Instant uses a preinstalled image and never installs as the runtime user.
+- `AGENT_COPY_DIR` — Folder on a rented VM that keeps a copy of Claude Code and Codex (including SAM's Codex runtime) for the VM's next workspace containers (default: `/var/lib/vm-agent/agent-copies`). Cloud-init sets none of the `AGENT_COPY_*` values.
+- `AGENT_COPY_PREPARE_TIMEOUT` — Max time to prepare such a copy in the background (default: 10m; must be positive)
+- `AGENT_COPY_INSTALL_TIMEOUT` — Max time to copy an agent into a container before the network install runs instead (default: 2m; must be positive)
+- `AGENT_COPY_MIN_FREE_BYTES` — Free disk space needed before preparing a copy (default: 5368709120, 5 GiB)
 
 - `ACP_MESSAGE_BUFFER_SIZE` — Max buffered messages per SessionHost for late-join replay (default: 5000)
 - `ACP_VIEWER_SEND_BUFFER` — Per-viewer send channel buffer size (default: 256)
@@ -1004,17 +1042,19 @@ Connector protocol overrides (optional GitHub environment variables are forwarde
 
 The `exec_with_secrets` job supervisor reads these VM-agent process environment overrides (not Worker bindings):
 
-| Variable                         | Default   | Purpose                                                            |
-| -------------------------------- | --------- | ------------------------------------------------------------------ |
-| `SECRET_EXEC_TIMEOUT_MS`         | `600000`  | Default command deadline                                           |
-| `SECRET_EXEC_MAX_TIMEOUT_MS`     | `3600000` | Maximum caller deadline                                            |
-| `SECRET_EXEC_OUTPUT_BYTES`       | `65536`   | Returned/persisted bytes per output stream                         |
-| `SECRET_EXEC_MAX_ACTIVE`         | `8`       | Concurrent secret execution jobs per VM-agent process              |
-| `SECRET_EXEC_BODY_BYTES`         | `1048576` | Private start request body limit                                   |
-| `SECRET_EXEC_TRANSPORT_GRACE_MS` | `2000`    | Additional host transport cleanup grace after in-container cleanup |
-| `SECRET_EXEC_GRACE_MS`           | `1000`    | TERM-to-KILL grace for the in-container process group              |
+| Variable                               | Default   | Purpose                                                            |
+| -------------------------------------- | --------- | ------------------------------------------------------------------ |
+| `SECRET_EXEC_TIMEOUT_MS`               | `600000`  | Default command deadline                                           |
+| `SECRET_EXEC_MAX_TIMEOUT_MS`           | `3600000` | Maximum caller deadline                                            |
+| `SECRET_EXEC_OUTPUT_BYTES`             | `65536`   | Returned/persisted bytes per output stream                         |
+| `SECRET_EXEC_MAX_ACTIVE`               | `8`       | Concurrent secret execution jobs per VM-agent process              |
+| `SECRET_EXEC_MAX_ACTIVE_PER_WORKSPACE` | `6`       | How many of those jobs one workspace may hold                      |
+| `SECRET_EXEC_MAX_WAIT_MS`              | `8000`    | Longest a start or status call waits (`waitMs`) for a job to end   |
+| `SECRET_EXEC_BODY_BYTES`               | `1048576` | Private start request body limit                                   |
+| `SECRET_EXEC_TRANSPORT_GRACE_MS`       | `2000`    | Additional host transport cleanup grace after in-container cleanup |
+| `SECRET_EXEC_GRACE_MS`                 | `1000`    | TERM-to-KILL grace for the in-container process group              |
 
-Positive integer values override defaults. These are local VM-agent service/container configuration; generated cloud-init does not forward additional Worker variables for them. Existing `WORKSPACE_TOOL_TIMEOUT_MS` bounds start/status/cancel transport calls, not the accepted job lifetime. Project/profile/skill managed `isSecret` env values are placeholders in fresh ordinary delivery. Harness credentials and runtime secret files retain existing paths.
+Positive integer values override defaults. These are local VM-agent service/container configuration; generated cloud-init does not forward additional Worker variables for them. Existing `WORKSPACE_TOOL_TIMEOUT_MS` bounds start/status/cancel transport calls, not the accepted job lifetime; half of it also caps `waitMs`. Project/profile/skill managed `isSecret` env values are placeholders in fresh ordinary delivery. Harness credentials and runtime secret files retain existing paths.
 
 ## Durable GitHub trigger recovery
 
@@ -1043,3 +1083,17 @@ Archived chat Fork context: `ARCHIVED_FORK_HISTORY_MAX_CHARS` bounds retained hu
 ### External workload identity
 
 - `operations.workloadIdentityTokenTtlSeconds` — runtime Admin Settings → Operations control (not an environment variable) for exec_with_secrets OIDC lifetime; default `300`, allowed integer range `1`–`600`. Invalid values reject issuance. No additional keys; uses the installation RSA key under the distinct `/oidc` issuer.
+
+### Workspace connection tokens
+
+Browser chat, boot logs, files and Git use `POST /api/workspace-connection/token`
+(`apps/api/src/routes/workspace-connection.ts`). Human terminal routes are removed.
+
+| Variable                                | Default            | Description                                                                     |
+| --------------------------------------- | ------------------ | ------------------------------------------------------------------------------- |
+| `WORKSPACE_CONNECTION_TOKEN_EXPIRY_MS`  | `3600000` (1 hour) | Workspace connection JWT lifetime, capped by the signing session's hard expiry. |
+| `RATE_LIMIT_WORKSPACE_CONNECTION_TOKEN` | `60`               | Token requests per authenticated user per hour.                                 |
+
+These replace `TERMINAL_TOKEN_EXPIRY_MS` and `RATE_LIMIT_TERMINAL_TOKEN`; update any custom
+configuration using the old names. The JWT audience remains `workspace-terminal` for older
+running VM agents (`apps/api/src/services/jwt-keys.ts`).

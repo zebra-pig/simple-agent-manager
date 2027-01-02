@@ -28,8 +28,9 @@ SAM owns child task state and can durably wake a parent session after selected c
    - Discrete steps that can be executed as independent subtasks
    - Dependencies between steps (what must finish before what can start)
    - Success criteria for the overall workflow
+   - For feature work spanning subtasks, apply `.claude/rules/05-preflight.md` to the combined design before splitting it. Preserve shared invariants, model references and who tests each handoff in workflow state and the affected dispatches.
 
-2. **Create a workflow state file** at `.workflow-state.md` (local-only, snapshot-visible; never commit) to survive context compaction:
+2. **Create a workflow state file** at `.workflow-state.md` (untracked, unignored; never commit) to survive context compaction. Sleep saves it subject to save limits and successful capture/restore. `.tmp/` does not survive sleep; put needed scripts in `~/keep`, without credentials:
 
    ```markdown
    # Workflow State
@@ -161,7 +162,7 @@ When all subtasks are complete (or all remaining ones have permanently failed):
 1. **Summarize the results:**
    - Which subtasks succeeded and what they produced
    - Which subtasks failed and why
-   - Any follow-up work needed
+   - Evidence for shared invariants across the integrated changes and any follow-up work needed
 
 2. **Call `update_task_status`** with the final summary
 

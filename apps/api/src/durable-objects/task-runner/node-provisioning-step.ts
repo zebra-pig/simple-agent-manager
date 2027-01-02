@@ -15,10 +15,7 @@ import {
   CAPACITY_PLACEMENT_SNAPSHOT_SQL_ASSIGNMENTS,
   capacityPlacementSnapshotSqlValues,
 } from '../../services/capacity-placement-snapshot';
-import {
-  capacityPoolNoCandidatesError,
-  hasNoCapacityPoolCandidates,
-} from '../../services/placement-resolver';
+import { capacityPoolNoCandidatesError } from '../../services/placement-resolver';
 import {
   assertVmProvisioningLease,
   markVmProvisioningLeaseInflightNode,
@@ -61,7 +58,7 @@ import {
   logTierSkipped,
   markTierSkipped,
 } from './node-provisioning-tier';
-import { adoptReusableNodeSelection } from './node-selection-shared';
+import { adoptReusableNodeSelection, getTaskReservation } from './node-selection-shared';
 import { persistPlacementDiagnostics } from './placement-diagnostics';
 import {
   assertTaskExecutionAuthority,
@@ -75,6 +72,11 @@ export async function handleNodeProvisioning(
   rc: TaskRunnerContext
 ): Promise<void> {
   await assertTaskExecutionAuthority(rc.env, state);
+  if (getTaskReservation(state).requiredOs === 'macos') {
+    throw Object.assign(new Error('This chat requires macOS. A cloud VM runs Linux.'), {
+      permanent: true,
+    });
+  }
   await rc.updateD1ExecutionStep(state.taskId, 'node_provisioning');
   if (state.bootRecovery) {
     await recoverNodeBoot(state, rc, state.bootRecovery.reason);
@@ -82,10 +84,7 @@ export async function handleNodeProvisioning(
   }
   const requestedSizeBeforeProvisioning: VMSize = state.config.vmSize;
 
-  if (
-    state.config.capacityPoolSelection &&
-    hasNoCapacityPoolCandidates(state.config.capacityPoolSelection)
-  ) {
+  if (state.config.capacityPoolSelection?.candidates.length === 0) {
     throw capacityPoolNoCandidatesError(state.config.capacityPoolSelection);
   }
 

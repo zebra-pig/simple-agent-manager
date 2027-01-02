@@ -27,9 +27,15 @@ interface InboxRow {
 /** Called only after signature verification. A successful ACK means intake is durable. */
 export async function persistGitHubTriggerIntake(
   env: Env,
-  input: HandleGitHubEventInput
+  input: HandleGitHubEventInput,
+  configuration?: { configured: boolean }
 ): Promise<boolean> {
-  if (!SUPPORTED_EVENTS.has(input.eventType) || !(await areGitHubTriggersConfigured(env)))
+  // The webhook route has just verified the resolved secret. Reuse that decision,
+  // including the explicit feature-off switch, instead of re-reading secrets here.
+  if (
+    !SUPPORTED_EVENTS.has(input.eventType) ||
+    !(configuration?.configured ?? (await areGitHubTriggersConfigured(env)))
+  )
     return false;
   const config = githubTriggerRecoveryConfig(env);
   const json = JSON.stringify(input.payload);
@@ -207,9 +213,12 @@ export async function runGitHubTriggerRecovery(
   )
     .bind(now, now, config.batchSize)
     .all<{ id: string }>();
+  // The unary `+` keeps SQLite off the `state` index. Almost every row is 'completed', so
+  // production read the whole table (73,500 rows, ~490 ms) on every run to delete nothing. Through
+  // the expiry index the sweep reads only expired rows, already in order.
   const purged = await env.DATABASE.prepare(
     `DELETE FROM github_trigger_inbox WHERE id IN (SELECT id FROM github_trigger_inbox
-      WHERE expires_at <= ? AND state IN ('completed', 'exhausted') ORDER BY expires_at LIMIT ?)`
+      WHERE expires_at <= ? AND +state IN ('completed', 'exhausted') ORDER BY expires_at LIMIT ?)`
   )
     .bind(now, config.batchSize)
     .run();

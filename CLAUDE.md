@@ -20,14 +20,14 @@ Keep startup context small and load detail only when the current task needs it. 
 
 Route common questions to the smallest durable source first:
 
-| Need                                               | Load first                                                                   | Avoid                                    |
-| -------------------------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------- |
-| Recent implementation history                      | `/changelog` skill, then `git log --oneline -20`                             | Long history blocks in root instructions |
-| API routes or HTTP contracts                       | `api-reference` skill, then exact files under `apps/api/`                    | Reading the whole API tree               |
-| Environment variables or secrets                   | `env-reference` skill and `apps/api/.env.example`                            | Scanning deploy docs first               |
+| Need                                               | Load first                                                                    | Avoid                                    |
+| -------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------- |
+| Recent implementation history                      | `/changelog` skill, then `git log --oneline -20`                              | Long history blocks in root instructions |
+| API routes or HTTP contracts                       | `api-reference` skill, then exact files under `apps/api/`                     | Reading the whole API tree               |
+| Environment variables or secrets                   | `env-reference` skill and `apps/api/.env.example`                             | Scanning deploy docs first               |
 | UI behavior or layout                              | Nearest `apps/web/AGENTS.md` / `packages/ui/AGENTS.md` and the rules it lists | Loading API/DO incident rules            |
-| Durable Object, D1, KV, R2, or Cloudflare behavior | `apps/api/AGENTS.md`, the rules it lists, and `cloudflare-specialist`       | Generic root troubleshooting             |
-| Active work state                                  | Current task file, `.do-state.md`, and PR body                               | Reconstructing from full chat history    |
+| Durable Object, D1, KV, R2, or Cloudflare behavior | `apps/api/AGENTS.md`, the rules it lists, and `cloudflare-specialist`         | Generic root troubleshooting             |
+| Active work state                                  | Current task file, `.do-state.md`, and PR body                                | Reconstructing from full chat history    |
 
 A serverless monorepo platform for ephemeral AI coding agent environments on Cloudflare Workers + Hetzner Cloud VMs.
 
@@ -54,13 +54,12 @@ packages/
 ├── ai-proxy/     # AI proxy billing auth, gateway logs and costs, token budgets
 ├── agent-email/  # Agent email: inbound delivery, replies, setup and recovery
 ├── repo-hosting/ # GitHub App and OAuth, GitLab, repository browsing
-├── terminal/     # Shared terminal component
 ├── cloud-init/   # Cloud-init template generator
 ├── cron/         # Cron parsing for triggers
 ├── acp-client/   # Shared ACP React components (MessageBubble, MessageActions, AudioPlayer)
 ├── eslint-plugin-sam/ # Unpublished repository-specific ESLint boundary rules
 ├── ui/           # Design system tokens and shared UI components
-└── vm-agent/     # Go VM agent (PTY, WebSocket, ACP, MCP tool endpoints)
+└── vm-agent/     # Go VM agent (WebSocket, ACP, MCP tool endpoints)
 tasks/            # Task tracking (backlog -> active -> archive)
 specs/            # Feature specifications
 ```
@@ -96,10 +95,10 @@ The API worker resolves these packages through their built `dist/`. After editin
 
 This monorepo has TWO separate web surfaces. Do NOT confuse them:
 
-| Surface                 | Directory   | Domain                         | Stack             | What it is                                            |
-| ----------------------- | ----------- | ------------------------------ | ----------------- | ----------------------------------------------------- |
-| **Marketing website**   | `apps/www/` | `simple-agent-manager.org`     | Astro + Starlight | Public website, landing pages, blog, docs             |
-| **App (control plane)** | `apps/web/` | `app.simple-agent-manager.org` | React + Vite      | Authenticated app UI (dashboard, projects, settings)  |
+| Surface                 | Directory   | Domain                         | Stack             | What it is                                           |
+| ----------------------- | ----------- | ------------------------------ | ----------------- | ---------------------------------------------------- |
+| **Marketing website**   | `apps/www/` | `simple-agent-manager.org`     | Astro + Starlight | Public website, landing pages, blog, docs            |
+| **App (control plane)** | `apps/web/` | `app.simple-agent-manager.org` | React + Vite      | Authenticated app UI (dashboard, projects, settings) |
 
 When the user mentions **website, marketing, landing page, blog, docs site, or public pages** → look in `apps/www/`.
 When the user mentions **app, dashboard, projects, settings, or UI** → look in `apps/web/`.
@@ -131,7 +130,7 @@ Merging to `main` does not deploy production. The **Create Release** workflow (`
 
 ### Staging Deployment is a Merge Gate
 
-Staging deployment is manual: reserve and deploy your branch through the installation's service (`scripts/deploy/staging-service.mjs`). Agents executing the `/do` workflow MUST deploy to staging and verify the live app before merging. A failed staging deploy blocks merge just like a failed test. Never deploy while another branch holds the installation or has its turn. If the deploy fails due to missing secrets or configuration (not code), **alert the user immediately** — do not skip verification. See `.claude/rules/13-staging-verification.md`.
+Staging deployment is manual: reserve and deploy your branch through the installation's service (`scripts/deploy/staging-service.mjs`). Unless Secret Scan selects CI proof under rule 13, `/do` must deploy and verify the live app before merge. A failed staging deploy blocks merge just like a failed test. Never deploy while another branch holds the installation or has its turn. If the deploy fails due to missing secrets or configuration (not code), **alert the user immediately** — do not skip verification. See `.claude/rules/13-staging-verification.md`.
 
 ### HARD GATE: Features Must Work End-to-End on Staging (NEVER SHIP BROKEN FEATURES)
 
@@ -158,7 +157,7 @@ Production data loss is catastrophic and irreversible. Multiple deterministic ga
 ## Key Concepts
 
 - **Workspace**: AI coding environment (VM + devcontainer + Claude Code)
-- **Node**: VM host that runs multiple workspaces
+- **Node**: rented VM or own machine for chats
 - **Provider**: Cloud infrastructure abstraction for supported compute providers (Hetzner, Scaleway, Vultr, Infomaniak, DigitalOcean, UpCloud, and GCP)
 - **Project**: Primary organizational unit linking a GitHub repo to workspaces, chat sessions, tasks, and activity
 - **ProjectData DO**: Per-project Durable Object with embedded SQLite for chat sessions, messages, activity events, ACP sessions (spec 027), and canonical `project_event_*` event-subscription storage. Accessed via `env.PROJECT_DATA.idFromName(projectId)`
@@ -191,8 +190,6 @@ GitHub Actions secret names cannot start with `GITHUB_*`, so GitHub App secrets 
 | GitHub Environment    | `GH_`     | `GH_CLIENT_ID`     |
 | Worker runtime / .env | `GITHUB_` | `GITHUB_CLIENT_ID` |
 
-Full env var reference: use the `env-reference` skill or see `apps/api/.env.example`.
-
 ## Wrangler Binding Rule (CRITICAL)
 
 Environment-specific `[env.*]` sections are NOT checked into the repository. They are generated at deploy time by `scripts/deploy/sync-wrangler-config.ts` from Pulumi outputs + the top-level config. When adding ANY new binding to `wrangler.toml`, add it to the **top-level section only**. The sync script copies static bindings (Durable Objects, AI), resolves Durable Object migrations against the target Worker's deployed migration tag, and generates dynamic bindings (D1, KV, R2, worker name, routes, tail_consumers) automatically. The CI quality check (`pnpm quality:wrangler-bindings`) verifies that no env sections are committed and that required binding types are present at the top level. See `.claude/rules/07-env-and-urls.md` for details.
@@ -212,9 +209,11 @@ Environment-specific `[env.*]` sections are NOT checked into the repository. The
 - **Push early and often** — environments are ephemeral. Unpushed work can be lost at any time.
 - **Pull and rebase frequently** — before starting work and before pushing, run `git fetch origin && git rebase origin/main` to stay current and avoid conflicts.
 - After pushing, check CI and fix any failures before moving on.
+- **`gh` in SAM**: no shell token. Run each `gh` via `exec_with_secrets` + `github: { access: "read" }` (`"write"` + `idempotencyKey` to change), `cwd` = worktree, even if your schema omits `github`. Not Git's token.
 
 ## Development Guidelines
 
+- **Shell commands: clean, clear, simple** — one purpose each, literal paths, no long chains, expansion tricks or nested quoting. Real logic goes in a script file in `.tmp/`. Claude Code asks Raphaël about commands it cannot read, which stops the work. If Raphaël refuses one, ask; never reword it.
 - **Fix all build/lint errors** before pushing — even pre-existing ones
 - **No dead code** — if code is no longer referenced, remove it in the same change
 - **Capability tests required** — every multi-component feature needs at least one test that exercises the complete happy path across system boundaries. Component tests alone are not sufficient. See `.claude/rules/10-e2e-verification.md`.
@@ -223,9 +222,9 @@ Environment-specific `[env.*]` sections are NOT checked into the repository. The
 - **Diagrams in markdown** — use Mermaid (`\`\`\`mermaid`) for all diagrams in `.md` files. The markdown renderer supports Mermaid natively.
 - **Subagents** live in `.claude/agents/`; Codex skills in `.agents/skills/`
 - **Playwright screenshots** go in `.codex/tmp/playwright-screenshots/` (gitignored)
-- **Scratch files go in `.tmp/`** (gitignored, see `.tmp/README.md`): dumps, logs, notes, fixtures; never the repo root or package directories. Screenshots and recordings never go in git: upload them to the SAM Library and link them (rule 17; `pnpm quality:large-binaries` enforces it).
+- **Scratch files go in `.tmp/`** (Git-ignored; does not survive sleep). Keep scripts and notes needed after a wake in `~/keep`, without credentials. Screenshots and recordings go in the SAM Library, never Git (rule 17; `pnpm quality:large-binaries`).
 - **No strategy docs in this repo** — this is a public repository; business/marketing/competitive strategy documents are intentionally kept out of it. Do not create a `strategy/` directory.
-- **Playwright visual audit required for UI changes** — any PR touching `apps/web/`, `packages/ui/`, or `packages/terminal/` must run Playwright visual tests with diverse mock data on mobile (375px) and desktop (1280px) viewports. See `.claude/rules/17-ui-visual-testing.md`.
+- **Playwright visual audit required for UI changes** — any PR touching `apps/web/`, `packages/ui/`, must run Playwright visual tests with diverse mock data on mobile (375px) and desktop (1280px) viewports. See `.claude/rules/17-ui-visual-testing.md`.
 - **No duplicate UI controls** — before adding any new settings control or form field, search for existing controls managing the same API field. Consolidate into one canonical location. See `.claude/rules/24-no-duplicate-ui-controls.md`.
 - **Stale-while-revalidate UI** — context provider values must be memoized (ESLint-enforced), loading spinners may only gate rendering when there is no data yet, refetches must never unmount visible content, and new fetch surfaces in `apps/web/` use TanStack Query. See `.claude/rules/48-stale-while-revalidate-ui.md`.
 
@@ -235,7 +234,7 @@ Agents support three **provider modes** (stored as `providerMode` in `agent_sett
 
 - **`user-api-key`** (default): User's own API key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) injected at workspace boot. No platform proxy involved.
 - **`oauth`**: OAuth token from the provider's subscription plan (e.g., Claude Max/Pro via `claude setup-token`). Injected as `CLAUDE_CODE_OAUTH_TOKEN`.
-- **`sam`**: Platform-managed AI proxy. The workspace receives a `__platform_proxy__` sentinel as its API key and routes all LLM traffic through the SAM AI proxy (`/ai/v1/*`), which handles billing, usage tracking, rate limiting, and budget enforcement via Cloudflare AI Gateway.
+- **`sam`**: Platform-managed AI proxy. The agent-key callback answers `__platform_proxy__` and all LLM traffic goes through the AI proxy (`/ai/v1/*`, `/ai/anthropic/*`); on rented VMs, own Macs and own Linux machines the coding agent holds only a local address and a stand-in key. The proxy handles billing, usage, rate limits and budgets via Cloudflare AI Gateway.
 
 Users select their provider mode per-agent in Settings → Agent Settings. The `sam` mode requires explicit opt-in — it is never auto-selected.
 
@@ -245,7 +244,7 @@ Users select their provider mode per-agent in Settings → Agent Settings. The `
 - **Two staging installations**: `staging` (`sammy.party`) and `staging2` (`sammy2.party`), each with its own installation service, queue and data (origins in `scripts/deploy/staging-services.json`); take whichever is free. staging2 is signed into by workload identity only. Details: full staging reference, "Two Staging Installations".
 - **Production authentication**: Use GitHub OAuth credentials at `/workspaces/.tmp/secure/demo-credentials.md` (outside repo)
 - **Live test cleanup required**: delete test workspaces/nodes after verification
-- **Staging verification required for every code PR** — see `.claude/rules/13-staging-verification.md`
+- **PR proof follows Secret Scan** — see `.claude/rules/13-staging-verification.md`
 - See `.claude/rules/02-quality-gates.md` for full testing requirements
 
 ## Bug Discovery During Testing
@@ -260,9 +259,7 @@ If the bug is blocking the current task or is a small adjacent fix, fix it in th
 
 ## Troubleshooting
 
-- **Build errors**: Run builds in dependency order (see Build Order above)
 - **Test failures**: Check Miniflare bindings are configured in `vitest.config.ts`
-- **Staging issues**: see Development Approach items 3-4.
 
 ## Task Tracking
 
@@ -285,8 +282,4 @@ Tasks tracked as markdown in `tasks/` (backlog -> active -> archive). See `tasks
 - Cloudflare Workers SDK (Durable Objects, D1, KV, R2, Workers AI)
 - Tailwind CSS v4 (Web), Astro + Starlight (Marketing site)
 - @mastra/core (AI agent orchestration), workers-ai-provider (Workers AI bridge)
-- ACP Go SDK, `creack/pty` + `gorilla/websocket` (VM Agent)
-
-## Recent Changes
-
-Not kept here: use `/changelog`, then `git log --oneline -20`.
+- ACP Go SDK, `agent subprocess management` + `gorilla/websocket` (VM Agent)

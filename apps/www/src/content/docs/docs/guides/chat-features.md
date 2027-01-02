@@ -16,8 +16,10 @@ characters of text or more turns it into a text-file attachment (`pasted-….txt
 in the input.
 
 Files upload while you compose. Each one appears above the message input: an image as a thumbnail,
-anything else as a card with a file-type icon, its name and its size. A paste shows its first line and
-how many lines it has, so two pastes are easy to tell apart. A ring or bar shows upload progress.
+anything else as a card: text files with their line count and size, other files with their type and
+size. A PDF up to 10 MB also shows its first page and page count, a video a frame and its length,
+and an audio file its length; other types show a file-type icon. A paste shows its first line and how many lines it has, so two pastes are easy to
+tell apart. A ring or bar shows upload progress.
 
 Tap an attachment to check it before you send. Images open fitted to the panel (switch between
 **Fit to panel** and **Actual size (1:1)**), videos play, and text files show numbered lines with a
@@ -35,6 +37,33 @@ the agent is asked to read them.
 The agent receives the files only when you send the message, together with each file's exact path in
 its workspace. You can attach files to a sleeping chat without waking it; sending the message wakes
 it, and the files are delivered once it's up.
+
+If the files cannot reach the workspace, **Not delivered** appears on that message. For an
+existing chat or an inbox reply, SAM retries temporary transfer failures a bounded number of
+times before showing this state. A new chat's first message shows the same label if its file
+transfer fails during startup. The agent is not started with a prompt whose files failed to
+transfer. A file card in the chat is a retained copy, not a
+delivery confirmation. **Delivery unconfirmed** means SAM cannot determine whether the prompt
+reached the agent and will not automatically send it again.
+
+After you send, the files stay under your message as thumbnails and cards, pictures first
+(`SentAttachments`, `apps/web/src/components/sent-attachments/SentAttachments.tsx`). A sent card
+shows less than the one above the message input: no line count or paste preview, no audio length,
+and a picture or PDF over 3 MB is a card with a file-type icon. Tap one to open it again: a picture
+(PNG, JPEG, GIF, WebP or AVIF), a video, an audio recording or a PDF opens in a viewer, up to the
+inline preview limit (50 MB by default). Any other type, including SVG, HEIC, BMP and TIFF
+pictures, is offered as a **Download** (`sentViewerKind`,
+`apps/web/src/components/sent-attachments/sent-file.ts`).
+
+SAM keeps a copy of each file with the chat for this (`keepChatAttachments`,
+`apps/api/src/services/chat-attachments.ts`), so it works after the upload itself has expired, and
+for anyone who can read the chat. Keeping a copy and delivering the file to the agent are separate
+steps: a copy that could not be made does not stop the message, and a missing copy says nothing
+about whether the agent received the file. A file sent before SAM kept copies, or one whose copy
+could not be made (it is tried twice), opens as **No longer available** with no download. A first
+message sent before SAM kept copies lists no files. Deleting the project deletes its copies; that
+cleanup runs once (see
+[R2 object lifecycle retention](/docs/reference/configuration/#r2-object-lifecycle-retention)).
 
 Limits: up to 20 files and 200 MB per message, and 50 MB per file. Any file name is accepted: SAM
 renames the file to safe characters before it uploads, so the agent sees the new name. Accents are
@@ -349,8 +378,9 @@ the conversation you are in rather than opening something beside it.)
 | **Git**         | Uncommitted changes in the workspace                                                                                                                                                                                                                                                                                                                               | Same as **Files**                                                                                                                                                                 |
 | **Timeline**    | A jump list through the session's history                                                                                                                                                                                                                                                                                                                          | Always                                                                                                                                                                            |
 | **Related**     | The ideas, library files and pull requests this chat is related to; see [Related work](#related-work)                                                                                                                                                                                                                                                              | Always                                                                                                                                                                            |
-| **Resources**   | CPU, memory, I/O, and OOM history — [Session Resource History](/docs/guides/session-resources/)                                                                                                                                                                                                                                                                    | Always                                                                                                                                                                            |
+| **Resources**   | CPU, memory, disk and network history, and out-of-memory kills — [Session Resource History](/docs/guides/session-resources/)                                                                                                                                                                                                                                       | Always                                                                                                                                                                            |
 | **Automation**  | What this chat waits for, and what is set to message it — [Scheduled actions](/docs/guides/scheduled-actions/)                                                                                                                                                                                                                                                     | Always                                                                                                                                                                            |
+| **Commands**    | The commands you approved for this chat, their recent runs, and a proposal waiting for your review — [Approve commands for a chat](/docs/guides/secret-execution/#approve-commands-for-a-chat)                                                                                                                                                                     | When the chat has approved commands, a proposal or earlier runs; amber when a proposal waits for you                                                                              |
 | **Comments**    | Comment threads on this session. Unresolved threads show as a dot in icons mode and a count in labels mode; the marker turns amber when a thread is waiting on you                                                                                                                                                                                                 | Always                                                                                                                                                                            |
 | **Receipt**     | Where the run's time went, what it produced and what slowed it down — [Run Receipt](#run-receipt)                                                                                                                                                                                                                                                                  | When the session has a task                                                                                                                                                       |
 | **Share**       | Who else can drive this chat and until when, with controls to add, renew or revoke — [Share a chat](/docs/guides/collaboration/#share-a-chat)                                                                                                                                                                                                                      | Always; only the owner and people it is shared with can change it                                                                                                                 |
@@ -557,7 +587,7 @@ is a debugging aid rather than a setting, and it is not remembered between visit
 
 ## Document Cards
 
-When an agent adds a file to the project library or surfaces an existing one, the
+When an agent adds a file to the [project Library](/docs/guides/library/) or surfaces an existing one, the
 chat renders a rich **document card** in the timeline instead of a plain tool
 row. Cards appear for three agent tools:
 
@@ -569,9 +599,16 @@ row. Cards appear for three agent tools:
 
 Each card shows a tiered inline preview based on the file type:
 
-- **Images** render as an inline thumbnail.
+- **Images** render as an inline picture.
+- **Videos** render as a frame with a play mark and the video's length.
+- **PDFs** show their first page as a small cover, with the page count beside the size.
 - **Markdown** shows a clamped source preview with a fade.
-- **Videos, PDFs and other types** show an icon with the file name and size.
+- **Other types** show an icon with the file name, type and size.
+
+A picture or PDF over 3 MB, or a video over 10 MB, shows its icon instead: nothing that large is
+read for a card. It still opens in the preview.
+The Inbox builds its Library file cards from the same parts, without the Markdown preview, and
+shows pictures and videos on their own ([Inbox](/docs/guides/inbox/)).
 
 Click a card to open the document full-screen. Markdown renders (switch between **Rendered** and
 **Source**), images open in the image viewer, videos play with a seek bar, PDFs open in your
@@ -834,7 +871,8 @@ Persistent chat sessions can sleep and recover on both [Instant and VM-backed ru
 - **Snapshots that keep failing.** If SAM cannot save a complete snapshot after a few tries (three, or 15 minutes, by default), it stops retrying and shuts the idle workspace down anyway, and the chat says what was kept. A VM session can fall back on an earlier snapshot: a complete one brings back everything it saved, and one that saved the repository's exact commit brings back the repository but not every other file. Otherwise SAM keeps only the conversation and any successful backups. Either way, changes made after the last successful snapshot can be lost, so push what you want to keep. [SAM could not save a complete snapshot](/docs/guides/session-troubleshooting/#sam-could-not-save-a-complete-snapshot) explains each case.
 - **Recovery.** SAM is rebuilding the session's runtime and restoring its saved state. Wait for it to finish instead of resending.
 - **Wake failed.** SAM could not safely wake the sleeping session or the queued wake prompt expired before delivery. The session is marked **Wake failed** in the list and a system message in the chat explains the reason, so the failure is visible instead of hidden in retry state. [Wake failed](/docs/guides/session-troubleshooting/#wake-failed) lists the reasons and what to do about each.
-- **Failed tasks.** When a task fails while its workspace is still running, SAM snapshots the workspace and puts the conversation to sleep instead of deleting it. That covers a question the agent sent with its `request_human_input` tool that nobody answered, an agent that went quiet after a SAM check-in, and, in the **SAM** provider mode or on the installation's platform credential, a usage limit. (On your own subscription or key, or a project credential, SAM [waits out](/docs/guides/session-troubleshooting/#waiting-for-a-provider-limit-reset) a Claude Code or Codex plan limit, or a rate limit that says when it resets, instead of failing the task; other limits fail it as in **SAM** mode.) If the agent is still working when the task fails, SAM waits for its turn to end first (up to 8 hours by default). The failure banner stays, and sending a message wakes the same chat with its files restored. If SAM could not save the workspace, or the snapshot is incomplete, the chat says so. If SAM cannot safely snapshot the failed runtime, uncommitted changes may be lost; the chat explains what could not be saved. The saved workspace is kept for seven days, like any sleeping chat's. [When a task fails](/docs/guides/session-troubleshooting/#when-a-task-fails) shows how to tell which happened.
+- **Failed tasks.** When a task fails while its workspace is still running, SAM snapshots the workspace and puts the conversation to sleep instead of deleting it. That covers a question the agent sent with its `request_human_input` tool that nobody answered, an agent that went quiet after a SAM check-in, and, in the **SAM** provider mode or on the installation's platform credential, a usage limit. (On your own subscription or key, or a project credential, SAM [waits out](/docs/guides/session-troubleshooting/#waiting-for-a-provider-limit-reset) a Claude Code or Codex plan limit, or a rate limit that says when it resets, instead of failing the task; other limits fail it as in **SAM** mode.) If the agent is still working when the task fails, SAM waits for its turn to end first (up to 8 hours by default). The failure banner stays, and sending a message wakes the same chat with its files restored. If SAM could not save the workspace, or the snapshot is incomplete, the chat says so. If SAM cannot safely snapshot the failed runtime, uncommitted changes may be lost; the chat explains what could not be saved. The saved workspace is kept as long as any sleeping chat's (seven days by default). [When a task fails](/docs/guides/session-troubleshooting/#when-a-task-fails) shows how to tell which happened.
+- **Agent restarting.** The SAM agent on the chat's VM restarted (an operator restarted it, or it crashed), so the chat's agent is starting again on the same workspace, with its files and conversation. The chat shows **Agent restarting. Messages will wait.**; a message you send meanwhile is delivered when the agent is back. If the restart cut off a turn of a chat with an open task, SAM asks the agent once to continue where it was and says so in the chat; your message is not sent again. A chat with no open task gets a line saying the turn was cut off, and you send a message to carry on. A chat that comes back in a different checkout, because its worktree was removed, is not continued either. If restarts keep cutting the work off (three times within an hour, by default), SAM stops continuing by itself and says why. If the agent cannot be started again, the chat says so, and your next message tries again. This applies to VMs SAM rents. On your own machine the chat reopens its conversation after a restart, as before, without the capsule, and SAM does not continue a cut-off turn, start a chat with no conversation afresh, or start a given-up chat with your next message. See [Chats after an agent restart](/docs/reference/vm-agent/#chats-after-an-agent-restart).
 
 You may also see a banner telling you a message was saved but its delivery was interrupted. **That one needs a decision from you** — SAM will not replay the message automatically, because replaying a prompt that already half-ran duplicates commits and pull requests. See [Your prompt may or may not have run](/docs/guides/session-troubleshooting/#your-prompt-may-or-may-not-have-run).
 
@@ -878,7 +916,13 @@ A chat you opened in the last 24 hours opens at once from a cache in your browse
 
 Each chat opens on its newest messages. Scroll to the top, or select **Load earlier messages**, to load older history. Jumping to a timeline entry or a comment loads the history it needs first.
 
-An unsent message in the composer stays with its chat when you switch to another chat in the project and back. Drafts are kept in memory only, never on disk, so a page reload discards them. The transcript cache belongs to your account, is only read after the sign-in check completes, and is deleted when you sign out. Its lifetime and size are configurable; see [query cache persistence](/docs/reference/configuration/#query-cache-persistence).
+An unsent message in the composer stays with its chat when you switch to another chat in the project and back. Drafts are kept in memory only, never on disk, so a page reload discards them. The transcript cache belongs to your account and is deleted when you sign out. In a browser tab it is only read after the sign-in check completes. [The installed app](#reopening-a-chat-in-the-installed-app) reads it first. Its lifetime and size are configurable; see [query cache persistence](/docs/reference/configuration/#query-cache-persistence).
+
+### Reopening a chat in the installed app
+
+When SAM is installed on your device, reopening it on a chat you opened in the last 24 hours shows the copy saved on the device before SAM has checked that you are still signed in. Until that check answers, you can read and scroll the chat, but the message box and every button that sends or changes something are off, pictures and diagrams are missing, and SAM sends nothing except the check itself. Links still work. If SAM can't be reached, a notice says so and the chat stays readable.
+
+If the check finds that you were signed out, that your access was withdrawn, that your second sign-in step is still open, or that somebody else is signed in, the saved copy is deleted and the usual page appears. Until then, and for as long as the device is offline (up to 24 hours after the last successful check), anyone who can open the installed app on that device can read the chats saved on it. To remove them, sign out while the device is online. Browser tabs don't do this: they show a chat only after the check.
 
 ## Session Filters (Shared Projects)
 

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/workspace/vm-agent/internal/bootstrap"
+	"github.com/workspace/vm-agent/internal/childenv"
 	"github.com/workspace/vm-agent/internal/gitrepo"
 )
 
@@ -26,9 +28,10 @@ var runStandaloneGitCommand = func(ctx context.Context, workDir string, extraEnv
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
+	// Always set: a nil Env would inherit the full process environment.
+	// cmd.Environ() after Dir keeps PWD matching the working directory.
+	cmd.Env = append(childenv.Filter(cmd.Environ()), extraEnv...)
+	gitrepo.StopWithHelpers(cmd)
 	output, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(output)), err
 }
@@ -136,7 +139,7 @@ func (s *Server) cloneStandaloneRepository(ctx context.Context, runtime *Workspa
 	// partial clone (no uploadpack.allowFilter), git warns and silently falls
 	// back to a FULL clone — exactly the slow path this filter exists to avoid.
 	// Without this log there is no production signal that the fallback happened.
-	if warnings := standaloneCloneWarnings(output); warnings != "" {
+	if warnings := gitrepo.CloneWarnings(output); warnings != "" {
 		slog.Warn("Standalone clone completed with git warnings",
 			"workspace", runtime.ID,
 			"repository", repository,
@@ -185,24 +188,6 @@ func checkoutStandaloneBranch(ctx context.Context, workDir, baseBranch, branch s
 	return nil
 }
 
-// standaloneCloneWarnings extracts the bounded set of "warning:" lines from git
-// clone output so silent behavior downgrades (e.g. a server ignoring
-// --filter) are diagnosable without persisting full command output.
-func standaloneCloneWarnings(output string) string {
-	const maxWarningsBytes = 1024
-	var lines []string
-	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(strings.ToLower(line), "warning:") {
-			lines = append(lines, strings.TrimSpace(line))
-		}
-	}
-	joined := strings.Join(lines, "; ")
-	if len(joined) > maxWarningsBytes {
-		joined = joined[:maxWarningsBytes]
-	}
-	return joined
-}
-
 func (s *Server) prepareStandaloneWorkspaceRuntime(ctx context.Context, runtime *WorkspaceRuntime) error {
 	if runtime == nil {
 		return fmt.Errorf("workspace runtime is required")
@@ -223,14 +208,13 @@ func (s *Server) prepareStandaloneWorkspaceRuntime(ctx context.Context, runtime 
 		return err
 	}
 	runtime = s.updateStandaloneRuntimeWorkDir(runtime, workDir)
-	s.rebuildWorkspacePTYManager(runtime)
 
 	repository := strings.TrimSpace(runtime.Repository)
 	if repository == "" {
 		if err := os.MkdirAll(workDir, 0o755); err != nil {
 			return fmt.Errorf("failed to create standalone workspace directory: %w", err)
 		}
-		s.persistWorkspaceMetadata(runtime)
+		s.persistStandaloneWorkspace(runtime)
 		return nil
 	}
 
@@ -239,8 +223,9 @@ func (s *Server) prepareStandaloneWorkspaceRuntime(ctx context.Context, runtime 
 		return err
 	}
 	if repositoryPresent {
+		gitrepo.ConfigureInternalRemote(ctx, workDir, runtime.InternalGitURL)
 		slog.Info("Standalone repository already present, skipping clone", "workspace", runtime.ID, "workDir", workDir)
-		s.persistWorkspaceMetadata(runtime)
+		s.persistStandaloneWorkspace(runtime)
 		return nil
 	}
 
@@ -255,8 +240,60 @@ func (s *Server) prepareStandaloneWorkspaceRuntime(ctx context.Context, runtime 
 		return err
 	}
 
-	s.persistWorkspaceMetadata(runtime)
+	gitrepo.ConfigureInternalRemote(ctx, workDir, runtime.InternalGitURL)
+	configureStandaloneGitIdentity(ctx, runtime)
+	s.persistStandaloneWorkspace(runtime)
 	return nil
+}
+
+// persistStandaloneWorkspace holds the lock while it writes, so it cannot put an older copy over a
+// token that is renewed meanwhile.
+func (s *Server) persistStandaloneWorkspace(runtime *WorkspaceRuntime) {
+	s.workspaceMu.RLock()
+	defer s.workspaceMu.RUnlock()
+	s.persistWorkspaceMetadata(runtime)
+}
+
+// reprovisionStandaloneWorkspace is a restart or rebuild where the agent itself runs inside the
+// workspace: there is no devcontainer to build, and the files that are there stay as they are.
+func (s *Server) reprovisionStandaloneWorkspace(ctx context.Context, runtime *WorkspaceRuntime) error {
+	if s.config.BootstrapTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.config.BootstrapTimeout)
+		defer cancel()
+	}
+	if err := s.prepareStandaloneWorkspaceRuntime(ctx, runtime); err != nil {
+		return err
+	}
+	callbackToken := s.runtimeCallbackToken(runtime)
+	if callbackToken == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.config.WorkspaceReadyCallbackTimeout)
+	defer cancel()
+	if err := s.notifyWorkspaceReady(ctx, runtime.ID, callbackToken, "running"); err != nil {
+		return &bootstrap.CallbackError{Err: err, Status: "running"} // sent again with the heartbeat
+	}
+	return nil
+}
+
+// configureStandaloneGitIdentity lets the agent commit as the person whose workspace this is, unless
+// the home folder already names an author. Without one Git refuses to commit, which the agent can
+// still solve itself, so a failure does not stop the workspace.
+func configureStandaloneGitIdentity(ctx context.Context, runtime *WorkspaceRuntime) {
+	name, email, ok := bootstrap.GitIdentity(runtime.GitUserName, runtime.GitUserEmail, runtime.GitHubID)
+	if !ok {
+		slog.Warn("Git author not set: nothing is known about the workspace's user", "workspace", runtime.ID)
+		return
+	}
+	for key, value := range map[string]string{"user.name": name, "user.email": email} {
+		if _, err := runStandaloneGitCommand(ctx, "", nil, "config", "--global", key); err == nil {
+			continue
+		}
+		if output, err := runStandaloneGitCommand(ctx, "", nil, "config", "--global", key, value); err != nil {
+			slog.Warn("Git author not set", "workspace", runtime.ID, "setting", key, "error", err, "output", output)
+		}
+	}
 }
 
 func (s *Server) standaloneCloneSpec(ctx context.Context, runtime *WorkspaceRuntime) (standaloneCloneSpec, error) {

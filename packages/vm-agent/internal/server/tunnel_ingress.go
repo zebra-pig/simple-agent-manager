@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 
 	"github.com/workspace/vm-agent/internal/config"
@@ -56,6 +57,10 @@ func (s *Server) buildHTTPServers(mux *http.ServeMux) {
 		ReadTimeout: cfg.HTTPReadTimeout,
 		IdleTimeout: cfg.HTTPIdleTimeout,
 	}
+	if cfg.Socket != "" {
+		s.httpServer.Addr = cfg.Socket
+		s.httpServer.Handler = markLocalSocket(handler)
+	}
 	s.tunnelServer = newTunnelServer(cfg, handler)
 }
 
@@ -81,13 +86,13 @@ func newTunnelServer(cfg *config.Config, handler http.Handler) *http.Server {
 // After Stop, that is http.ErrServerClosed; any other error from one listener
 // closes the other so the process exits and systemd restarts it whole.
 func (s *Server) serveListeners() error {
-	mainListener, err := net.Listen("tcp", s.httpServer.Addr)
+	mainListener, err := s.listenMain()
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", s.httpServer.Addr, err)
 	}
 	var tunnelListener net.Listener
 	if s.tunnelServer != nil {
-		tunnelListener, err = net.Listen("tcp", s.tunnelServer.Addr)
+		tunnelListener, err = listenForTunnel(s.config.Tunnel, s.tunnelServer.Addr)
 		if err != nil {
 			_ = mainListener.Close()
 			return fmt.Errorf("listen on tunnel address %s: %w", s.tunnelServer.Addr, err)
@@ -122,6 +127,26 @@ func (s *Server) serveListeners() error {
 	return err
 }
 
+// listenMain binds the main listener: the agent's unix socket where one is configured, else its
+// TCP port.
+func (s *Server) listenMain() (net.Listener, error) {
+	if s.config != nil && s.config.Socket != "" {
+		return listenOnLocalSocket(s.config.Socket)
+	}
+	return net.Listen("tcp", s.httpServer.Addr)
+}
+
+func listenForTunnel(cfg config.TunnelConfig, address string) (net.Listener, error) {
+	if cfg.Socket == "" {
+		return net.Listen("tcp", address)
+	}
+	// One that an earlier run left would be in the way.
+	if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return net.Listen("unix", cfg.Socket)
+}
+
 // shutdownListeners gracefully stops both listeners concurrently: each stops
 // accepting at once and drains within the same deadline, so a slow request on
 // one listener cannot keep the other accepting or consume its drain window.
@@ -148,5 +173,5 @@ func (s *Server) isOwnListenerPort(port int) bool {
 	if s.config.Port > 0 && port == s.config.Port {
 		return true
 	}
-	return s.config.Tunnel.Enabled && port == s.config.Tunnel.Port
+	return s.config.Tunnel.Enabled && s.config.Tunnel.Socket == "" && port == s.config.Tunnel.Port
 }

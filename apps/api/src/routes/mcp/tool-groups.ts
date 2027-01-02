@@ -2,12 +2,9 @@
  * Domain tool groups: one `<domain>_read` and one `<domain>_write` tool per domain, each
  * taking a `method` parameter, replace the per-operation tools listed to agents.
  *
- * Why: agent harnesses (Claude Code, Codex) defer MCP tools behind their own tool search,
- * and model tool selection degrades past roughly 30-50 tools. Grouping by domain and
- * read/write keeps per-tool approval and `readOnlyHint`/`destructiveHint` meaningful while
- * cutting the listed catalogue. Each method maps to an existing tool, whose handler,
- * validation and authorization run unchanged (`tool-group-dispatch.ts`). The member tools
- * stay callable by name for sessions that cached an older `tools/list`.
+ * Grouping improves discovery while preserving per-tool approval and read/write hints,
+ * cutting the listed catalogue. `tool-group-dispatch.ts` preserves member handlers,
+ * validation and authorization; cached per-operation tool names remain callable.
  *
  * Kept out of groups on purpose: library tools (the web UI and vm-agent recognise the
  * write tools by name, and `download_library_file` writes into the workspace, so it
@@ -16,6 +13,8 @@
  * messaging/eventing/orchestration (pending a backend unification), triggers (create and
  * update schemas disagree on nullability), hard deletes, and Operations-only tools.
  */
+
+import { PROFILE_SKILL_TOOL_GROUPS, PROJECT_ENV_TOOL_GROUPS } from './tool-groups-configuration';
 
 export interface McpToolGroupMethod {
   /** Existing tool this method runs. */
@@ -143,7 +142,8 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
       },
       respond: {
         tool: 'inbox_respond',
-        summary: 'respond on an item from this chat; returns it to the inbox',
+        summary:
+          'respond on an item from this chat, with files as links (the markdown body can show a Library picture or video too: `![caption](library:<fileId>)`); returns it to the inbox',
       },
       resolve: {
         tool: 'inbox_resolve',
@@ -152,7 +152,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
       },
       update: {
         tool: 'inbox_update_item',
-        summary: 'edit your open ask and bring it back to the inbox',
+        summary: 'edit your open ask and bring it back to the inbox, with a note of what changed',
       },
       cancel: {
         tool: 'inbox_cancel_item',
@@ -240,7 +240,8 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
       search: { tool: 'search_tasks', summary: 'keyword search over title and description' },
       get: {
         tool: 'get_task_details',
-        summary: 'one task: description, output summary, branch, PR URL, evidence and sessionId',
+        summary:
+          'one task: description, output, PR, evidence, sessionId and resolved/started run settings with owner-only account names',
       },
       output: {
         tool: 'get_peer_agent_output',
@@ -278,7 +279,8 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
       },
       resource_history: {
         tool: 'get_resource_history',
-        summary: 'CPU, memory and disk history for a session, task or workspace',
+        summary:
+          'CPU, memory, disk and workspace network bytes. Set projectNetworkAudit to true for observed project HTTPS destinations instead',
       },
     },
   },
@@ -310,6 +312,11 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
         tool: 'get_credential_limits',
         summary:
           'remaining provider usage windows; check before heavy dispatches and wait past resetsAt when critical',
+      },
+      accounts: {
+        tool: 'list_dispatch_accounts',
+        summary:
+          "launching user's selectable agent accounts, profiles, attachments and recorded usage; no secrets",
       },
       setup_guide: {
         tool: 'get_repo_setup_guide',
@@ -359,59 +366,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
       },
     },
   },
-  {
-    name: 'profiles_read',
-    kind: 'read',
-    summary: 'Read agent profiles and their environment variables.',
-    methods: {
-      list: { tool: 'list_agent_profiles', summary: 'profiles available in this project' },
-      get: { tool: 'get_agent_profile', summary: 'one profile with every field' },
-      env_vars: {
-        tool: 'list_profile_env_vars',
-        summary: "a profile's environment variables (secrets masked)",
-      },
-    },
-  },
-  {
-    name: 'profiles_write',
-    kind: 'write',
-    destructive: true,
-    summary: 'Create and change agent profiles and their environment variables.',
-    methods: {
-      create: { tool: 'create_agent_profile', summary: 'new profile' },
-      update: { tool: 'update_agent_profile', summary: 'change only the fields you pass' },
-      set_env_var: {
-        tool: 'add_profile_env_var',
-        summary: 'set a profile environment variable (overrides project variables)',
-      },
-      remove_env_var: {
-        tool: 'remove_profile_env_var',
-        summary: 'remove a profile environment variable',
-      },
-    },
-  },
-  {
-    name: 'skills_read',
-    kind: 'read',
-    summary: 'Read project skills (reusable work configurations layered on a profile).',
-    methods: {
-      list: { tool: 'list_skills', summary: 'skills available in this project' },
-      get: { tool: 'get_skill', summary: 'one skill with every field' },
-    },
-  },
-  {
-    name: 'skills_write',
-    kind: 'write',
-    destructive: true,
-    summary: 'Create and change project skills.',
-    methods: {
-      create: {
-        tool: 'create_skill',
-        summary: 'new skill; only the fields it sets override the profile',
-      },
-      update: { tool: 'update_skill', summary: 'change only the fields you pass' },
-    },
-  },
+  ...PROFILE_SKILL_TOOL_GROUPS,
   {
     name: 'schedules_read',
     kind: 'read',
@@ -512,4 +467,40 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
       },
     },
   },
+  {
+    name: 'approved_commands_read',
+    requiresTask: true,
+    kind: 'read',
+    summary: 'Read this chat’s approved commands and reconcile original runs.',
+    methods: {
+      list: {
+        tool: 'approved_commands_list',
+        summary: 'definitions, owner review, eligibility and latest results',
+      },
+      status: {
+        tool: 'approved_commands_status',
+        summary: 'reconcile a durable runId without rerunning',
+      },
+    },
+  },
+  {
+    name: 'approved_commands_write',
+    requiresTask: true,
+    kind: 'write',
+    destructive: true,
+    summary:
+      'Propose commands for owner approval, request a named approved step or cancel it. No execution overrides.',
+    methods: {
+      propose: {
+        tool: 'approved_commands_propose',
+        summary: 'propose exact commands for owner review',
+      },
+      run: {
+        tool: 'approved_commands_run',
+        summary: 'request one approved name with a unique requestId',
+      },
+      cancel: { tool: 'approved_commands_cancel', summary: 'request cancellation of a runId' },
+    },
+  },
+  ...PROJECT_ENV_TOOL_GROUPS,
 ];

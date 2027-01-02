@@ -1,10 +1,13 @@
 // Configure @simple-agent-manager/repo-hosting's ports before any route or Durable Object can use it.
 import './repo-hosting-wiring';
 
+import { approvedCommandCallbackRoutes } from './routes/workspaces/approved-command-callback';
+
 export { McpRateCounter } from './durable-objects/mcp-rate-counter';
 export { WorkspaceBootLog } from './durable-objects/workspace-boot-log';
-// SDK 0.3.7 requires this helper when reconstructing a running Container.
-// Builders register no outbound interceptors, so their network traffic stays direct.
+// SDK 0.3.7 requires this helper when reconstructing a running Container, and it runs
+// VmAgentContainer's outbound handler for the SAM tools internal address. Builders register no
+// outbound interceptors, so their network traffic stays direct.
 export { ContainerProxy } from '@cloudflare/containers';
 import { adminAgentEmailRoutes } from './routes/admin-agent-email';
 import { cliOperationReceiptRoutes } from './routes/cli-operation-receipts';
@@ -33,7 +36,9 @@ export { ProjectData } from './project-data-wiring';
 // Inert tombstones: wrangler migrations v7-v9 created these classes for the retired
 // anonymous-trial product, so they must stay exported (see durable-objects/retired-trial.ts).
 export { TrialCounter, TrialEventBus, TrialOrchestrator } from './durable-objects/retired-trial';
-export { VmAgentContainer } from './durable-objects/vm-agent-container';
+// From the module that registers the SAM tools outbound handler on the class, not from
+// vm-agent-container: without the handler no Instant chat has SAM tools.
+export { VmAgentContainer } from './durable-objects/vm-agent-container-sam-tools';
 export type { Env } from './env';
 export { Sandbox as SandboxDO } from '@cloudflare/sandbox';
 
@@ -44,6 +49,7 @@ import type { Env } from './env';
 import { applyCacheHeaders } from './lib/cache-headers';
 import { withRequestScopedD1Bindings } from './lib/d1-session';
 import { resolvePagesProxyTarget } from './lib/pages-proxy';
+import { runWithRequestColo } from './lib/request-colo';
 import { analyticsMiddleware } from './middleware/analytics';
 import { apiCors } from './middleware/api-cors';
 import { handleAppError } from './middleware/app-error-handler';
@@ -61,6 +67,7 @@ import { adminCostRoutes } from './routes/admin-costs';
 import { adminGithubInstallationLeakSweepRoutes } from './routes/admin-github-installation-leak-sweep';
 import { adminGithubRepoIdBackfillRoutes } from './routes/admin-github-repo-id-backfill';
 import { adminHealthCostRoutes } from './routes/admin-health-cost';
+import { adminMemoryPredictionRoutes } from './routes/admin-memory-predictions';
 import { adminOperationsApprovalRoutes } from './routes/admin-operations-approvals';
 import { adminPlatformConfigRoutes } from './routes/admin-platform-config';
 import { adminPlatformCredentialRoutes } from './routes/admin-platform-credentials';
@@ -70,6 +77,7 @@ import { adminRuntimeControlRoutes } from './routes/admin-runtime-controls';
 import { adminSandboxRoutes } from './routes/admin-sandbox';
 import { adminSettingsRoutes } from './routes/admin-settings';
 import { adminStrandedNodeRoutes } from './routes/admin-stranded-nodes';
+import { adminTwoFactorRoutes } from './routes/admin-two-factor';
 import { adminUsageRoutes } from './routes/admin-usage';
 import { agentRoutes } from './routes/agent';
 import { agentCredentialSetupSessionsRoutes } from './routes/agent-credential-setup-sessions';
@@ -110,6 +118,7 @@ import { deploymentReleaseEventsCallbackRoute } from './routes/deployment-releas
 import { deploymentReleaseRoutes } from './routes/deployment-releases';
 import { deploymentSecretRoutes } from './routes/deployment-secrets';
 import { deploymentVolumeRoutes } from './routes/deployment-volumes';
+import { devcontainerCacheCallbackRoute } from './routes/devcontainer-cache-callback';
 import { deviceFlowRoutes } from './routes/device-flow';
 import { gcpRoutes } from './routes/gcp';
 import { githubRoutes } from './routes/github';
@@ -126,6 +135,7 @@ import {
 import { knowledgeRoutes } from './routes/knowledge';
 import { libraryRoutes } from './routes/library';
 import { libraryCommentRoutes } from './routes/library-comments';
+import { machinesRoutes } from './routes/machines';
 import { mailboxRoutes } from './routes/mailbox';
 import { mcpRoutes } from './routes/mcp';
 import { projectMcpConnectionRoutes, userMcpConnectionRoutes } from './routes/mcp-connections';
@@ -162,7 +172,6 @@ import { composeImageArtifactsCallbackRoute } from './routes/projects/compose-im
 import { composePublishReleaseCallbackRoute } from './routes/projects/compose-publish-release-callback';
 import { deploymentPublishJobCallbackRoute } from './routes/projects/deployment-publish-job-callback';
 import { nodeAcpHeartbeatRoute } from './routes/projects/node-acp-heartbeat';
-import { registryPushCredentialsCallbackRoute } from './routes/projects/registry-push-credentials-callback';
 import { workspaceEvictionCallbackRoute } from './routes/projects/workspace-eviction-callback';
 import { workspaceResourceHistoryCallbackRoute } from './routes/projects/workspace-resource-history-callback';
 import { providersRoutes } from './routes/providers';
@@ -174,16 +183,18 @@ import { setupRoutes } from './routes/setup';
 import { skillRuntimeRoutes } from './routes/skill-runtime';
 import { skillRoutes } from './routes/skills';
 import { taskCallbackRoute, tasksRoutes } from './routes/tasks';
-import { terminalRoutes } from './routes/terminal';
 import { transcribeRoutes } from './routes/transcribe';
 import { trialRoutes } from './routes/trial';
 import { triggerWebhookRoutes } from './routes/trigger-webhooks';
 import { signedTriggerWebhookRoutes } from './routes/trigger-webhooks-signed';
 import { triggersRoutes } from './routes/triggers';
 import { ttsRoutes } from './routes/tts';
+import { twoFactorChallengeRoutes } from './routes/two-factor-challenge';
+import { twoFactorSettingsRoutes } from './routes/two-factor-settings';
 import { uiGovernanceRoutes } from './routes/ui-governance';
 import { usageRoutes } from './routes/usage';
 import { workflowRoutes } from './routes/workflows';
+import { workspaceConnectionRoutes } from './routes/workspace-connection';
 import { workspaceSubdomainProxy } from './routes/workspace-subdomain-proxy';
 import { workspacesRoutes } from './routes/workspaces';
 import { scheduled } from './scheduled/handler';
@@ -378,6 +389,10 @@ app.route('/api/auth', apiTokenRoutes);
 app.route('/api/auth', agentSignInRoutes);
 app.route('/api/auth', deviceFlowRoutes);
 app.route('/api/auth', authRoutes);
+// Second factors. The challenge routes admit sessions still waiting for their second factor; the
+// settings routes attach their own per-route auth, so neither leaks onto the other.
+app.route('/api/two-factor', twoFactorChallengeRoutes);
+app.route('/api/two-factor', twoFactorSettingsRoutes);
 app.route('/api/setup', setupRoutes);
 app.route('/api/credentials', resolutionStatusRoute);
 app.route('/api/credentials', credentialLimitsRoute);
@@ -392,17 +407,22 @@ app.route('/api/gitlab', gitlabRoutes);
 // Callback JWT routes — MUST be before session-auth node routes.
 app.route('/api/nodes', deployReleaseCallbackRoute); // Deploy node fetches signed release payload.
 app.route('/api/nodes', deploymentReleaseEventsCallbackRoute); // Deploy node reports apply events.
+app.route('/api/nodes', devcontainerCacheCallbackRoute); // Node fetches devcontainer cache links.
 // Node boot callbacks authenticate with node JWTs, before session-auth middleware.
 app.route('/api/nodes', nodeBootFailureRoutes);
 app.route('/api/nodes', nodesRoutes);
 app.route('/api/nodes', nodeLifecycleRoutes);
+// Workspace callback JWT routes MUST precede session-cookie workspace routes.
+app.route('/api/workspaces', approvedCommandCallbackRoutes);
 app.route('/api/workspaces', workspacesRoutes);
-app.route('/api/terminal', terminalRoutes);
+app.route('/api/workspace-connection', workspaceConnectionRoutes);
 app.route('/api/agent', agentRoutes);
 app.route('/api/acp/codex-runtime', codexRuntimeRoutes);
 app.route('/api/agents', agentsCatalogRoutes);
 app.route('/api/model-catalog', modelCatalogRoutes);
 app.route('/api/bootstrap', bootstrapRoutes);
+// People's own machines. Session auth is per route: enroll/token authenticate the machine itself.
+app.route('/api/machines', machinesRoutes);
 app.route('/api/ui-governance', uiGovernanceRoutes);
 app.route('/api/transcribe', transcribeRoutes);
 app.route('/api/tts', ttsRoutes);
@@ -427,7 +447,6 @@ app.route('/api/projects', agentActivityCallbackRoute); // Must be before projec
 app.route('/api/projects', agentUsageCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', buildStartedCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', taskCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
-app.route('/api/projects', registryPushCredentialsCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', composeImageArtifactsCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', composePublishReleaseCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
 app.route('/api/projects', deploymentPublishJobCallbackRoute); // Must be before projectsRoutes — uses callback JWT, not session auth
@@ -483,6 +502,7 @@ app.route('/api/projects', deploymentVolumeRoutes);
 app.route('/api/deployment', gcpDeployCallbackRoute);
 app.route('/api/admin/observability/logs/ingest', observabilityIngestRoutes);
 app.route('/api/admin', adminRoutes);
+app.route('/api/admin/two-factor', adminTwoFactorRoutes);
 app.route('/api/admin/capacity-pools', adminCapacityPoolsRoutes);
 app.route('/api/admin/ai-proxy', adminAIProxyRoutes);
 app.route('/api/admin/analytics', adminAnalyticsRoutes);
@@ -499,6 +519,7 @@ app.route('/api/admin/settings', adminSettingsRoutes);
 app.route('/api/admin/usage', adminUsageRoutes);
 app.route('/api/admin/costs', adminCostRoutes);
 app.route('/api/admin/health-cost', adminHealthCostRoutes);
+app.route('/api/admin/memory-predictions', adminMemoryPredictionRoutes);
 app.route('/api/admin/cc-backfill', adminCcBackfillRoutes);
 app.route('/api/admin/github-repo-id-backfill', adminGithubRepoIdBackfillRoutes);
 app.route('/api/admin/github-installation-leak-sweep', adminGithubInstallationLeakSweepRoutes);
@@ -565,8 +586,10 @@ app.notFound((c) => {
 // (`.claude/rules/53`, `/58`, `/66`). Durable Objects are constructed by the runtime with
 // the real env and are likewise unaffected.
 export default {
+  // `runWithRequestColo` records the request's colo for placement diagnostics only
+  // (`lib/request-colo.ts`); it never affects routing or authorization.
   fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
-    app.fetch(request, withRequestScopedD1Bindings(env), ctx),
+    runWithRequestColo(request, () => app.fetch(request, withRequestScopedD1Bindings(env), ctx)),
   scheduled,
   // Email Routing deliveries for agent email triggers (preview). Raw bindings, like
   // `scheduled`: it is not a browser request.

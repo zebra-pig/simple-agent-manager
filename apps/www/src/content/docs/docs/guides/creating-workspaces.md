@@ -27,14 +27,17 @@ A workspace runs either as an **Instant** container on Cloudflare's network or a
 A task you submit in SAM or with the CLI uses a VM unless its profile's runtime is Instant, so a
 project that mainly runs tasks on VM profiles needs cloud compute. Work started through the
 [Connector](/docs/guides/sam-connector/) with an **Auto** profile, or none, runs on Instant when
-neither you nor the project has a cloud credential connected.
+neither you nor the project has a cloud credential connected and none of
+[your own machines](/docs/guides/own-machines/) is in the pool.
 
 A VM belongs to you alone: SAM never places another person's workspace on it, though several of your
 own workspaces can share one. That machine, not the devcontainer, is the security boundary, which
 is why your repository's devcontainer settings, including Docker-in-Docker, are applied as written.
+A machine you added yourself is different: each workspace on it gets containers of its own, from
+SAM's default image.
 See the [workspace isolation model](/docs/architecture/security/#workspace-isolation-model).
 
-Everything below — providers, VM sizes, the terminal, stop/restart/delete — describes the **VM** path. If your sessions are starting in seconds and the agent can't run your build tooling, you're on Instant; see [Instant Sessions](/docs/guides/instant-sessions/) for its behavior, limits, and how to pin a runtime explicitly.
+Everything below — providers, VM sizes, stop/restart/delete — describes the **VM** path. If your sessions are starting in seconds and the agent can't run your build tooling, you're on Instant; see [Instant Sessions](/docs/guides/instant-sessions/) for its behavior, limits, and how to pin a runtime explicitly.
 
 ## Where your workspaces run: Bring Your Own Cloud
 
@@ -59,7 +62,11 @@ SAM supports seven providers:
 3. Fill in that provider's form: use the linked provider console to create the credential, paste it in, and save. Hetzner's form can test the token first; Google Cloud offers **Connect with Google** or a service-account JSON key. SAM encrypts the credential at rest and validates it before the first VM is created.
 4. Name the account (for example, Work or Personal). It becomes your default for that provider. A previous default stays connected and shows as **Unattached**.
 
+When a cloud provider explicitly refuses a submitted credential with HTTP 401 or 403, SAM shows the error and keeps the stored credential unchanged. If validation cannot run because the provider is unavailable, the save still succeeds with a validation warning. This applies to personal and project cloud credentials (`prepareCloudCredential` in `apps/api/src/services/credential-request.ts`). DigitalOcean’s account-probe 403 remains a warning: a token can lack `account:read` while retaining permission to manage droplets.
+
 To change your default cloud account later, connect the new one the same way (or select **Replace your … default** under the provider's accounts). **Make default** and **Use in projects…** are for agent accounts only; to give one project its own cloud account, open the project's **Settings → Accounts** and select **Use a cloud account only this project bills to**.
+
+When Hetzner refuses a server-create request because the token or its permissions are invalid, the node immediately shows an error asking you to reconnect the credential. You can delete that failed node even before reconnecting. A timeout, provider outage, or a refused lookup after an earlier create keeps the allocation unresolved until SAM can confirm whether a server exists (`provisionNode` in `apps/api/src/services/node-provisioning.ts`).
 
 Once a provider is connected, SAM uses it automatically when it provisions workspaces. You can connect more than one; which provider and region a workspace lands on is decided by the [compute pool](/docs/guides/compute-pools/) and the work's resource requirements. For per-provider VM sizes, regions, and example pricing, see the [Self-Hosting guide](/docs/guides/self-hosting/#user-vm-costs).
 
@@ -81,24 +88,47 @@ When you start a chat you can optionally choose:
 Claude Code, Codex, Gemini CLI, OpenCode, and Amp are installed with npm and need **Node.js 22 or newer** inside the workspace. If the `node` on your devcontainer's `PATH` is older, or there is no npm, SAM installs Node 22 with `n` before it starts the agent. `n` installs into `/usr/local`, where many images (including the official `node` images) keep their own Node, so your project's commands can end up running on Node 22 in that workspace. To avoid that, make Node 22 or later your devcontainer's default `node`, and SAM installs nothing. If your build needs an older Node, install it alongside with a version manager such as nvm, select it explicitly where your build runs, and tell the agent which version your build uses.
 :::
 
+### Reusing a built devcontainer
+
+After SAM builds a repository's devcontainer for a **Full** workspace, it stores the built image in the
+installation's own R2 bucket. Your next workspace for the same project, repository and devcontainer
+configuration starts its build from that image, even on a new machine, so only changed steps run again.
+Each machine fetches and stores the image directly with a short-lived link
+(`restoreDevcontainerCache` and `saveDevcontainerCache` in
+`packages/vm-agent/internal/bootstrap/devcontainer_cache.go`).
+
+- One image is kept per person, project, repository, configuration and CPU type, so nobody's workspace
+  starts from an image someone else's workspace stored. It is replaced when the build changes. It is
+  removed 30 days after it was last stored, or when the project is deleted.
+- A configuration that only names a ready-made `image`, with no Dockerfile or features, has nothing to
+  store. Docker Compose configurations are not stored either.
+- Storing an image needs Docker's BuildKit builder (`docker buildx`). SAM adds it to machines that use the
+  Linux distribution's own Docker package. If it can't be added, devcontainers still build, without a
+  stored image.
+- The stored image is never required. If it is missing, damaged, too large or slow to arrive, the
+  devcontainer is built from scratch. A build that fails or stalls with it runs once more without it.
+- [Machines people added themselves](/docs/architecture/security/#machines-people-add-themselves) and
+  Instant workspaces do not build repository devcontainers, so they do not use it.
+- Superadmins can turn this off (`devcontainerCache.enabled`) or change the size limit in
+  [Admin → Settings](/docs/guides/admin-settings/). Turning it off takes effect at once. Turning it back on
+  reaches machines created after that. It needs the installation's
+  [R2 access keys](/docs/reference/configuration/); without them, every devcontainer is built from
+  scratch.
+
 ## Using a Workspace Directly
 
 Most work happens through chat, but every workspace also has a direct view for hands-on control.
-To find one, select **Infrastructure** in the main navigation (between **Tools** and **Settings**;
-on a phone, in the menu). It opens the **Nodes** page, which lists each machine with the sessions
-running on it (see [What each machine is using](/docs/guides/compute-pools/#what-each-machine-is-using)).
-Open **Advanced** on a machine for links to its workspaces, or select **Details** to see all of them
+From a project chat, press **⌘K** (**Ctrl+K** on Windows and Linux; on a phone, open the menu and
+choose **Search**), then choose **Go to Workspace** to open the workspace behind that chat.
+
+To browse every workspace instead, select **Infrastructure** in the main navigation (between
+**Tools** and **Settings**; on a phone, in the menu). It opens the **Nodes** page, which lists each
+machine with the sessions running on it (see
+[What each machine is using](/docs/guides/compute-pools/#what-each-machine-is-using)). Open
+**Advanced** on a machine for links to its workspaces, or select **Details** to see all of them
 under **Workspaces**. There's no longer a single list of every workspace; old links to the
 Workspaces page open Nodes. There's no form for creating a workspace by hand: start a project chat
 and SAM provisions one, and old links to the create-workspace form open Nodes.
-
-### Terminal
-
-Open a workspace to get a browser-based terminal — a full interactive shell that behaves like a real terminal.
-
-- **Session persistence** — terminal sessions survive page refreshes
-- **Multiple tabs** — run several shells alongside agent chats
-- **Copy/paste and resize** — standard shortcuts work; the terminal fits the window
 
 ### What SAM sets in the workspace
 
@@ -123,10 +153,13 @@ should handle an unset variable.
 
 ### Agent chat in a workspace
 
-Click **+ New Chat** to start an AI coding session directly in the workspace. If you've connected more than one agent, you can choose which one to use. Each chat runs in its own tab alongside your shells.
+A workspace that a project chat started shows that chat as a tab named **Chat**, and lists it
+under **Sessions** in its sidebar. It is the same conversation as in the project chat, so you can
+talk to the agent from either place.
 
-A workspace that a project chat started also lists that chat under **Sessions** in its sidebar,
-and you can talk to its agent from this page too.
+The **+** menu also lists your agents. Use those entries only in a workspace that no project chat
+started: on a chat's workspace they start an extra agent that gets no tab of its own. To work
+with another agent, start a new project chat instead.
 
 - **To stop the agent**, select the stop button on the chat's row. Closing the chat's tab also
   stops its agent. A chat whose agent isn't running shows its state, such as **sleeping** or
@@ -143,7 +176,7 @@ On a machine's page, each workspace has **Open** (or **Start**, when it's stoppe
 
 ### Stopping
 
-**Stop** a workspace to power down its environment while keeping the record so you can restart later. A stopped workspace no longer uses its machine, but the machine keeps billing while other workspaces run on it, and for its warm period after the last one stops (see [Warm reuse](/docs/guides/compute-pools/#warm-reuse)).
+**Stop** a workspace to power down its environment while keeping the record so you can restart later. A stopped workspace no longer uses its machine, but the machine keeps billing while other workspaces run on it, and for its warm period after the last one stops (see [Warm reuse](/docs/guides/compute-pools/#warm-reuse)). On [your own machine](/docs/guides/own-machines/#when-a-chat-sleeps), **Stop** puts the chat to sleep instead: there is no **Restart**, and you go on by sending a message.
 
 ### Restarting
 
@@ -161,9 +194,14 @@ Restarting starts from a clean checkout. Any uncommitted changes from the previo
 
 A machine's menu (**⋮**) on the Nodes page has **Stop** and **Delete**, and its page has **Stop Node** and **Delete Node** (**Delete Node Only** on a machine that
 hosts [app deployments](/docs/guides/app-deployments/)). Deleting a machine deletes its server at
-your cloud provider. SAM can take a while to finish, and it waits on purpose while something on the
+your cloud provider. A machine you added yourself has **Remove** instead, and is only removed from SAM. Its chats end in SAM at once. What they still run
+on the machine stops within about two minutes, or as soon as it is back online, and their files stay on it. To take SAM and those files off it, run
+`sudo /opt/sam/bin/vm-agent machine uninstall` there. Deleting a server can take a while, and it waits on purpose while something on the
 machine still needs keeping; a red line on the machine says why. If a machine stays for a long time,
 see [A node won't go away](/docs/guides/session-troubleshooting/#a-node-wont-go-away).
+
+Chats that were open on a removed machine end, and each says why. Sleeping chats go on from their backup if
+another machine is available, for up to seven days by default.
 
 ## Machine sizing
 

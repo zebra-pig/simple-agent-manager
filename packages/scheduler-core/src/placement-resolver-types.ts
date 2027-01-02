@@ -11,7 +11,7 @@ import type {
   DefaultCapacityPoolEffectiveState,
   PlacementRolloutDiagnostic,
   ResolvedResourceReservation,
-  ResourceRequirements,
+  ResourceDefaults,
   ResourceRequirementsSource,
   ResourceResolutionInput,
   TaskMode,
@@ -122,8 +122,8 @@ export interface TaskStartPlacementInput {
   workloadRole?: CapacityWorkloadRole;
   resolvedReservationOverride?: ResolvedResourceReservation | null;
   placementSettings?: CapacityPoolPlacementSettings | null;
-  platformDefaults?: Required<ResourceRequirements>;
-  legacyWorkloadMapping?: Record<VMSize, Required<ResourceRequirements>>;
+  platformDefaults?: ResourceDefaults;
+  legacyWorkloadMapping?: Record<VMSize, ResourceDefaults>;
   validateLocation?: boolean;
   runtimeDecision?: WorkspaceRuntimeDecision | null;
 }
@@ -238,9 +238,14 @@ export interface TaskStartCapacityPoolSelection {
   workloadRole: CapacityWorkloadRole;
   poolSnapshot: CapacityPlacementSnapshot;
   candidates: TaskStartCapacityCandidate[];
+  /** Registered machines that are members of this pool. Absent on older persisted selections. */
+  machineCount?: number;
+  /** Whether the pool has a connected cloud account, usable for this run or not. */
+  hasCloudAccount?: boolean;
 }
 
 export interface CapacityAwareNodePlacementRow {
+  nodeClass?: string | null;
   vmSize: string | null;
   vmLocation: string | null;
   cloudProvider: string | null;
@@ -276,9 +281,15 @@ export interface PlacementCredentialAttribution {
   credentialAttributionSource: CredentialSource;
 }
 
-export interface TaskStartPlacementWithCredential extends PlacementCredentialAttribution {
+export interface TaskStartPlacementWithCredential extends Omit<
+  PlacementCredentialAttribution,
+  'effectiveProvider'
+> {
+  /** Null when the run can only go to a registered machine, which no cloud provider bills. */
+  effectiveProvider: CredentialProvider | null;
   placement: TaskStartPlacement;
-  credential: PlacementCredentialSourceResult;
+  /** Null when the run can only go to a registered machine. */
+  credential: PlacementCredentialSourceResult | null;
   capacityPoolSelection: TaskStartCapacityPoolSelection | null;
   quotaCredentialSource: CredentialSource;
   capacityPlacementSnapshot: CapacityPlacementSnapshot | null;
@@ -289,6 +300,7 @@ export type PlacementResolutionErrorCode =
   | 'invalid-location'
   | 'invalid-resource-requirements'
   | 'invalid-credential-attribution'
+  | 'no-matching-os'
   | 'no-eligible-capacity-candidate';
 
 /** Preserve the placement producer's cause so wake callers can choose a recovery action. */

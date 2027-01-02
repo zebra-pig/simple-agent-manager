@@ -15,6 +15,7 @@ func (s *Server) Start() error {
 	s.startNodeHealthReporter()
 	s.startAcpHeartbeatReporter()
 	s.startResourceGuard()
+	s.startWorkspaceNetworkListener()
 	s.resourceHistoryStarted.Store(true)
 	s.startAllResourceHistoryCollectors()
 
@@ -95,14 +96,20 @@ func (s *Server) StopAllWorkspacesAndSessions() {
 	s.workspaceMu.Lock()
 	workspaceIDs := make([]string, 0, len(s.workspaces))
 	for id, runtime := range s.workspaces {
-		runtime.PTY.CloseAllSessions()
 		runtime.Status = "stopped"
 		runtime.UpdatedAt = nowUTC()
 		workspaceIDs = append(workspaceIDs, id)
 	}
 	s.workspaceMu.Unlock()
 
+	if s.remembersSessions() {
+		s.beginEndingAgents()
+	}
 	for _, workspaceID := range workspaceIDs {
+		if s.remembersSessions() {
+			s.endAgentsUntilNextStart(workspaceID)
+			continue
+		}
 		if s.agentSessions != nil {
 			sessions := s.agentSessions.List(workspaceID)
 			for _, session := range sessions {

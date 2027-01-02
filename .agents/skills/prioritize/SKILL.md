@@ -10,12 +10,12 @@ Read the full workflow from `.claude/commands/prioritize.md` and execute it.
 ## Quick Summary
 
 1. **Step 0 — Reconcile (GATE, run FIRST)** — cross-check every candidate against merged code
-   (`git log --grep`, `gh pr list --state merged`). Drop SHIPPED, re-scope PARTIAL, admit only
+   (`git log --grep`, `gh pr list --state merged` through `exec_with_secrets` with `github: { access: "read" }`). Drop SHIPPED, re-scope PARTIAL, admit only
    OPEN work to ranking. SAM idea/task `status` and `priority` fields are unreliable — trust the
    code on main over the board.
 2. **Step 1 — Gather signal** — four tiers, highest authority first: human intent (policies,
    knowledge, in-session asks) → production reality (incidents, CI, open PRs) → curated backlog
-   (ideas, `tasks/backlog/`) → strategic direction (CLAUDE.md Recent Changes, SAM project knowledge).
+   (ideas, `tasks/backlog/`) → strategic direction (`/changelog`, SAM project knowledge).
 3. **Step 2 — Rank survivors** — impact (×multiplier for security/data-integrity), evidence
    quality, effort/blast radius, reversibility, strategic fit, in-flight duplication. Security/
    correctness bugs and anything broken in prod jump the queue.

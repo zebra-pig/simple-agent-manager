@@ -94,7 +94,7 @@ func newStandaloneCredentialExchange(t *testing.T, workspaceID string, mintStatu
 	t.Cleanup(func() { _ = bootstrap.RemoveCredentialHelperFromHost(workspaceID) })
 
 	exchange.helperPath = filepath.Join(t.TempDir(), "git-credential-sam")
-	if err := writeStandaloneGitCredentialHelper(exchange.helperPath, 5*time.Second, exchangeToken); err != nil {
+	if err := writeStandaloneGitCredentialHelper(exchange.helperPath, 5*time.Second, exchangeToken, testHelperEndpoint); err != nil {
 		t.Fatalf("write credential helper: %v", err)
 	}
 	return exchange
@@ -123,7 +123,7 @@ func (e *standaloneCredentialExchange) lastRequestQuery() url.Values {
 // credential helper through GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n,
 // which git consults before any helper a test configures.
 func hermeticEnv(overrides ...string) []string {
-	scrubbed := []string{"SAM_WORKSPACE_ID", "SAM_GIT_CREDENTIAL_ENDPOINT", "VM_AGENT_PORT", "GH_TOKEN", "GITHUB_TOKEN", "SSH_ASKPASS"}
+	scrubbed := []string{"SAM_WORKSPACE_ID", "SAM_GIT_CREDENTIAL_ENDPOINT", "VM_AGENT_PORT", "GH_TOKEN", "GITHUB_TOKEN", "SAM_GITHUB_TOKEN_INJECTED", "SSH_ASKPASS"}
 	env := make([]string, 0, len(os.Environ())+len(overrides))
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")

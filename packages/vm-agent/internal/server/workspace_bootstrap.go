@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -10,12 +11,15 @@ import (
 	"github.com/workspace/vm-agent/internal/bootlog"
 	"github.com/workspace/vm-agent/internal/bootstrap"
 	"github.com/workspace/vm-agent/internal/config"
-	"github.com/workspace/vm-agent/internal/pty"
+	"github.com/workspace/vm-agent/internal/persistence"
 )
+
+// runBootstrap is the legacy boot-time workspace setup; tests replace it.
+var runBootstrap = bootstrap.Run
 
 // initializeBootWorkspace runs before HTTP serving and restores the durable
 // eviction fence even for the legacy workspace prepopulated from node config.
-func (s *Server) initializeBootWorkspace(cfg *config.Config, ptyManager *pty.Manager) error {
+func (s *Server) initializeBootWorkspace(cfg *config.Config) error {
 	if cfg.WorkspaceID != "" {
 		s.workspaces[cfg.WorkspaceID] = &WorkspaceRuntime{
 			ID:                  cfg.WorkspaceID,
@@ -34,14 +38,39 @@ func (s *Server) initializeBootWorkspace(cfg *config.Config, ptyManager *pty.Man
 			ChatSessionID:       strings.TrimSpace(cfg.ChatSessionID),
 			TaskID:              strings.TrimSpace(cfg.TaskID),
 			Lightweight:         cfg.IsStandaloneMode(),
-			PTY:                 ptyManager,
+		}
+		if s.store.CallbackEncryptionUnavailable() {
+			runtime := s.workspaces[cfg.WorkspaceID]
+			runtime.CallbackToken = ""
+			runtime.MetadataUnavailable = true
+			runtime.Status = "error"
+			return nil
 		}
 		meta, err := s.store.GetWorkspaceMetadata(cfg.WorkspaceID)
+		if errors.Is(err, persistence.ErrCallbackEncryptionUnavailable) {
+			runtime := s.workspaces[cfg.WorkspaceID]
+			runtime.CallbackToken = ""
+			runtime.MetadataUnavailable = true
+			runtime.Status = "error"
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("read initial workspace eviction state: %w", err)
 		}
 		if meta != nil {
 			s.workspaces[cfg.WorkspaceID].EvictionGeneration = meta.EvictionGeneration
+			if cfg.ResumeSessionsOnStart {
+				runtime := s.workspaces[cfg.WorkspaceID]
+				// The workspace's own callback token: cfg.CallbackToken is only the node's.
+				runtime.CallbackToken = firstNonEmpty(meta.CallbackToken, cfg.CallbackToken)
+				// All that SAM's create call said about the repository. The Git credential checks
+				// refuse a workspace that knows only part of it.
+				runtime.RepoProvider, runtime.CloneURL = meta.RepoProvider, meta.CloneURL
+				runtime.RepositoryHost, runtime.RepositoryPath = meta.RepositoryHost, meta.RepositoryPath
+				runtime.InternalGitURL = meta.InternalGitURL
+				runtime.BaseBranch = firstNonEmpty(meta.BaseBranch, cfg.BaseBranch)
+				runtime.DefaultBranch = meta.DefaultBranch
+			}
 			s.workspaces[cfg.WorkspaceID].ProjectID = firstNonEmpty(meta.ProjectID, cfg.ProjectID)
 			s.workspaces[cfg.WorkspaceID].ChatSessionID = firstNonEmpty(meta.ChatSessionID, cfg.ChatSessionID)
 			if meta.Evicted {
@@ -71,6 +100,10 @@ func (s *Server) BootstrapWorkspace(ctx context.Context, cfg *config.Config, rep
 			slog.Info("Skipping bootstrap for removed workspace", "workspace", cfg.WorkspaceID)
 			return nil
 		}
+		if s.store != nil && s.store.CallbackEncryptionUnavailable() {
+			slog.Error("Skipping boot workspace bootstrap while its credential key is unavailable; node management remains active")
+			return nil
+		}
 		snapshot, err := s.refreshWorkspaceEvictionState(runtime)
 		if err != nil {
 			return err
@@ -80,9 +113,10 @@ func (s *Server) BootstrapWorkspace(ctx context.Context, cfg *config.Config, rep
 			return nil
 		}
 	}
-	if err := bootstrap.Run(ctx, cfg, reporter); err != nil {
+	if err := runBootstrap(ctx, cfg, reporter); err != nil {
 		return err
 	}
 	s.UpdateAfterBootstrap(cfg)
+	s.startGitHubCLIInstall(cfg.WorkspaceID, *cfg)
 	return nil
 }

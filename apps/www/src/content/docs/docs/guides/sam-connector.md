@@ -60,7 +60,7 @@ while your access lasts.
      <source media="(max-width: 40em)" srcset="/images/docs/connector-access-mobile.png 2x" />
      <img
        src="/images/docs/connector-access.png"
-       alt="Settings, Access tab. Under the heading &quot;Connect an AI app&quot; and the line &quot;Use SAM from Claude, ChatGPT, or your coding assistant. Each app asks you to approve access.&quot;, the Connector URL https://api.example.com/connect/mcp sits in a box with a Copy URL button, followed by an &quot;Add to Claude&quot; button and two collapsed sections, &quot;Connect ChatGPT&quot; and &quot;Claude Code and Codex&quot;. Below, &quot;Connected apps&quot; lists ChatGPT with the permissions sam.read, sam.write and offline_access, when it was connected and last used, and a Revoke button."
+       alt="Settings, Access tab. Under the heading &quot;Connect an AI app&quot; and the line &quot;Use SAM from Claude, ChatGPT, or your coding assistant. Each app asks you to approve access.&quot;, the Connector URL https://api.example.com/connect/mcp is shown next to a Copy URL button, followed by an &quot;Add to Claude&quot; button and two collapsed sections, &quot;Connect ChatGPT&quot; and &quot;Claude Code and Codex&quot;. Below, &quot;Connected apps&quot; lists ChatGPT with the permissions sam.read, sam.write and offline_access, when it was connected and last used, and a Revoke button."
      />
    </picture>
 
@@ -105,7 +105,7 @@ Starting work from your app creates a VM or an [Instant](/docs/guides/instant-se
 workspace, which costs what it would anywhere else. The app chooses an agent profile (it can list
 yours), or your project's default agent settings apply. A profile set to **Cloud VM** or **Instant
 container** decides where the work runs; with an **Auto** profile, or none, it runs on a VM when you
-or the project has a cloud credential connected, and on Instant otherwise. To stop runaway use, each person can start 10 pieces of
+or the project has a cloud credential connected or a machine of yours is in the pool, and on Instant otherwise. To stop runaway use, each person can start 10 pieces of
 work an hour and 50 a day through the Connector unless your administrator changed the limits.
 
 The app can also pick a different model, and an effort level, for one piece of work. That changes

@@ -87,7 +87,13 @@ The read-only `ops_*` tools (`ops_find_anomalies`, `ops_list_nodes`, `ops_get_no
 
 Project eventing uses a pull loop over the canonical ProjectData `project_event_*` tables. Agents create a short-lived subscription with `create_project_event_subscription`, using v1 exact/set filters for `source`, `eventType`, `subjectType`, `subjectId`, and `severity`; recover existing subscriptions with `list_project_event_subscriptions`; inspect or cancel with `get_project_event_subscription` and `cancel_project_event_subscription`. Project, task, session, workspace, owner, and agent identity come from the verified MCP token, not tool arguments.
 
-`dispatch_task` accepts modern VM workload input through `resourceRequirements` with optional `minVcpu`, `minMemoryGb`, `minDiskGb`, and `exclusiveNode`. Known numeric fields must be finite and non-negative; `exclusiveNode: false` is preserved. Deprecated `vmSize` remains accepted as a legacy compatibility hint and is not expanded into hardware by the client or MCP handler.
+`dispatch_task` accepts `resourceRequirements` with optional `minVcpu`, `minMemoryGb`, `minDiskGb`, `exclusiveNode` and `requiredOs`. Omit `requiredOs` to inherit, use `"any"` to clear a restriction, or require `"linux"` or `"macos"`. Known numeric fields must be finite and non-negative. SAM preserves `exclusiveNode: false`. Deprecated `vmSize` remains accepted as a legacy compatibility hint.
+
+The dispatch prototype also accepts `model`, `effort`, `systemPromptAppend`, and `agentConfigurationId`. Explicit settings override skill, profile and project settings. Account precedence is explicit account, profile attachment, project attachment, then user default. Use `workspace_read` method `accounts` to list the launching user's own accounts, recorded usage and profile attachments (including paused attachments marked `active: false`); an optional `agentType` filters the accounts. Copy the opaque account `id` into `agentConfigurationId`. Accounts of other users, paused accounts and incompatible agent/provider choices are refused before task creation; an unusable explicit account never silently falls back. Implementation: `resolveDispatchRunSettings`, `validateRunAgentConfiguration` and `listDispatchAccounts` under `apps/api/src/services/`.
+
+The workspace MCP and built-in SAM dispatch tools support these overrides. Instant dispatch uses the same resolution. Both `retry_subtask` tools retain the prior account and settings unless explicitly replaced, and accept a new `agentProfileId`. Retry currently starts VM tasks only; retrying an Instant task is explicitly refused. Dispatch a new Instant task with the desired settings instead. Children resolve their own accounts and do not inherit a parent's explicit account override. Sleep/wake keeps the task's account and saved settings. `tasks_read` method `get` returns a `run` object distinguishing resolved settings from a recorded started session; account names are visible only to the launching person (`packages/operations/src/task-run-info.ts`).
+
+Permission mode, GitHub policies and tool scopes are security-related and cannot be changed through these fields. `maxTurns` and `timeoutMinutes` are explicitly unsupported in this prototype because runtime enforcement is inconsistent. Subscription model entitlement may only become known when the provider runs the model. Scheduled `start_session` actions remain profile/skill-only and reject per-run fields; durable scheduled override validation and retry policy are outside this prototype.
 
 `dispatch_task` also accepts an optional `coordinationChannel`: an ordinary project event channel name (`agent-dm.` is reserved) shared by a feature's agents. When omitted, the child inherits the dispatching task's channel, so every descendant shares one channel; `retry_subtask` and session recovery copy it onto replacement tasks. The child's description gains a short "Coordination channel" section and `get_instructions` returns `task.coordinationChannel` with guidance. Channels stay project-visible, so this routes work and is not an access boundary. Implementation: `parseCoordinationChannelParam` in `apps/api/src/routes/mcp/dispatch-coordination-channel.ts`.
 
@@ -249,6 +255,12 @@ Notes for client developers:
   `nextCursor` continues all three. `sam_inbox_list`, `sam_inbox_count`, `sam_inbox_item_get`,
   `sam_inbox_answer` and `sam_inbox_archive` read and act on single inbox items. Secret values
   cannot be supplied through an app: `sam_inbox_answer` only declines a secret request.
+- `sam_inbox_item_get` returns the item with its conversation and its files. Pass the
+  conversation's `nextReplyCursor`, `nextResponseCursor` or `nextUpdateCursor` back as
+  `replyCursor`, `responseCursor` or `updateCursor` to read on. The list of files gives way to
+  the response size limit before the item does: the newest files that fit are listed, and
+  `item.filesTruncated` says when older ones are not (`fitItemFiles()` in
+  `packages/operations/src/inbox-item-files.ts`).
 - `sam_team_status` takes one of `taskId`, `sessionId` or `channel`. A team too large for one
   response lists as many tasks as fit (`truncated`, `omitted`) and shortens agent text only when
   that lists more (`agentTextShortenedTo`); `counts` and `usage` cover every task read. A task
@@ -386,11 +398,11 @@ Get workspace details including status, node info, and URLs.
 
 ### `POST /api/workspaces/:id/stop`
 
-Permanently stop a running workspace and delete any retained persistent-session snapshot. Use sleep when the same chat must be resumable.
+Stop a running workspace. On a rented VM this returns `{ "status": "stopping" }`; use sleep when the same chat must be resumable. On [your own machine](/docs/guides/own-machines/#when-a-chat-sleeps) Stop sleeps the chat and returns `{ "status": "sleeping", "workspaceId", "chatSessionId", "snapshotExpiresAt" }`. If the chat cannot be saved it returns `409` (or `422 SNAPSHOT_SIZE_LIMIT`) with what to do instead, and `503` when the machine could not be reached during the save or the chat was saved but the machine-side stop has not finished yet (SAM retries that stop); a machine that is not running or not healthy returns `400`.
 
 ### `POST /api/workspaces/:id/sleep`
 
-Checkpoint the workspace's agent HOME, harness identity, exact Git checkout, and repository work in progress, verify the snapshot, and put the session to sleep. Git state includes the saved `HEAD`, branch or detached state, canonical upstream metadata, clean local-only commits, working tree, and index. VM compute is stopped only after SAM re-verifies the durable manifest and every artifact the manifest still claims. A complete snapshot restores and validates that state; if the saved Git state cannot be recreated, wake reports explicit degraded recovery instead of success on a different commit. Sleep requires a complete final snapshot (`verifyAndBeginSleepTeardown` in `apps/api/src/services/session-sleep-execution.ts`). If the final checkpoint is degraded, or stops reporting progress and is recorded as degraded, the sleep request fails and the workspace stays awake. SAM then retries automatically, within the bounded sleep-failure budget (`SESSION_SLEEP_FAILURE_MAX_ATTEMPTS`, `SESSION_SLEEP_FAILURE_MAX_ELAPSED_MS`); after that SAM releases the idle runtime anyway, sleeping on a verified Git recovery point when there is one and otherwise keeping only the transcript and successful backups ([SAM could not save a complete snapshot](/docs/guides/session-troubleshooting/#sam-could-not-save-a-complete-snapshot)). A session that already sleeps on an older degraded snapshot still wakes and reports the reduced restore state. Sending a follow-up in the same chat wakes the session during the seven-day retention window.
+Checkpoint the workspace's agent HOME, harness identity, exact Git checkout, and repository work in progress, verify the snapshot, and put the session to sleep. Git state includes the saved `HEAD`, branch or detached state, canonical upstream metadata, clean local-only commits, working tree, and index. VM compute is stopped only after SAM re-verifies the durable manifest and every artifact the manifest still claims. A complete snapshot restores and validates that state; if the saved Git state cannot be recreated, wake reports explicit degraded recovery instead of success on a different commit. Sleep requires a complete final snapshot (`verifyAndBeginSleepTeardown` in `apps/api/src/services/session-sleep-execution.ts`). If the final checkpoint is degraded, or stops reporting progress and is recorded as degraded, the sleep request fails and the workspace stays awake. SAM then retries automatically, within the bounded sleep-failure budget (`SESSION_SLEEP_FAILURE_MAX_ATTEMPTS`, `SESSION_SLEEP_FAILURE_MAX_ELAPSED_MS`); after that SAM releases the idle runtime anyway, sleeping on a verified Git recovery point when there is one and otherwise keeping only the transcript and successful backups ([SAM could not save a complete snapshot](/docs/guides/session-troubleshooting/#sam-could-not-save-a-complete-snapshot)). A session that already sleeps on an older degraded snapshot still wakes and reports the reduced restore state. Sending a follow-up in the same chat wakes the session while its save is kept (seven days by default, `sessionSnapshots.keepDays`).
 
 This request, the chat's **Sleep** button (`POST /api/projects/:id/sessions/:sessionId/sleep`) and `sam chat sleep` are explicit sleeps, and an explicit sleep does not wait for the agent. If the agent is still in a turn, SAM first cancels it the way the chat's **Stop** button does: the agent process is stopped (SIGTERM, then SIGKILL if it does not exit) and restarted idle, and the turn ends as cancelled. The turn is not continued after wake. If the sleep then fails, the chat keeps a working agent (`endAgentTurnForRequiredSleep` in `apps/api/src/services/session-sleep-required-turn-end.ts`). If SAM cannot reach the agent, the request fails, and SAM keeps retrying the same sleep without waiting for the turn until it succeeds or the bounded fallback releases the runtime.
 
@@ -402,14 +414,15 @@ sleep, including a repeat after sleep has completed, returns `200` with `status:
 The chat route translates expected outcomes in `registerChatSessionControlRoutes`
 (`apps/api/src/routes/chat-session-controls.ts`):
 
-| Status                    | Condition                                                      | Message                                                                                                        |
-| ------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `409 CONFLICT`            | Another sleep owns the claim                                   | Sleep is already in progress. Wait a moment and try again.                                                     |
-| `409 CONFLICT`            | No resumable agent session                                     | This workspace has no agent session to save. Start an agent before trying to sleep.                            |
-| `409 CONFLICT`            | Snapshot acceptance or progress window elapsed                 | The workspace snapshot is still being saved. Wait a moment and try again.                                      |
-| `409 CONFLICT`            | Hibernate acknowledgement timed out                            | The workspace took too long to acknowledge sleep. It may still be saving; wait a moment and try again.         |
-| `409 CONFLICT`            | Final snapshot incomplete                                      | Sleep could not save a complete snapshot. The required sleep will retry automatically; try again shortly.      |
-| `422 SNAPSHOT_SIZE_LIMIT` | Manifest reports a file threshold or total size budget refusal | Sleep could not save all files because the snapshot size limit was exceeded. Reduce large files and try again. |
+| Status                    | Condition                                                 | Message                                                                                                        |
+| ------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `409 CONFLICT`            | Another sleep owns the claim                              | Sleep is already in progress. Wait a moment and try again.                                                     |
+| `409 CONFLICT`            | No resumable agent session                                | This workspace has no agent session to save. Start an agent before trying to sleep.                            |
+| `409 CONFLICT`            | Snapshot acceptance or progress window elapsed            | The workspace snapshot is still being saved. Wait a moment and try again.                                      |
+| `409 CONFLICT`            | Hibernate acknowledgement timed out                       | The workspace took too long to acknowledge sleep. It may still be saving; wait a moment and try again.         |
+| `409 CONFLICT`            | The chat was used, or saved again, during the final save  | Sleep was cancelled because this chat was used or saved again in the meantime. Try again when it is idle.      |
+| `409 CONFLICT`            | Final snapshot incomplete                                 | Sleep could not save a complete snapshot. The required sleep will retry automatically; try again shortly.      |
+| `422 SNAPSHOT_SIZE_LIMIT` | Session state or repository changes exceed the size limit | Sleep could not save all files because the snapshot size limit was exceeded. Reduce large files and try again. |
 
 These responses retain the existing required-sleep retries and eventual compute release;
 a refusal does not cancel the required sleep or promise that files were saved. The web chat
@@ -421,7 +434,7 @@ The existing configurable budgets are unchanged: hibernate acknowledgement uses
 `SESSION_SNAPSHOT_PROGRESS_IDLE_TIMEOUT_MS` (default 2 minutes), with polling controlled by
 `SESSION_SNAPSHOT_POLL_INTERVAL_MS` (default 1 second). Each has a `DEFAULT_*` code constant
 in `node-agent.ts` or `session-sleep-snapshot-wait.ts`. The progress window measures silence,
-not total capture time. At the default 256 MiB snapshot size limit, an upload at 1 MiB/s
+not total capture time. At the default 1 GiB snapshot size limit, an upload at 4 MiB/s
 needs 256 seconds before capture/verification overhead; a 5-second acknowledgement timeout
 cannot prove that capture failed. The route therefore reports a retryable result rather than
 calling a slow capture an internal fault. Episode failure limits and automatic cleanup remain
@@ -499,7 +512,7 @@ Each context groups linked resources into capped lists with `items`, `total`, `t
 
 ## Resource history
 
-Retained CPU, memory, I/O, and out-of-memory observations for VM-backed workspaces. Requires project access. See [Session Resource History](/docs/guides/session-resources/) for how to read the values.
+Retained CPU, memory, I/O, and out-of-memory observations for VM-backed workspaces and chats on people's own machines. Requires project access. See [Session Resource History](/docs/guides/session-resources/) for how to read the values.
 
 | Method | Endpoint                                                     | Purpose                            |
 | ------ | ------------------------------------------------------------ | ---------------------------------- |
@@ -509,9 +522,29 @@ Retained CPU, memory, I/O, and out-of-memory observations for VM-backed workspac
 
 All three return `{ summary, chunks }`, where `summary` carries the session's peaks, sample and gap counts, I/O totals, OOM count, and nullable `agentProfileId`, `skillId`, and `agentType` attribution. SAM resolves those attribution fields from server-owned records scoped to the same project and workspace; upload values cannot override them. `memoryWorkingSetMeanBytes` and `memoryWorkingSetPeakBytes` exclude reclaimable inactive file cache and are the sizing figures; they are `null` for history uploaded by older VM agents. `memoryMeanBytes`, `memoryPeakBytes`, and `memoryKernelPeakBytes` remain cache-inclusive for comparison. `chunks` is the index of retained time slices, newest first and capped at `WORKSPACE_RESOURCE_LIST_LIMIT` (24) with no cursor or offset — `?chunkId=` still resolves a chunk outside that window, but nothing enumerates the older IDs. Add `?chunkId=` to include a `detail` object with that chunk's samples and tool-correlation spans, downsampled to `WORKSPACE_RESOURCE_DETAIL_MAX_POINTS` (720) with spikes preserved. Each sample can include `memoryWorkingSetBytes`; when it is absent, that sample's working set is unknown rather than zero. Each `detail.toolSpans` entry may include an ACP `kind` and metadata-provided `toolName`; either can be absent in history from older VM agents. Tool names are capped by `WORKSPACE_RESOURCE_TOOL_NAME_MAX_BYTES` (256 by default).
 
-Samples are workspace-cgroup observations, not per-process attribution. Stored payloads deliberately exclude prompts, tool-call titles, commands, tool inputs and arguments, tool output, file paths, environment values, and secrets; tool-call IDs are hashed. A tool name identifies the tool implementation, such as `Bash`, without exposing what it ran. Instant (Cloudflare Container) sessions have no resource history: the response is `200` with `summary: null` and an empty `chunks` array.
+Samples cover a whole workspace (its cgroup, or all processes of the chat on a person's own Mac), not single processes. A Mac reports no disk I/O and no out-of-memory kills: those fields are `0` there, which means unknown. Stored payloads deliberately exclude prompts, tool-call titles, commands, tool inputs and arguments, tool output, file paths, environment values, and secrets; tool-call IDs are hashed. A tool name identifies the tool implementation, such as `Bash`, without exposing what it ran. Instant (Cloudflare Container) sessions have no resource history: the response is `200` with `summary: null` and an empty `chunks` array.
 
 ### Session timeline
+
+Linux workspace samples can include `networkReceivedBytes` and `networkSentBytes`. Missing values
+mean unmeasured intervals. Totals cover measured intervals only.
+
+`GET /api/projects/:id/network-audit` requires project access and returns `retentionDays`, `coverage`,
+`truncated`, `rows` (HTTPS destinations) and `previews` (incoming web preview counts). Timestamps
+are epoch milliseconds. See [Network activity](/docs/guides/session-resources/#network-activity)
+for automatic collection, scope and retention.
+
+Use the optional `filter` query parameter to match a host substring, preview country or exact port
+within the latest 100 uploads. `matchingDestinations` and `matchingSources` count matches before
+the display limit. In `sessions_read`, use `method: "resource_history"`, `projectNetworkAudit: true`
+and optional `networkAuditFilter`.
+
+`POST /api/projects/:id/workspace-network-audit` accepts a node or workspace callback token.
+The JSON body carries `workspaceId`, `nodeId` (required for node tokens), `chunkSequence`,
+`startedAt`, `endedAt` and `networkAudit` with `rows`, optional `previews` and `truncated`.
+Each outgoing row may include its originating `sessionId`. Preview counts are workspace-wide.
+A successful write returns 200. Retry the same batch on 503 (clock ahead) or storage failure.
+A 410 means the report has expired. This callback is independent of resource history uploads.
 
 The Resources drawer reads a whole chat session through two endpoints, both scoped to the project and session in the path.
 
@@ -578,6 +611,32 @@ bypass the queued fallback for a stock Claude ACP. The control plane calls
 prompt returns its existing receipt, and with a different prompt returns `409`. The VM agent bounds
 one steering request to the adapter with `ACP_STEER_TIMEOUT` (default `20s`).
 
+### Files sent in a chat
+
+`GET` or `HEAD /api/projects/:id/sessions/:sessionId/attachments/:uploadId` returns a file a
+person sent in that chat, in a message or an inbox reply
+(`apps/api/src/routes/chat-attachments.ts`). It needs `task:read` on the project, so any active
+member who can read the chat can read its files, a teammate's uploads included. The file is the
+copy `keepChatAttachments` (`apps/api/src/services/chat-attachments.ts`) made just before the
+message was accepted.
+
+- Without `download`, a picture (PNG, JPEG, GIF, WebP, AVIF), a video, audio or a PDF is served
+  inline under the file serving policy (`inlinePreviewResponseHeaders`). `?maxBytes=N` lowers the
+  inline size ceiling (`FILE_PREVIEW_MAX_BYTES`, 50 MB by default) for that request and cannot
+  raise it.
+- `?download=1` serves any kept file as an attachment with `nosniff`. It sends the stored content
+  type, or `application/octet-stream` for a type a browser could run (`downloadResponseHeaders`).
+- A `GET` for an inline file honours a single `Range`: `206` with `Content-Range`, or `416` with
+  `Content-Range: bytes */<size>` when the range starts past the end. `HEAD` returns the same
+  status and headers as a whole-file `GET`, with no body, and ignores `Range`.
+- `400`: the type is not shown inline, the file is larger than the inline ceiling, a file named as
+  a PDF does not start with the PDF signature, or `maxBytes` is not a positive integer. In the
+  first three cases, `?download=1` still serves the file.
+- `404`: the chat is not in that project, the upload id was not sent in that chat, or no copy is
+  kept.
+
+Responses that describe or carry a file are `Cache-Control: private, no-store`.
+
 ### Agent requests
 
 The permission requests, questions, and links an agent puts in a chat while it waits (see [When the Agent Needs You](/docs/guides/chat-features/#when-the-agent-needs-you)).
@@ -605,9 +664,32 @@ approvals. Nothing is copied.
 | GET    | `/api/inbox/count`                                  | `{ needsYou, blocking }`: items you can act on |
 | GET    | `/api/projects/:projectId/inbox`                    | One project's items (same query parameters)    |
 | GET    | `/api/projects/:projectId/inbox/count`              | One project's counts                           |
-| GET    | `/api/projects/:projectId/inbox/items/:ref`         | One item; `?context=true` adds the transcript  |
+| GET    | `/api/projects/:projectId/inbox/items/:ref`         | One item, its conversation and its files       |
 | POST   | `/api/projects/:projectId/inbox/items/:ref/answer`  | Answer it through the path its store uses      |
 | POST   | `/api/projects/:projectId/inbox/items/:ref/archive` | Close it; no agent is told                     |
+
+The item read returns `{ item, conversation, context }`. `conversation` holds the replies, the
+agent's responses and the notes of its edits, with `nextReplyCursor`, `nextResponseCursor` and
+`nextUpdateCursor`; pass them back as `replyCursor`, `responseCursor` and `updateCursor` to read
+more. It is `null` for someone who can see the item but cannot read its chat. The first read (no
+cursor) also returns `files`: the item's Library files from the ask and the responses, newest
+first, one row per file, each with `link`, `addedAt` and `source`, at most `inbox.itemFilesMax`.
+`?context=true` adds the chat messages around the ask (`getInboxItem`,
+`packages/operations/src/inbox-item-core.ts`): `context.before` and `context.since.messages`, each
+`{ id, role, content, createdAt, truncated, origin, toolMetadata, toolMetadataOmitted }`. `origin`
+is `system` for a prompt SAM injected. `toolMetadata` is what the chat stored beside a user-role
+message (yours, a teammate's or one SAM delivered): the files sent with it, who sent it, a SAM
+notice. The app uses it to draw the message as the chat does (`readAskContext`,
+`apps/api/src/services/inbox/ask-context.ts`); agent replies never carry it. On this route it is
+always stated for a user-role message and is `null` when there is none; the app does not draw a
+user-role message that arrives without it (`contextTurns`,
+`apps/web/src/components/inbox/inbox-context-items.ts`). When it is larger than the per-message text limit
+(`connector.transcriptMessageChars`) it is `null` and `toolMetadataOmitted` is `true`
+(`userMessageMetadata`, `packages/project-data/src/do/logical-transcript-model.ts`): the app then
+shows a line linking to the chat instead of the message, because without it a message SAM
+delivered could not be told from your own. Only this route returns either field:
+`sam_inbox_item_get` (`samInboxItemGet`, used by the Connector) leaves them out
+(`getInboxItem`), and an agent's `inbox_read` `get` returns no Context.
 
 A human task (`ask:<id>` of kind `task`) adds its own routes beside these
 (`apps/api/src/routes/inbox-tasks.ts`, operations in `packages/operations/src/inbox-task-core.ts`).
@@ -631,7 +713,9 @@ The list takes `filter` (`needs_you` by default: open items you can act on; `blo
 `reviews`, or `archived`), `limit` (default `inbox.listPageSize`, at most `inbox.listPageMax`) and
 `cursor`, and returns `{ items, nextCursor, skipped }`. Items with a live deadline (permission
 requests, asks with a due time) come first, then the ones an agent is stopped on, then the rest,
-oldest first; one chat's items stay together (`stackKey`). `skipped` counts stored rows on the page
+oldest first; one chat's items stay together (`stackKey`). `archived` is newest activity first
+instead (the latest of when the item was closed, replied to, or acted on by the agent after a
+reply), with each chat placed by its newest item; list items carry that time as `activityAt`. `skipped` counts stored rows on the page
 that could not be read. You see an ask assigned to you (or a team ask; one another member took
 is listed but is not counted as needing you), questions in
 chats you created, secret requests your agents made (and, when the member whose agent asked
@@ -645,7 +729,8 @@ Each item has a `ref` naming its store (`ask:<id>`, `attention:<sessionId>:<mark
 `approval`, `review`, `result`, `task`, `error`), project and chat, `title` and `body` (agent text, untrusted),
 `blocking`, `agentState` (`waiting`, `working`, `finished`, `not_started`, `unknown`), `status`,
 `createdAt`, `updatedAt`, `failureCount` (error items only, otherwise `null`), `expiresAt`, `dueAt`,
-`links`, `canAct`, and `answerSpec`, which says what an answer
+`links`, `fileCount` (distinct Library files on the ask and in the responses; `filesTruncated: true`
+when that number is a minimum), `canAct`, and `answerSpec`, which says what an answer
 looks like: `options` or `text` (`{ "answer": "…" }`), `interaction` (`{ "optionId": "…" }`,
 `{ "decline": true }` or `{ "formContent": {…} }`), `secret`
 (`{ "secret": { "value": "…", "replaceExisting": true, "expectedExistingVersion": "…" } }` or
@@ -665,7 +750,10 @@ Archive closes an item for every kind and tells no agent (`agentNotified` is alw
 question, review, result or task becomes `archived` (a question asked before questions moved to
 inbox asks is resolved with reason `archived`); a secret request becomes `declined` and an approval
 `denied`; a pending permission, form or link request leaves the inbox without an answer and stays
-answerable in its chat (SAM's check-ins still treat that chat as waiting on a person). Archiving a
+answerable in its chat (SAM's check-ins still treat that chat as waiting on a person). A permission
+already declined by an inbox reply (`done`, `canReply: true`) becomes `archived` and is listed under
+`filter=archived`; it then refuses further replies (`409`), and the agent's `inbox_read` `get` and
+`inbox_write` `respond` on it return not found. Archiving a
 question also holds SAM's automatic check-ins off that chat until someone writes in it, for at most
 `inbox.archiveCheckinHoldHours`. Both writes return `{ ref, outcome, agentNotified }`; for an
 answer, `agentNotified: false` means the notice was not queued yet, and SAM retries it for
@@ -674,7 +762,8 @@ answer): it closes the item without telling the agent, by design, so nothing is 
 non-empty reply to a review or result whose agent has finished returns `400`, because it could not
 be delivered. Writes must come from the app's own origin with
 `Content-Type: application/json`, like the other answer routes. A missing item and one in another
-project both return `404`; an item that is already closed returns `409`, and one you cannot act
+project both return `404`; an item that is already closed (including a declined permission already
+archived) returns `409`, and one you cannot act
 on returns `403`. The transcript context is returned only to a member who can read the source chat.
 
 #### System error items
@@ -711,7 +800,7 @@ Archiving an error item tells no agent.
 
 ### Shared chat access
 
-A chat's creator can give another project member the same controls in that one chat (see [Share a chat](/docs/guides/collaboration/#share-a-chat)). Every route that drives a chat — `POST .../prompt`, cancel, stop, archive, `POST .../comments/:threadId/send`, idle reset, answering agent requests, and the two below — accepts the creator or an active grantee, and returns `403` to other members. For a grantee, the server also requires that the grantee and the creator are both still active members with `task:write`; nothing else is checked. Grantee prompts must use durable delivery (`409` when it is off); their attachments must be the grantee's own uploads (`400` otherwise) and are copied only into the chat's workspace. Work still resolves resources and credentials as the session's creator; the grantee is recorded as the sender.
+A chat's creator can give another project member the same controls in that one chat (see [Share a chat](/docs/guides/collaboration/#share-a-chat)). Every route that drives a chat — `POST .../prompt`, cancel, stop, archive, `POST .../comments/:threadId/send`, idle reset, answering agent requests, and the two below — accepts the creator or an active grantee, and returns `403` to other members. For a grantee, the server also requires that the grantee and the creator are both still active members with `task:write`; nothing else is checked. Grantee prompts must use durable delivery (`409` when it is off); their attachments must be the grantee's own uploads (`400` otherwise) and are copied only into the chat's workspace. SAM also keeps a copy with the chat, which everyone who can read the chat can open (see [Files sent in a chat](#files-sent-in-a-chat)). Work still resolves resources and credentials as the session's creator; the grantee is recorded as the sender.
 
 | Method | Endpoint                                                                      | Purpose                                               |
 | ------ | ----------------------------------------------------------------------------- | ----------------------------------------------------- |
@@ -726,6 +815,33 @@ A chat's creator can give another project member the same controls in that one c
 Comment threads and replies accept an optional `mentions: [{ "userId": "..." }]`. The server keeps active project members only, stores each person's display name at the time, and returns `400` above `collaboration.commentMentionsMax`.
 
 `GET /api/projects/:id/sessions/:sessionId/attention/:markerId` returns the full saved question an agent asked with `request_human_input`, for the question card in the conversation (`apps/api/src/routes/chat-attention.ts`): the request (its text, choices, `category` (`decision`, `clarification`, `approval`, `error_help`, or `null`), whether it is resolved or expired, and `canAnswer`) and the session's id and topic. It needs `task:read`. `canAnswer` is true only for the chat's owner, or a teammate it is shared with, while the question is open. Add `?context=true` for the messages before it (`messages`): `collaboration.commentContextMessages` of them by default, or `limit`, capped by the session message limit; and for what the agent did since asking (`since`: the messages after it, `activityCount` tool runs, and `truncated` when more happened than the read covers). A question from another chat, or one that isn't an agent question, returns `404`. Answer it with `POST .../attention/:markerId/resolve` and `{ "answer": "…" }`: `200` with `{ resolved: true, alreadyResolved, answer }` once it reached the agent (or the same answer already had), `202` with `{ inFlight: true }` while the answer is still being delivered (SAM retries it), `409` when a different answer is being delivered or the question is closed, and `400` for an answer outside the choices. `:markerId` is the question's inbox ask id, the id `request_human_input` returns (`apps/api/src/services/inbox/question-asks.ts`); a question asked before questions became inbox asks is read and answered by its attention marker id until it is answered or expires.
+
+**[Approved commands](/docs/guides/secret-execution/#approve-commands-for-a-chat)**
+
+`GET /api/projects/:id/sessions/:sessionId/approved-commands` returns the active and pending
+revisions, whether the viewer can decide, any reason execution is unavailable, prerequisite
+status per command, recent runs and `hasMoreRuns`. Active project members can read the view.
+It excludes stored key values. A run's `output` is the redacted end of what the command printed, with
+`redacted` (the key's exact value was replaced), `patternRedacted` (other text that looks like a
+credential was masked) and `truncated`.
+
+`POST` to the same URL returns the updated view. The project owner uses a browser session,
+the app's origin and JSON. Send `action` and `revisionId` for `approve`, `decline` or `revoke`.
+Approval also requires a `secrets` object with exactly the requested names, empty for an
+unkeyed proposal. With a key it also requires `outputReturned: true`, which states that the owner
+was told the command's output is returned and kept. For `cancel`, send `runId` instead of `revisionId`. Agent sign-in sessions
+cannot decide. See `apps/api/src/routes/projects/approved-commands.ts` and
+`services/approved-commands/revisions.ts` (`decideRevision`).
+
+Workspace agents call `approved_commands_write` with `method: "propose"` and an array of
+1–32 `commands`. Each has a unique `name`, literal `argv`, `requires` (an array of command
+names), `timeoutMs`, optional `setupArgv` and optional `secretName`. A command with a key
+must have at least one prerequisite. For `run`, supply only `name` and a unique `requestId`.
+Reuse that ID for a retry of the same request. Only one unresolved run is allowed per chat.
+Use `approved_commands_read` with `list` or with `status` and a `runId`. Use
+`approved_commands_write` with `cancel` and the same `runId` to request cancellation.
+See `routes/mcp/approved-command-tools.ts` (`handleApprovedCommand`) and
+`packages/shared/src/approved-commands.ts` (`commandPrerequisites`).
 
 `GET /api/projects/:id/secret-requests/:requestId` returns one agent [secret request](/docs/guides/secret-execution/#let-the-agent-ask-you-for-a-secret) for the card in the conversation (`apps/api/src/routes/projects/secret-requests.ts`): the variable name, the agent's reason, the requested expiry, its status (`pending`, `fulfilled`, `declined`, `expired`), who answered it, whether a project variable with that name already exists, and `canResolve`. It needs `secret:read`, and never includes a value. `POST .../fulfill` with `{ "value": "…", "replaceExisting": true, "expectedExistingVersion": "…" }` stores the value as an encrypted project secret and wakes the requesting agent with a notice that names the variable only; it needs `secret:write`, and `replaceExisting` is required when the name already exists (`409` otherwise). `expectedExistingVersion` (the `existing.version` the person confirmed, an opaque fingerprint) is required with it; if it is missing, or the stored value has changed since (or changes before the write), the request returns `409` and stays open. `POST .../decline` closes the request. Both return `{ request, agentNotified }`; `agentNotified: false` means the agent's notice could not be queued yet (SAM retries it for `secrets.notifyRetryMinutes`, and the card asks you to tell the agent). Both are writes from the app's own browser flow: they require an `Origin` header equal to the app origin (`https://app.<BASE_DOMAIN>`; any other or missing origin returns `403`) and `Content-Type: application/json` (`415` otherwise), so another site, including a workspace port on the same domain, cannot submit one on your behalf. An empty value or one over the runtime variable size limit returns `400`, as does a project already at its variable limit; the request stays open. A request that was already answered returns `409`; one past its deadline returns `410`. A request from another project returns `404`.
 
@@ -742,6 +858,19 @@ workspace nodes, returns `409` with
 raise the limit in Infrastructure, then retry. A rejected request does not create
 a node or schedule provisioning (`apps/api/src/services/nodes.ts:createNodeRecord`,
 `apps/api/src/routes/nodes.ts`, `apps/api/src/middleware/app-error-handler.ts:handleAppError`).
+
+### Machines you add yourself
+
+A Linux machine or a Mac you already have can join one of your compute pools (`apps/api/src/routes/machines.ts`). The app does the same under **Infrastructure**: see [Your Own Machines](/docs/guides/own-machines/).
+
+- `POST /api/machines` with `{ "name": "...", "pool": { "scope": "user" } }`, or `{ "scope": "project", "projectId": "..." }` as a project owner or admin, returns `201` with a one-time `code`, its `expiresAt`, and the `command` to run on the machine. If the pool does not exist yet, it is created when the machine joins. Returns `403` when an administrator turned machines off, `409` at the machine limit, and `429` when one person asks for codes too fast. An agent sign-in session gets `403`: the machine would stay joined after the session ends.
+- `GET /api/machines` returns `{ machines, poolProjects, registrationEnabled, maxMachines, toolUpdates }`: your machines and your unused codes, the projects whose pool you may add to, and what the administrator allows. An entry's `nodeId` is the machine, and `null` until the code is used.
+- `PATCH /api/machines/:nodeId` with `{ "name": "..." }`, `{ "pool": { ... } }` or both renames a machine or moves it to another pool. Moving needs the same rights as adding. Open chats keep running, and new ones follow the new pool. Returns `404` for a machine that is not yours, and `409` when the machine or its pool changed at the same moment.
+- `POST /api/machines/:nodeId/tool-updates` with `{ "tool": "docker" }` asks the machine to update Docker and returns `202` with the update's `id`. On a Mac, `docker-on` and `docker-off` in its place switch SAM's own [Docker for the Mac](/docs/guides/own-machines/#docker-on-a-mac). It works only in the app: it needs the app's own origin and a second factor used in the last two minutes by default, one for each update. `403` has the error `SECOND_FACTOR_SETUP_REQUIRED` when the account has no second factor, `SECOND_FACTOR_STEP_UP_REQUIRED` when it was used too long ago or for another update, and `SECOND_FACTOR_TOO_NEW` when a method or the recovery codes changed in the last 24 hours, or longer if the administrator set that. An agent sign-in session gets `403`, and so does everyone while an administrator has updates turned off. Returns `429` when one person asks too often. Returns `404` for a machine that is not yours, and `409` when the machine cannot do this now (for example `docker-on` while Docker is on) or another request waits or runs there. In `GET /api/machines`, a machine's `tools` are the versions it reported (Docker on a Mac has `switch`, `on` or `off`, and its `version` is `unknown`) and `toolUpdate` is its last update; the answer's `toolUpdates` says whether you can ask for one (`enabled`, `secondFactor`, `waitHours`, and `waitUntil` while a change of your second factor is too recent). A machine with a [lock](/docs/guides/own-machines/#lock-updates-with-a-passkey-that-the-machine-checks) also needs `signature`, made by one of its passkeys: without it, or while the machine cannot read its lock, the answer is `409`, and with a wrong one the machine refuses the update (`problem: "locked"`). A machine's `lock` in `GET /api/machines` is what the machine last said about it, or `null`. `lockSetupHash` is set while a machine waits for a new passkey, and `null` as soon as one was sent, the code ran out, or an administrator turned updates off. So `null` does not mean that the machine took the passkey: `lock.passkeys` says that.
+- `POST /api/machines/:nodeId/lock-setup/answer` sends a new passkey to a machine that runs `machine lock`. It works only in the app: the app makes the passkey and signs it with the code from the machine's terminal. The body is `{ setupId, passkeyId, publicKey, algorithm, name, mac }`. `409` when the code is wrong, was used or ran out, or the machine is not yours. An agent sign-in session gets `403`, and `429` means that one person sent too many.
+- `DELETE /api/nodes/:id` removes a machine from SAM, and its pool if that never had a cloud account and is empty now. Chats that are open on it end at once, each with a message that says why; sleeping chats keep their backup. Its tunnel and DNS record are deleted by the next cleanup sweep. The machine stops the chats on it the next time it reaches SAM, usually within two minutes if it is online. Their files stay. `POST /api/nodes/:id/stop` answers `409`: SAM cannot power off your machine.
+
+The command installs a background service. It needs Docker on a Linux machine, and Xcode or Apple's command line tools on a Mac with Apple silicon. If the installation stops halfway, run the same command again. To take SAM off the machine, run `sudo /opt/sam/bin/vm-agent machine uninstall`.
 
 ### `GET /api/nodes`
 
@@ -761,7 +890,7 @@ Stop a running node. All workspaces on the node must be stopped first.
 
 ### `DELETE /api/nodes/:id`
 
-Delete a node and clean up DNS records and Hetzner resources.
+Delete a node, its DNS records and its server at the cloud provider. A [machine you added yourself](#machines-you-add-yourself) is only removed from SAM.
 
 ### `POST /api/nodes/:id/manual-deletion`
 
@@ -865,6 +994,8 @@ Add or update a credential (cloud provider token or agent API key).
   "token": "your-api-token"
 }
 ```
+
+A provider authentication or permission rejection (HTTP 401/403 during validation) returns `400` before changing the stored credential or its compute attachment. Provider timeouts, network failures, throttling and 5xx responses still allow saving; the response includes the failed `validation` outcome. The same policy applies to `PUT /api/projects/:id/cloud-credentials` (`prepareCloudCredential` in `apps/api/src/services/credential-request.ts`). DigitalOcean’s account-probe 403 remains a warning: a token can lack `account:read` while retaining permission to manage droplets.
 
 ### `GET /api/credentials`
 
@@ -1284,6 +1415,19 @@ Connector lists; sam-mcp tool `project_insights`, `apps/api/src/routes/mcp/proje
   Every sam-mcp call also pays the token, storage-activation and HTTP rate-limit checks that all
   sam-mcp tools share.
 
+### `GET /api/projects/:id/tasks`
+
+List the project's tasks, newest first. Optional query parameters: `status`, `minPriority`, `sort`
+(`createdAtDesc`, `updatedAtDesc` or `priorityDesc`), `limit` and `cursor`. The response is
+`{ tasks, nextCursor }`. Page with `cursor` only in the default order: it continues by task ID, so with
+another `sort` later pages can miss tasks.
+
+Full tasks include descriptions, results and placement data, so a long page can be several
+megabytes. Add `fields=summary` when you only need to label, group or show the state of tasks: each
+task then has only `id`, `title`, `parentTaskId`, `status`, `terminalReason`, `errorMessage`,
+`executionStep`, `blocked`, `triggeredBy`, `connectorClientName`, `dispatchDepth` and `taskMode`.
+Any other `fields` value returns `400`.
+
 ### `POST /api/projects/:id/tasks`
 
 Create a task record.
@@ -1373,12 +1517,20 @@ Submit an idea for autonomous execution. This is the chat-first path used by the
   "resourceRequirements": {
     "minVcpu": 4,
     "minMemoryGb": 16,
-    "exclusiveNode": false
+    "exclusiveNode": false,
+    "requiredOs": "linux"
   }
 }
 ```
 
-`resourceRequirements` is additive modern workload input. The API validates known fields and persists the normalized JSON through task launch inputs. Legacy `vmSize` is still accepted for old clients as a deprecated compatibility hint; clients should not infer provider hardware from it. Profiles, skills, and triggers persist the same modern data as `resourceRequirementsJson` for compatibility, with explicit `null` clearing that layer and omitted fields preserving inherited behavior.
+`resourceRequirements.requiredOs` accepts `"linux"`, `"macos"` or `"any"`. Omit it to
+[inherit the next default](/docs/guides/compute-pools/#where-you-can-set-them). Use `"any"` to
+override a default without restricting placement. A Mac must belong to the caller and the active
+pool. A pinned node must also match. Instant containers accept Linux or any OS and reject macOS.
+
+The API validates known fields and saves the normalized JSON with the task. Legacy `vmSize` remains
+a compatibility hint. Profiles, skills, and triggers store `resourceRequirementsJson`, with explicit
+`null` clearing that layer and omitted fields preserving inherited behavior.
 
 Optional `nodeId` pins VM execution to a node owned by the caller. Nodes in `creating` or `running` status are accepted; a booting agent waits before workspace creation within the existing agent-ready deadline (default 15 minutes). A reported different VM agent build is refused, and a deadline failure identifies missing version or readiness. Ownership and placement admission are rechecked by `handleNodeSelection()` (`apps/api/src/durable-objects/task-runner/node-steps.ts`) before a workspace is allocated.
 
@@ -1454,11 +1606,11 @@ Get git status of the workspace repository.
 
 Get git diff output for the workspace repository.
 
-## Terminal
+## Workspace Connections
 
-### `POST /api/terminal/token`
+### `POST /api/workspace-connection/token`
 
-Generate a short-lived JWT for WebSocket terminal access.
+Generate a short-lived JWT for workspace access for chat, boot logs, files, and Git.
 
 **Body:**
 
@@ -1473,12 +1625,12 @@ Generate a short-lived JWT for WebSocket terminal access.
 ```json
 {
   "token": "eyJhbG...",
-  "expiresAt": 1730000000000,
+  "expiresAt": "2026-12-24T01:00:00.000Z",
   "workspaceUrl": "https://ws-abc123.example.com"
 }
 ```
 
-The client opens the terminal WebSocket at `wss://ws-abc123.example.com/terminal/ws/multi?token=...` using the returned token.
+The client uses the returned token for VM agent connections such as `wss://ws-abc123.example.com/agent/ws?token=...` and boot-log streaming. Human terminal endpoints have been removed.
 
 ## Utility
 
@@ -1504,7 +1656,7 @@ Because the launch is asynchronous, the response does **not** carry `agentSessio
 
 Optional `sourceIdeaId` behaves as it does on `POST /api/projects/:id/tasks/submit`, with the link recorded as `discusses`. Optional `model`, `effort` and `agentConfigurationId` behave as they do there too.
 
-This endpoint is Instant-only. It returns `409` (`Selected profile resolves to VM runtime; use task submission instead.`) whenever the runtime resolves to VM — because the profile pins `vm`, because the caller has their own or a project cloud credential, or because `CF_CONTAINER_ENABLED` is not `true` for the deployment. Use `POST /api/projects/:id/tasks/submit` for VM work.
+This endpoint is Instant-only. It returns `409` (`Selected profile resolves to VM runtime; use task submission instead.`) whenever the runtime resolves to VM — because the profile pins `vm`, because the caller has their own or a project cloud credential, or their own machine in the pool that decides, or because `CF_CONTAINER_ENABLED` is not `true` for the deployment. Use `POST /api/projects/:id/tasks/submit` for VM work.
 
 ## Issue Reports
 
@@ -1525,6 +1677,19 @@ Rate-limited to 20 submissions per clock hour per user (`RATE_LIMIT_REPORT_ISSUE
 ### `POST /api/admin/observability/feedback-triage`
 
 Superadmin only. Runs a platform-error triage sweep immediately instead of waiting for the hourly cron. The Operations project itself is configured from **Admin → Integrations** or the environment fallback; this endpoint remains the manual way to verify automated triage without waiting up to an hour.
+
+## Memory prediction scorecard
+
+### `GET /api/admin/memory-predictions/scorecard`
+
+Superadmin only. Compares the shadow memory predictions recorded at dispatch with the memory finished
+tasks really used. Optional `days` (whole number from 1 to 365, default 30) and `confidence` (above 0
+and below 1, default 0.8); other values return `400`. Returns `from`, `to`, `days`, `confidence` and
+`predictors[]`, each with `predictor`, `predictions`, `scored`, `meanPeakGb`, `topBucketAccuracy`,
+`brierScore`, and `predictedRequest` and `actualRequest` (`underRequestedRate`, `meanRequestGb`). A
+number is `null` when no task could be scored, and `actualRequest` also when no scored task recorded
+a memory reservation. See
+[Shadow memory predictions](/docs/guides/admin-settings/#shadow-memory-predictions) for how to read it.
 
 ## Health & cost
 

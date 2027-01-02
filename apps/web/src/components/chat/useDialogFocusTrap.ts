@@ -6,13 +6,26 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   'input:not([disabled])',
   'select:not([disabled])',
+  'details > summary:first-of-type',
+  // A player's own controls are tab stops; left out, Tab wraps past it (`useModalInteraction`).
+  'audio[controls]',
+  'video[controls]',
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
 function focusableElements(panel: HTMLElement): HTMLElement[] {
-  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (element) => element.getAttribute('aria-hidden') !== 'true'
-  );
+  // jsdom has no layout. Always check the DOM, then also exclude CSS-hidden
+  // controls when the panel has a layout box in the browser.
+  const hasLayout = panel.getClientRects().length > 0;
+  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((element) => {
+    if (element.matches(':disabled, input[type="hidden"], [tabindex="-1"]')) return false;
+    if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    if (element.closest('details:not([open]) > :not(summary:first-of-type)')) return false;
+    return (
+      !hasLayout ||
+      (element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible')
+    );
+  });
 }
 
 /**
@@ -37,7 +50,18 @@ export function useDialogFocusTrap(
 
   useEffect(() => {
     if (!enabled) return;
+    // Tab was pressed inside a player that is the last control: the browser moves on to the
+    // player's next button, or out of the panel after its last one.
+    let leavingPlayer = false;
+    const handleFocusIn = (event: FocusEvent) => {
+      const panel = panelRef.current;
+      if (!leavingPlayer || !panel || (isActive && !isActive())) return;
+      leavingPlayer = false;
+      if (event.target instanceof Node && !panel.contains(event.target))
+        focusableElements(panel)[0]?.focus();
+    };
     const handleKey = (event: KeyboardEvent) => {
+      leavingPlayer = false;
       if (isActive && !isActive()) return;
       if (event.key === 'Escape') {
         onClose();
@@ -70,19 +94,29 @@ export function useDialogFocusTrap(
         return;
       }
 
-      if (event.shiftKey && active === first) {
+      if (event.shiftKey && (active === first || active === panel)) {
         event.preventDefault();
         last.focus();
         return;
       }
 
       if (!event.shiftKey && active === last) {
+        // While focus is on one of a player's own buttons the active element is the player, so
+        // wrapping here would skip them.
+        if (active instanceof HTMLMediaElement) {
+          leavingPlayer = true;
+          return;
+        }
         event.preventDefault();
         first.focus();
       }
     };
 
     window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
+    document.addEventListener('focusin', handleFocusIn);
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      document.removeEventListener('focusin', handleFocusIn);
+    };
   }, [enabled, isActive, onClose, panelRef]);
 }

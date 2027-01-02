@@ -125,6 +125,7 @@ func (s *Server) workspaceBootstrapConfig(runtime *WorkspaceRuntime, callbackTok
 	cfg.RepoProvider = strings.TrimSpace(runtime.RepoProvider)
 	cfg.CloneURL = strings.TrimSpace(runtime.CloneURL)
 	cfg.RepositoryHost = strings.TrimSpace(runtime.RepositoryHost)
+	cfg.InternalGitURL = strings.TrimSpace(runtime.InternalGitURL)
 	cfg.RepositoryPath = strings.TrimSpace(runtime.RepositoryPath)
 	cfg.WorkspaceDir = strings.TrimSpace(runtime.WorkspaceDir)
 	cfg.ContainerLabelValue = strings.TrimSpace(runtime.ContainerLabelValue)
@@ -134,7 +135,6 @@ func (s *Server) workspaceBootstrapConfig(runtime *WorkspaceRuntime, callbackTok
 		cfg.ContainerUser = strings.TrimSpace(s.config.ContainerUser)
 	}
 	cfg.CallbackToken = callbackToken
-	applyDevcontainerCacheCredentials(&cfg, runtime.DevcontainerCache)
 	s.workspaceSAMIdentity(runtime.ID, runtime, nil).applyTo(&cfg)
 	return cfg
 }

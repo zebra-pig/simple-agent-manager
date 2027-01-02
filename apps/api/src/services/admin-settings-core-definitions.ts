@@ -14,6 +14,10 @@ import {
   DEFAULT_CLEANUP_REFUSAL_WARN_AFTER_MS,
   DEFAULT_GITHUB_TRIGGER_QUEUE_MAX_PENDING_LIMIT,
   DEFAULT_GITHUB_TRIGGER_QUEUE_TTL_SECONDS_LIMIT,
+  DEFAULT_MCP_TOKEN_EXCHANGE_REPLAY_WINDOW_SECONDS,
+  DEFAULT_MCP_TOKEN_RENEWAL_LEAD_SECONDS,
+  DEFAULT_MCP_TOKEN_RENEWAL_LIMIT_PER_HOUR,
+  DEFAULT_MCP_TOKEN_RENEWAL_MIN_AGE_SECONDS,
   DEFAULT_NODE_CLEANUP_BLOCKED_RETIREMENT_MS,
   DEFAULT_NODE_LIFETIME_ADMISSION_CUTOFF_PERCENT,
   DEFAULT_NODE_LIFETIME_FORCE_SLEEP_AFTER_MS,
@@ -34,6 +38,7 @@ import {
 } from '@simple-agent-manager/shared';
 
 import { DEFAULT_IDEA_CONTENT_MAX_LENGTH } from '../lib/idea-content-limit';
+import { DEFAULT_PROVIDER_ORPHAN_LIST_MAX_ATTEMPTS } from '../scheduled/provider-orphan-defaults';
 import {
   type AdminSettingDefinition,
   connectorDefinition,
@@ -53,7 +58,27 @@ import { CONNECTOR_DEFAULTS, type ConnectorSettingKey } from './connector-settin
 import { DEFAULT_CAPACITY_POOL_CANDIDATE_PUBLISH_BUDGET_MS } from './default-capacity-pool-candidates-common';
 import { ENV_KEYS, SECRET_KINDS, SETTING_KEYS } from './platform-config-store';
 import { DEFAULT_SESSION_STALE_TURN_NO_WORK_MINUTES } from './session-idleness';
+const DEFAULT_NETWORK_AUDIT_RETENTION_DAYS = 7;
+const DEFAULT_NETWORK_AUDIT_MAX_ROWS = 64;
+// Protocol ceiling shared with resourcehistory/audit.go. Even with 100 uploads
+// and 253-byte hostnames the bulk read stays well below KV's 25 MiB limit.
+export const NETWORK_AUDIT_ROW_CEILING = 128;
+
 export const CORE_SETTINGS: AdminSettingDefinition[] = [
+  integerDefinition(
+    'operations.networkAuditMaxRows',
+    DEFAULT_NETWORK_AUDIT_MAX_ROWS,
+    'Operations',
+    'Maximum recent destinations and preview sources per list. Applies to reports and new uploads. Collectors receive the setting on agent launch.',
+    { min: 1, max: NETWORK_AUDIT_ROW_CEILING }
+  ),
+  integerDefinition(
+    'operations.networkAuditRetentionDays',
+    DEFAULT_NETWORK_AUDIT_RETENTION_DAYS,
+    'Operations',
+    'Days to show network observations for each project. Shortening this window hides older uploads and shortens expiry for new uploads. Existing records keep their original expiry of at most seven days.',
+    { min: 1, max: 7 }
+  ),
   {
     ...integerDefinition(
       'insights.runUsageMaxRowsPerSession',
@@ -78,6 +103,13 @@ export const CORE_SETTINGS: AdminSettingDefinition[] = [
     'Operations',
     'Minimum interval between ownership alerts for the same blocked node in milliseconds.',
     { min: 1, max: 604800000 }
+  ),
+  integerDefinition(
+    'operations.providerOrphanListMaxAttempts',
+    DEFAULT_PROVIDER_ORPHAN_LIST_MAX_ATTEMPTS,
+    'Operations',
+    'Inventory read attempts per cloud account during orphan reconciliation. 1 defers transient failures to the next tick; 2 allows one immediate replay within the existing request and sweep deadlines. Mutations are never replayed.',
+    { min: 1, max: DEFAULT_PROVIDER_ORPHAN_LIST_MAX_ATTEMPTS }
   ),
   integerDefinition(
     'operations.nodeCleanupBlockedRetirementMs',
@@ -137,6 +169,34 @@ export const CORE_SETTINGS: AdminSettingDefinition[] = [
     'Operations',
     'How many new VMs may be created and booting at the same time for one user and cloud account. Queued tasks wait for a free slot; the node cap (MAX_NODES_PER_USER) still applies, counting VMs that are still booting. 1 boots one VM at a time.',
     { min: 1, max: 20 }
+  ),
+  integerDefinition(
+    'operations.mcpTokenExchangeReplayWindowSeconds',
+    DEFAULT_MCP_TOKEN_EXCHANGE_REPLAY_WINDOW_SECONDS,
+    'Operations',
+    'Seconds a replaced SAM MCP token keeps naming its replacement after a workspace restart or rebuild. A VM agent that repeats the exchange within this window, because the first answer was lost, receives the same replacement instead of a refusal. The replaced token authorizes no tool call during the window.',
+    { min: 60, max: 3600 }
+  ),
+  integerDefinition(
+    'operations.mcpTokenRenewalLeadSeconds',
+    DEFAULT_MCP_TOKEN_RENEWAL_LEAD_SECONDS,
+    'Operations',
+    'Seconds before a SAM MCP token reaches its hard lifetime (24 hours by default) at which the VM agent may renew it. The agent installs the new token when the session is next idle, so a long lead leaves room for a long agent turn to finish. A token is never renewed before the minimum age below. Instant workspaces and own Macs do not renew.',
+    { min: 300, max: 86340 }
+  ),
+  integerDefinition(
+    'operations.mcpTokenRenewalLimitPerHour',
+    DEFAULT_MCP_TOKEN_RENEWAL_LIMIT_PER_HOUR,
+    'Operations',
+    'Renewal requests one workspace may make per hour for its SAM MCP tokens. Requests past the limit are refused with 429 until the hour ends.',
+    { min: 1, max: 3600 }
+  ),
+  integerDefinition(
+    'operations.mcpTokenRenewalMinAgeSeconds',
+    DEFAULT_MCP_TOKEN_RENEWAL_MIN_AGE_SECONDS,
+    'Operations',
+    'Seconds a SAM MCP token must exist before the VM agent may renew it, whatever the lead. Each renewal adds a token to its chain and restarts an idle agent that holds the token itself (agents on the local SAM tools address are not restarted), so this bounds both when the lead is close to the hard lifetime.',
+    { min: 300, max: 43200 }
   ),
   integerDefinition(
     'operations.sessionStaleTurnNoWorkMinutes',
@@ -423,7 +483,7 @@ export const CORE_SETTINGS: AdminSettingDefinition[] = [
     'operations.workspaceBuildQueueTimeoutMinutes',
     DEFAULT_WORKSPACE_BUILD_QUEUE_TIMEOUT_MINUTES,
     'Operations',
-    "Minutes a workspace may wait for its node's single build slot before it times out. Once its build starts, the build gets the full workspace-ready timeout from that moment, so queue time never shortens the build. Workspaces that do not report a build start (direct creates) stay on this budget for the whole start.",
+    "Minutes a full-profile workspace may wait for its node's build slot before it times out (lightweight setups skip the slot). Once its build starts, the build gets the full workspace-ready timeout from that moment, so queue time never shortens the build. Workspaces that do not report a build start (direct creates) stay on this budget for the whole start.",
     { min: 5, max: 1440 }
   ),
   ...Object.keys(CONNECTOR_DEFAULTS).map((key) => connectorDefinition(key as ConnectorSettingKey)),

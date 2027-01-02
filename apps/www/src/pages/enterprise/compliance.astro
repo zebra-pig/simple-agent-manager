@@ -19,7 +19,7 @@ import ComparisonTable from '../../components/ComparisonTable.astro';
       { label: 'Users, projects, tasks, settings', cells: ['Cloudflare D1', 'Point-in-time restore for 30 days through the D1 restore workflow.'] },
       { label: 'Chat messages, tool calls, activity', cells: ['Durable Objects (SQLite), one per project', 'Large tool output is archived to R2.'] },
       { label: 'Credentials', cells: ['Cloudflare D1', 'Encrypted with AES-256-GCM, unique IV per credential.'] },
-      { label: 'Workspace snapshots', cells: ['Cloudflare R2', 'Home directory and uncommitted work, so a session can sleep and wake.'] },
+      { label: 'Workspace snapshots', cells: ['Cloudflare R2', 'Agent session, home directory files and uncommitted work, so a session can sleep and wake.'] },
       { label: 'Files, logs, diagnostics', cells: ['Cloudflare R2', 'Project library files, node logs and debug packages.'] },
       { label: 'Source code being worked on', cells: ['The workspace machine', 'Pushed to GitHub or GitLab when the agent pushes.'] },
       { label: 'Prompts and code context', cells: ['Your model provider', 'Sent directly by the agent, or through the installation AI proxy if you opt in.'] },
@@ -68,13 +68,13 @@ import ComparisonTable from '../../components/ComparisonTable.astro';
 
   <h2>Deploying it yourself</h2>
   <p>
-    Follow the <a href="/docs/guides/self-hosting/">self-hosting guide</a>, where GitHub Actions and Pulumi deploy
-    SAM to your Cloudflare account, or use the <a href="/docs/guides/installer/">browser installer</a>, which is
-    newer and still labelled experimental and takes about half an hour. An update workflow brings later
-    releases in.
+    Use the <a href="/docs/guides/installer/">installer</a>, which runs in your Cloudflare account, takes about
+    half an hour and is still labelled experimental. Later releases arrive when you approve an update in the
+    installation service. Deploying from a GitHub fork with GitHub Actions and Pulumi, as the
+    <a href="/docs/guides/self-hosting/">self-hosting guide</a> describes, is being retired.
   </p>
   <p>
-    Once installed, SAM runs only in your Cloudflare account and the cloud accounts you connect. The hosted
-    installer holds a short-lived Cloudflare token while it works; you can host the installer yourself instead.
+    Once installed, SAM runs only in your Cloudflare account and the cloud accounts you connect. The installer
+    runs in your Cloudflare account too, and holds a short-lived Cloudflare token while it works.
   </p>
 </EnterpriseDetail>

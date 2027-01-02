@@ -582,9 +582,23 @@ export const ATTACHMENT_DEFAULTS = {
   UPLOAD_BATCH_MAX_BYTES: 200 * 1024 * 1024,
   /** Maximum number of files per task (default: 20). Env: ATTACHMENT_MAX_FILES */
   MAX_FILES: 20,
+  /** Per-file workspace transfer deadline. Env: ATTACHMENT_TRANSFER_TIMEOUT_MS */
+  TRANSFER_TIMEOUT_MS: 60_000,
   /** Presigned URL expiry in seconds (default: 900 = 15min). Env: ATTACHMENT_PRESIGN_EXPIRY_SECONDS */
   PRESIGN_EXPIRY_SECONDS: 900,
 } as const;
+
+/**
+ * How the list of workspace paths SAM appends to the agent's copy of a message with files
+ * begins. The API writes it (`buildVisibleInitialPrompt`); the app cuts the list from what a
+ * person reads, because they see the files as cards. One definition, so the two cannot drift.
+ */
+export const ATTACHED_FILES_SECTION_START =
+  '\n\n## Attached Files\n\nThe following files have been uploaded to the workspace:\n';
+
+/** How that list ends, after its last file. The app cuts the list only when it ends this way. */
+export const ATTACHED_FILES_SECTION_END =
+  '\nThese are absolute paths inside your workspace container, outside the repository. Open the exact paths listed above to read the attachments; do not look for them relative to the repository.\n';
 
 /** Regex for safe filenames — matches the VM agent pattern. */
 export const SAFE_FILENAME_REGEX = /^[a-zA-Z0-9._\- ]+$/;
@@ -674,6 +688,28 @@ export interface RunTaskResponse {
 
 export interface ListTasksResponse {
   tasks: Task[];
+  nextCursor?: string | null;
+}
+
+/** `?fields=summary` rows: what a task tree or badge needs, without prompts, results or placement. */
+export type TaskSummary = Pick<
+  Task,
+  | 'id'
+  | 'title'
+  | 'parentTaskId'
+  | 'status'
+  | 'terminalReason'
+  | 'errorMessage'
+  | 'executionStep'
+  | 'blocked'
+  | 'triggeredBy'
+  | 'connectorClientName'
+  | 'dispatchDepth'
+  | 'taskMode'
+>;
+
+export interface ListTaskSummariesResponse {
+  tasks: TaskSummary[];
   nextCursor?: string | null;
 }
 

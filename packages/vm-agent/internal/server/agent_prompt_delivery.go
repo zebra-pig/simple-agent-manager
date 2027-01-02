@@ -62,6 +62,7 @@ func (s *Server) handleSendPrompt(w http.ResponseWriter, r *http.Request) {
 	s.sessionHostMu.Unlock()
 
 	if host == nil {
+		s.resumeForPrompt(workspaceID, sessionID) // SAM sends the prompt again later
 		writeError(w, http.StatusNotFound, "no active agent session found")
 		return
 	}
@@ -101,14 +102,43 @@ func (s *Server) handleSendPrompt(w http.ResponseWriter, r *http.Request) {
 
 	if body.DeliveryID != "" {
 		s.handleVersionedPromptDelivery(w, host, workspaceID, sessionID, body.ProtocolVersion,
-			body.DeliveryID, body.MessageID, body.Prompt, syntheticReqID, promptParams)
+			body.DeliveryID, body.MessageID, body.Prompt, body.Housekeeping, syntheticReqID, promptParams)
 		return
 	}
 
-	// Dispatch asynchronously — HandlePrompt blocks until the agent completes.
-	// trustedSource=false: a follow-up carries the user's own message text and
-	// must not be able to mark itself origin=system.
-	go host.HandlePrompt(context.Background(), syntheticReqID, promptParams, "control-plane", false)
+	// An unversioned caller (a subtask message, an attention answer, an orchestration stop) also takes
+	// the 202 as delivered, so the prompt is reserved and its turn put on record before that answer,
+	// as on the versioned path. Only the agent's run is left to the goroutine; it blocks until the
+	// agent completes. trustedSource=false: a follow-up carries the user's own message text and must
+	// not be able to mark itself origin=system.
+	accepted, ok, recordErr := host.AcceptPromptRecorded(context.Background(), syntheticReqID, promptParams,
+		"control-plane", false, "", nil, func() error {
+			if body.Housekeeping {
+				return nil
+			}
+			return s.recordAcceptedTurn(sessionID)
+		})
+	if recordErr != nil {
+		slog.Error("Prompt refused: its turn could not be put on record", "workspace", workspaceID,
+			"session", sessionID, "error", recordErr)
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"status":  "not_ready",
+			"reason":  turnNotSavedReason,
+			"message": "Agent could not save the turn; send the prompt again",
+		})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]interface{}{
+			"status":  "busy",
+			"message": "Agent is already processing a prompt",
+		})
+		return
+	}
+	if body.Housekeeping {
+		accepted.MarkHousekeeping()
+	}
+	go accepted.Run()
 
 	writeJSON(w, http.StatusAccepted, map[string]interface{}{
 		"status":    "prompting",
@@ -137,6 +167,21 @@ type versionedPromptResponse struct {
 	Status    string                            `json:"status"`
 	SessionID string                            `json:"sessionId"`
 	Receipt   persistence.PromptDeliveryReceipt `json:"receipt"`
+	// Reason narrows a "not_ready": turnNotSavedReason means no turn is running and the prompt was
+	// refused because its turn could not be put on record, so SAM retries later instead of treating
+	// the agent as busy (and stopping a turn that does not exist).
+	Reason string `json:"reason,omitempty"`
+}
+
+// turnNotSavedReason is the Reason of a "not_ready" refusal whose turn could not be put on record.
+const turnNotSavedReason = "turn_not_saved"
+
+// writeTurnNotSavedResponse refuses a prompt or start whose turn could not be put on record. The
+// receipt is left unclaimed, so the same delivery is taken when SAM sends it again.
+func writeTurnNotSavedResponse(w http.ResponseWriter, sessionID string, receipt persistence.PromptDeliveryReceipt) {
+	writeJSON(w, http.StatusConflict, versionedPromptResponse{
+		Status: "not_ready", SessionID: sessionID, Receipt: receipt, Reason: turnNotSavedReason,
+	})
 }
 
 func writeVersionedPromptResponse(
@@ -156,6 +201,7 @@ func (s *Server) handleVersionedPromptDelivery(
 	workspaceID, sessionID string,
 	protocolVersion int,
 	deliveryID, messageID, prompt string,
+	housekeeping bool,
 	reqID, promptParams json.RawMessage,
 ) {
 	hash := promptDeliveryFingerprint(protocolVersion, messageID, prompt)
@@ -180,12 +226,32 @@ func (s *Server) handleVersionedPromptDelivery(
 	}
 
 	observer := s.promptReceiptObserver(workspaceID, sessionID, deliveryID)
-	accepted, ok := host.AcceptPrompt(context.Background(), reqID, promptParams,
-		"control-plane", false, deliveryID, observer)
+	// The turn goes on record before the receipt is claimed, so every positive answer for this
+	// delivery comes after it: the 202 below, and a repeat's 200 "duplicate", which needs a claimed
+	// receipt. SAM's own housekeeping question is not user work and is not continued after a restart.
+	recordTurn := func() error {
+		if housekeeping {
+			return nil
+		}
+		return s.recordAcceptedTurn(sessionID)
+	}
+	accepted, ok, recordErr := host.AcceptPromptRecorded(context.Background(), reqID, promptParams,
+		"control-plane", false, deliveryID, observer, recordTurn)
+	if recordErr != nil {
+		// Unclaimed, the receipt stays open: SAM sends the delivery again and it is taken then.
+		slog.Error("Prompt refused: its turn could not be put on record", "workspace", workspaceID,
+			"session", sessionID, "deliveryId", deliveryID, "error", recordErr)
+		receipt.RuntimeIdentity = s.executionRuntimeID
+		writeTurnNotSavedResponse(w, sessionID, receipt)
+		return
+	}
 	if !ok {
 		receipt.RuntimeIdentity = s.executionRuntimeID
 		writeVersionedPromptResponse(w, http.StatusConflict, "not_ready", sessionID, receipt)
 		return
+	}
+	if housekeeping {
+		accepted.MarkHousekeeping()
 	}
 	// The receipt's acceptedAt becomes the control plane's promptStartedAt for
 	// this turn; carry the attempt's epoch so guarded interrupts match it.

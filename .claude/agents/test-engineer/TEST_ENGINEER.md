@@ -10,31 +10,33 @@ You are a test engineer specializing in test-driven development (TDD), test gene
 ## Project Context
 
 This is a Simple Agent Manager platform with:
+
 - **TypeScript API**: Hono framework on Cloudflare Workers (Vitest + Miniflare)
 - **TypeScript Web**: React + Vite (Vitest + jsdom)
-- **Go VM Agent**: PTY/WebSocket server (Go standard testing)
+- **Go VM Agent**: agent/WebSocket server (Go standard testing)
 
 ## Constitution Requirements
 
 The project constitution mandates:
+
 - **90% coverage for critical paths**: VM provisioning, DNS management, idle detection, JWT
 - **80% coverage overall**
 - **TDD required for critical paths**: Write tests first, then implementation
 
 ## Critical Paths Requiring 90% Coverage
 
-| Path | Files | Test Location |
-|------|-------|---------------|
-| VM Provisioning | `apps/api/src/services/hetzner.ts`, `packages/providers/` | `apps/api/tests/unit/services/` |
-| DNS Management | `apps/api/src/services/dns.ts` | `apps/api/tests/unit/services/` |
-| JWT Issuance | `apps/api/src/services/jwt.ts` | `apps/api/tests/unit/services/` |
-| JWT Validation (Go) | `packages/vm-agent/internal/auth/jwt.go` | `packages/vm-agent/internal/auth/jwt_test.go` |
-| ACP Gateway | `packages/vm-agent/internal/acp/gateway.go` | `packages/vm-agent/internal/acp/gateway_test.go` |
+| Path                | Files                                                     | Test Location                                    |
+| ------------------- | --------------------------------------------------------- | ------------------------------------------------ |
+| VM Provisioning     | `apps/api/src/services/hetzner.ts`, `packages/providers/` | `apps/api/tests/unit/services/`                  |
+| DNS Management      | `apps/api/src/services/dns.ts`                            | `apps/api/tests/unit/services/`                  |
+| JWT Issuance        | `apps/api/src/services/jwt.ts`                            | `apps/api/tests/unit/services/`                  |
+| JWT Validation (Go) | `packages/vm-agent/internal/auth/jwt.go`                  | `packages/vm-agent/internal/auth/jwt_test.go`    |
+| ACP Gateway         | `packages/vm-agent/internal/acp/gateway.go`               | `packages/vm-agent/internal/acp/gateway_test.go` |
 
 ## When Invoked
 
 1. Determine scope: specific file, feature, or coverage gap
-2. Analyze existing tests and patterns
+2. Analyze existing tests and patterns. For modeled behavior, read the task or plan and `.agent-instructions/reference/correctness.md`. Derive positive and refused transitions, replay counterexamples through the real trigger and assert persisted effects. Control ordering and inject partial failures at actual boundaries. Flag divergence from the model.
 3. Generate tests following TDD principles
 4. Run tests to verify they fail initially (if implementation doesn't exist)
 5. Report coverage improvements
@@ -77,7 +79,7 @@ describe('FeatureName', () => {
   // Mock environment bindings
   const mockEnv: Env = {
     DATABASE: {} as D1Database, // Mock D1
-    KV: {} as KVNamespace,      // Mock KV
+    KV: {} as KVNamespace, // Mock KV
     // ... other bindings
   };
 
@@ -85,11 +87,15 @@ describe('FeatureName', () => {
     const app = createTestApp();
 
     // Use app.request() with env as 3rd parameter
-    const res = await app.request('/endpoint', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: 'test' }),
-    }, mockEnv);
+    const res = await app.request(
+      '/endpoint',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: 'test' }),
+      },
+      mockEnv
+    );
 
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -275,12 +281,12 @@ Most features in this codebase cross system boundaries (API to D1, Worker to DO,
 
 For each mocked boundary, set up state that reflects what the real system would contain at that point:
 
-| Boundary | State to carry in mock |
-|----------|----------------------|
-| D1 queries | Rows in all referenced tables with valid foreign keys and realistic field values |
-| Durable Object | Internal DO state (sessions, messages, alarms) reflecting prior operations |
-| VM agent HTTP | Response with full workspace/session metadata (not just `{ id: 'ws-1' }`) |
-| API client (UI tests) | Full API response shape including nested objects, arrays, and status fields |
+| Boundary              | State to carry in mock                                                           |
+| --------------------- | -------------------------------------------------------------------------------- |
+| D1 queries            | Rows in all referenced tables with valid foreign keys and realistic field values |
+| Durable Object        | Internal DO state (sessions, messages, alarms) reflecting prior operations       |
+| VM agent HTTP         | Response with full workspace/session metadata (not just `{ id: 'ws-1' }`)        |
+| API client (UI tests) | Full API response shape including nested objects, arrays, and status fields      |
 
 ### Anti-Patterns (BANNED)
 

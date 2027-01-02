@@ -17,6 +17,7 @@ const shared = vi.hoisted(() => ({
   hibernateAgentSessionOnNode: vi.fn(),
   nodeAgentRequest: vi.fn(),
   handOffEmptyWorkspaceNode: vi.fn(),
+  signNodeCallbackToken: vi.fn(),
 }));
 
 vi.mock('../../../src/services/workspace-cleanup', () => ({
@@ -40,6 +41,13 @@ vi.mock('../../../src/services/node-agent', async () => ({
 }));
 vi.mock('../../../src/services/node-warm-handoff', () => ({
   handOffEmptyWorkspaceNode: shared.handOffEmptyWorkspaceNode,
+}));
+
+vi.mock('../../../src/services/jwt', async () => ({
+  ...(await vi.importActual<typeof import('../../../src/services/jwt')>(
+    '../../../src/services/jwt'
+  )),
+  signNodeCallbackToken: shared.signNodeCallbackToken,
 }));
 
 import type { OperationsAction } from '@simple-agent-manager/shared';
@@ -342,30 +350,7 @@ describe('rerun_node_cleanup → clear backoff + handOffEmptyWorkspaceNode', () 
   });
 });
 
-describe('restart_vm_agent → POST /admin/restart-agent', () => {
-  it('posts a node-scoped restart and reports it accepted', async () => {
-    shared.nodeAgentRequest.mockResolvedValueOnce({ accepted: true, restartInMs: 0 });
-    expect(await run('restart_vm_agent', 'node-1')).toMatchObject({ status: 'accepted' });
-    const [nodeId, , path, options] = shared.nodeAgentRequest.mock.calls[0] ?? [];
-    expect(nodeId).toBe('node-1');
-    expect(path).toBe('/admin/restart-agent');
-    expect(options).toMatchObject({ method: 'POST', userId: 'operator' });
-    // Node-scoped: the agent refuses a token carrying a workspace claim.
-    expect(options).not.toHaveProperty('workspaceId');
-  });
-
-  it('an older agent without the endpoint (404) is unsupported, not failed (rule 54)', async () => {
-    shared.nodeAgentRequest.mockRejectedValueOnce(new NodeAgentHttpError(404, 'not found'));
-    expect(await run('restart_vm_agent', 'node-1')).toMatchObject({ status: 'unsupported' });
-  });
-
-  it('a cf-container node is unsupported without calling it', async () => {
-    expect(await run('restart_vm_agent', 'node-container')).toMatchObject({
-      status: 'unsupported',
-    });
-    expect(shared.nodeAgentRequest).not.toHaveBeenCalled();
-  });
-});
+// restart_vm_agent has its own suite: tests/unit/services/operations-restart-vm-agent.test.ts
 
 describe('executeAction never throws', () => {
   it('turns an unexpected error into a failed result', async () => {
@@ -383,5 +368,106 @@ describe('executeAction never throws', () => {
       message: expect.stringContaining('Expected a workspace target'),
     });
     expect(shared.cleanupWorkspaceForDeletion).not.toHaveBeenCalled();
+  });
+});
+
+describe('repair_node_callbacks → authenticated credential delivery', () => {
+  beforeEach(() => {
+    shared.signNodeCallbackToken.mockReset().mockResolvedValue('node-repair-test-credential');
+    db.prepare(
+      "UPDATE nodes SET node_class='managed', runtime_incarnation_id='original-runtime' WHERE id='node-1'"
+    ).run();
+  });
+  it('delivers the fresh token only in the management request body, preserving the bound generation', async () => {
+    db.prepare(
+      "UPDATE nodes SET callback_generation='same-runtime', health_status='unhealthy' WHERE id='node-1'"
+    ).run();
+    shared.nodeAgentRequest.mockImplementationOnce(async (_id, _env, _path, options) => {
+      await options.beforeExternalMutation();
+      return { accepted: true };
+    });
+    const result = await run('repair_node_callbacks', 'node-1');
+    expect(result).toMatchObject({ status: 'accepted' });
+    expect(JSON.stringify(result)).not.toContain('node-repair-test-credential');
+    expect(shared.signNodeCallbackToken).toHaveBeenCalledWith('node-1', env, {
+      callbackGeneration: 'same-runtime',
+    });
+    const [id, , path, options] = shared.nodeAgentRequest.mock.calls[0]!;
+    expect(id).toBe('node-1');
+    expect(path).toBe('/admin/repair-callbacks');
+    expect(options).toMatchObject({ method: 'POST', userId: 'operator' });
+    expect(options).not.toHaveProperty('workspaceId');
+    expect(JSON.parse(options.body)).toEqual({ callbackToken: 'node-repair-test-credential' });
+    expect(
+      db.prepare("SELECT health_status, callback_generation FROM nodes WHERE id='node-1'").get()
+    ).toEqual({ health_status: 'unhealthy', callback_generation: 'same-runtime' });
+  });
+  it.each(['stopped', 'stopping', 'deleted', 'destroying', 'destroyed', 'deleting'])(
+    'refuses %s nodes without minting or delivery',
+    async (status) => {
+      db.prepare("UPDATE nodes SET status=? WHERE id='node-1'").run(status);
+      if (status === 'deleted') {
+        expect(await resolveActionTarget(env, GRANT, 'repair_node_callbacks', 'node-1')).toBeNull();
+      } else {
+        expect(await run('repair_node_callbacks', 'node-1')).toMatchObject({
+          status: 'unsupported',
+        });
+      }
+      expect(shared.signNodeCallbackToken).not.toHaveBeenCalled();
+      expect(shared.nodeAgentRequest).not.toHaveBeenCalled();
+    }
+  );
+  it('refuses an own machine, even though its runtime is vm', async () => {
+    db.prepare("UPDATE nodes SET node_class='user-owned' WHERE id='node-1'").run();
+    expect(await run('repair_node_callbacks', 'node-1')).toMatchObject({ status: 'unsupported' });
+    expect(shared.signNodeCallbackToken).not.toHaveBeenCalled();
+  });
+  it('refuses an ambiguous node class before minting', async () => {
+    db.prepare("UPDATE nodes SET node_class='ambiguous' WHERE id='node-1'").run();
+    expect(await run('repair_node_callbacks', 'node-1')).toMatchObject({ status: 'unsupported' });
+    expect(shared.signNodeCallbackToken).not.toHaveBeenCalled();
+    expect(shared.nodeAgentRequest).not.toHaveBeenCalled();
+  });
+  it('refuses a container before minting', async () => {
+    expect(await run('repair_node_callbacks', 'node-container')).toMatchObject({
+      status: 'unsupported',
+    });
+    expect(shared.signNodeCallbackToken).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['status', 'stopped'],
+    ['callback_generation', 'changed-runtime'],
+    ['provider_instance_id', 'replacement-host'],
+    ['runtime_incarnation_id', 'replacement-runtime'],
+    ['node_class', 'ambiguous'],
+    ['user_id', 'operator'],
+    ['node_class', 'user-owned'],
+  ])('rechecks %s at the physical delivery boundary', async (column, value) => {
+    let delivered = false;
+    shared.signNodeCallbackToken.mockImplementationOnce(async () => {
+      db.prepare(`UPDATE nodes SET ${column}=? WHERE id='node-1'`).run(value);
+      return 'node-repair-test-credential';
+    });
+    shared.nodeAgentRequest.mockImplementationOnce(async (_id, _env, _path, options) => {
+      await options.beforeExternalMutation();
+      delivered = true;
+      return { accepted: true };
+    });
+    expect(await run('repair_node_callbacks', 'node-1')).toMatchObject({ status: 'failed' });
+    expect(delivered).toBe(false);
+  });
+  it('reports an old agent as unsupported without exposing its body', async () => {
+    shared.nodeAgentRequest.mockRejectedValueOnce(
+      new NodeAgentHttpError(404, 'node-repair-test-credential')
+    );
+    const result = await run('repair_node_callbacks', 'node-1');
+    expect(result.status).toBe('unsupported');
+    expect(JSON.stringify(result)).not.toContain('node-repair-test-credential');
+  });
+  it('omits a credential echoed by an untrusted failed receiver', async () => {
+    shared.nodeAgentRequest.mockRejectedValueOnce(new Error('node-repair-test-credential'));
+    const result = await run('repair_node_callbacks', 'node-1');
+    expect(result.status).toBe('failed');
+    expect(JSON.stringify(result)).not.toContain('node-repair-test-credential');
   });
 });

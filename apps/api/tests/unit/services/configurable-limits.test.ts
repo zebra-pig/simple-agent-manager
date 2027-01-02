@@ -228,8 +228,8 @@ describe('DEFAULT_RATE_LIMITS', () => {
     expect(DEFAULT_RATE_LIMITS.CREDENTIAL_UPDATE).toBe(30);
   });
 
-  it('TERMINAL_TOKEN is 60', () => {
-    expect(DEFAULT_RATE_LIMITS.TERMINAL_TOKEN).toBe(60);
+  it('WORKSPACE_CONNECTION_TOKEN is 60', () => {
+    expect(DEFAULT_RATE_LIMITS.WORKSPACE_CONNECTION_TOKEN).toBe(60);
   });
 
   it('ANONYMOUS is 100', () => {
@@ -246,7 +246,10 @@ describe('DEFAULT_RATE_LIMITS', () => {
 // =============================================================================
 
 describe('task submit — configurable MAX_TASK_MESSAGE_LENGTH', () => {
-  const submitSource = readFileSync(resolve(process.cwd(), 'src/services/submit-task-implementation.ts'), 'utf8');
+  const submitSource = readFileSync(
+    resolve(process.cwd(), 'src/services/submit-task-implementation.ts'),
+    'utf8'
+  );
 
   it('reads max message length from MAX_TASK_MESSAGE_LENGTH env var', () => {
     expect(submitSource).toContain('env.MAX_TASK_MESSAGE_LENGTH');
@@ -513,10 +516,10 @@ describe('Env interface — new configurable limit env vars', () => {
 // =============================================================================
 
 describe('workspace create — count limit removed', () => {
-  const crudSource = readFileSync(
-    resolve(process.cwd(), 'src/routes/workspaces/workspace-create.ts'),
-    'utf8'
-  );
+  // The route and the helpers it moved its queries into (rule 18 split).
+  const crudSource = ['workspace-create.ts', 'workspace-create-helpers.ts']
+    .map((file) => readFileSync(resolve(process.cwd(), 'src/routes/workspaces', file), 'utf8'))
+    .join('\n');
 
   it('still counts active workspaces per node (for telemetry)', () => {
     expect(crudSource).toContain('nodeWorkspaceCount');

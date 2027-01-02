@@ -83,6 +83,16 @@ export const WORKFLOW_RUN_POLL_MS = resolveIntervalMs(
 );
 
 /**
+ * Refresh for a chat's approved commands while a run is in progress, so its outcome shows
+ * without a reload. An open drawer also watches for new runs under its active approval.
+ */
+export const DEFAULT_APPROVED_COMMANDS_RUNNING_POLL_MS = 5_000;
+export const APPROVED_COMMANDS_RUNNING_POLL_MS = resolveIntervalMs(
+  import.meta.env.VITE_APPROVED_COMMANDS_RUNNING_POLL_MS,
+  DEFAULT_APPROVED_COMMANDS_RUNNING_POLL_MS
+);
+
+/**
  * Deployments refresh while something is changing on its own: a deploy or Start in progress,
  * a pause, or a new domain waiting for DNS. Steps and statuses move without a reload.
  */
@@ -247,6 +257,27 @@ const DEFAULT_NODE_LIST_POLL_MS = 10_000;
 export const NODE_LIST_POLL_MS = resolveIntervalMs(
   import.meta.env.VITE_NODE_LIST_POLL_MS,
   DEFAULT_NODE_LIST_POLL_MS
+);
+
+/** Checks for a machine of your own to come online, only while the page waits for it to join. */
+export const DEFAULT_MACHINE_JOIN_POLL_MS = 5_000;
+export const MACHINE_JOIN_POLL_MS = resolveIntervalMs(
+  import.meta.env.VITE_MACHINE_JOIN_POLL_MS,
+  DEFAULT_MACHINE_JOIN_POLL_MS
+);
+
+/** Follows the update of a tool on a machine of your own, only while one waits or runs. */
+export const DEFAULT_MACHINE_TOOL_UPDATE_POLL_MS = 5_000;
+export const MACHINE_TOOL_UPDATE_POLL_MS = resolveIntervalMs(
+  import.meta.env.VITE_MACHINE_TOOL_UPDATE_POLL_MS,
+  DEFAULT_MACHINE_TOOL_UPDATE_POLL_MS
+);
+
+/** A machine takes a new passkey within seconds. After this long its command has probably ended. */
+export const DEFAULT_MACHINE_LOCK_ANSWER_MS = 30_000;
+export const MACHINE_LOCK_ANSWER_MS = resolveIntervalMs(
+  import.meta.env.VITE_MACHINE_LOCK_ANSWER_MS,
+  DEFAULT_MACHINE_LOCK_ANSWER_MS
 );
 
 /**

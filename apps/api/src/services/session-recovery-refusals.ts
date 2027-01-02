@@ -64,6 +64,12 @@ const SESSION_RECOVERY_REFUSALS: Record<string, SessionRecoveryRefusalClassifica
     description:
       'The sleeping container runtime is gone and cannot wake in place. Your message and this conversation are saved: fork this chat or start a new one to continue.',
   },
+  // Its workspace ended without a sleep: there is no saved state to look for, and none was lost.
+  never_slept: {
+    action: 'report',
+    description:
+      'The workspace of this chat ended before it was put to sleep, so there is nothing to wake. Your message and this conversation are saved: fork this chat or start a new one to continue.',
+  },
   sleeping_snapshot_missing: {
     action: 'report',
     description: 'SAM could not find the retained sleep snapshot for this conversation.',
@@ -87,6 +93,12 @@ const SESSION_RECOVERY_REFUSALS: Record<string, SessionRecoveryRefusalClassifica
   recovery_attempts_exhausted: {
     action: 'report',
     description: 'SAM spent the wake retry budget for this sleep snapshot.',
+  },
+  // The next message may wake the chat again; this one is not retried behind the person's back.
+  own_machine_unavailable: {
+    action: 'report',
+    description:
+      'Your own machine could not take this chat. Check that it is on and has room, then send your message again.',
   },
   session_archived: {
     action: 'report',

@@ -1,5 +1,6 @@
 import type { NodeResponse, WorkspaceResponse } from '@simple-agent-manager/shared';
 
+import { formatRequiredOs } from '../resource-requirements';
 import { PlacementDecisionSummary } from './PlacementDecisionSummary';
 
 export type Hardware = Pick<
@@ -14,7 +15,11 @@ export type Hardware = Pick<
   | 'observedProviderInstanceVcpuCount'
   | 'observedProviderInstanceMemoryMb'
   | 'observedProviderInstanceDiskGb'
-> & { vmSize?: string | null; cloudProvider?: string | null };
+> & {
+  vmSize?: string | null;
+  cloudProvider?: string | null;
+  nodeClass?: NodeResponse['nodeClass'];
+};
 
 function amount(value: number | null | undefined, unit: string, divisor = 1): string {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -23,6 +28,19 @@ function amount(value: number | null | undefined, unit: string, divisor = 1): st
 }
 
 export function hardwareRows(hardware: Partial<Hardware>): Array<[string, string]> {
+  if (hardware.nodeClass === 'user-owned') {
+    // Nobody ordered this one from a catalog, so there is no type and nothing to compare with.
+    return [
+      [
+        'Hardware',
+        [
+          amount(hardware.observedProviderInstanceVcpuCount, 'vCPU'),
+          amount(hardware.observedProviderInstanceMemoryMb, 'GB RAM', 1024),
+          amount(hardware.observedProviderInstanceDiskGb, 'GB disk'),
+        ].join(' · '),
+      ],
+    ];
+  }
   const configured =
     hardware.providerInstanceType ||
     hardware.providerInstanceVcpuCount ||
@@ -77,7 +95,11 @@ export function HardwareDetails({
       {showProvider && (
         <div>
           <dt className="text-fg-muted">Provider</dt>
-          <dd className="m-0 text-fg-primary">{hardware.cloudProvider ?? 'Unknown'}</dd>
+          <dd className="m-0 text-fg-primary">
+            {hardware.nodeClass === 'user-owned'
+              ? 'Your own machine'
+              : (hardware.cloudProvider ?? 'Unknown')}
+          </dd>
         </div>
       )}
       {hardwareRows(hardware).map(([label, value]) => (
@@ -102,7 +124,7 @@ function record(raw: string | null | undefined): Record<string, unknown> | null 
   }
 }
 
-/** Only numeric reservation fields are displayed; raw plan JSON and identity references stay private. */
+/** Only known resource values are displayed. Raw plan JSON and identity references stay private. */
 export function requestedResources(
   workspace: Pick<WorkspaceResponse, 'resolvedReservationJson' | 'resourceRequirementsJson'>
 ): string {
@@ -130,6 +152,8 @@ export function requestedResources(
     }
   });
   const policy = resolved ?? requested;
+  const os = formatRequiredOs(policy?.requiredOs);
+  if (os) parts.push(os);
   if (policy?.exclusiveNode === true) parts.push('exclusive node');
   else if (policy?.exclusiveNode === false) parts.push('node sharing allowed');
   return parts.length ? parts.join(' · ') : 'Unknown — no saved resource request';

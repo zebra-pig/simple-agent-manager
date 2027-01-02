@@ -2,10 +2,13 @@ import '../styles/workspace-chrome.css';
 
 import type { Event, NodeResponse, WorkspaceResponse } from '@simple-agent-manager/shared';
 import { Alert, Button, PageLayout, Skeleton } from '@simple-agent-manager/ui';
+import { useQuery } from '@tanstack/react-query';
 import { Rocket } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 
+import { MachineTools } from '../components/machine/MachineTools';
+import { OwnMachineActions } from '../components/machine/OwnMachineActions';
 import { DockerSection } from '../components/node/DockerSection';
 import { LogsSection } from '../components/node/LogsSection';
 import { NodeEventsSection } from '../components/node/NodeEventsSection';
@@ -23,6 +26,7 @@ import {
   deleteNode,
   deleteWorkspace,
   getNode,
+  isStopKeptChatSleeping,
   listNodeEvents,
   listWorkspaces,
   restartWorkspace,
@@ -30,9 +34,13 @@ import {
   stopWorkspace,
 } from '../lib/api';
 import { NODE_DETAIL_POLL_MS, NODE_EVENTS_POLL_MS } from '../lib/poll-intervals';
+import { machinesQueryOptions } from '../lib/query-options';
 
 /** Statuses SAM leaves a node in after its own teardown attempt failed. */
 const MANUAL_DELETION_NODE_STATUSES: readonly string[] = ['destroying', 'deleting', 'error'];
+
+/** A chat is open in these: its agent stops when the machine's Docker restarts. */
+const OPEN_WORKSPACE_STATUSES: readonly string[] = ['creating', 'running', 'recovery'];
 
 export function Node() {
   const navigate = useNavigate();
@@ -51,12 +59,19 @@ export function Node() {
   const [error, setError] = useState<string | null>(null);
 
   const { systemInfo, loading: sysInfoLoading } = useNodeSystemInfo(id, node?.status);
+  const isOwnMachine = node?.nodeClass === 'user-owned';
+  // Shares the owner-scoped query with MachineTools/OwnMachineActions; no separate request.
+  const { data: machines } = useQuery({
+    ...machinesQueryOptions(queryScope),
+    enabled: isOwnMachine,
+  });
+  const ownMachine = machines?.machines.find((machine) => machine.nodeId === id);
+  // Docker is a Linux requirement. Do not show a missing-Docker panel while a Mac is loading.
+  const showDocker = !isOwnMachine || ownMachine?.os === 'linux';
   const isDeploymentNode = node?.nodeRole === 'deployment';
   // SAM's own teardown already failed for these. The API makes the final call.
   const canConfirmManualDeletion =
-    !!node &&
-    node.nodeClass !== 'user-owned' &&
-    MANUAL_DELETION_NODE_STATUSES.includes(node.status as string);
+    !!node && !isOwnMachine && MANUAL_DELETION_NODE_STATUSES.includes(node.status as string);
   const deploymentEnvironments = node?.deploymentEnvironments ?? [];
 
   const loadNode = useCallback(async () => {
@@ -210,7 +225,18 @@ export function Node() {
       setWorkspaces((ws) =>
         ws.map((w) => (w.id === workspaceId ? { ...w, status: 'stopping' as const } : w))
       );
-      await stopWorkspace(workspaceId);
+      const result = await stopWorkspace(workspaceId);
+      if (isStopKeptChatSleeping(result)) {
+        // On a person's own machine Stop saves the chat as sleeping and starts ending the
+        // workspace. Show it as sleeping until the list drops it, so a refresh that lands before
+        // the deletion cannot bring it back as running.
+        setWorkspaces((ws) =>
+          ws.map((w) => (w.id === workspaceId ? { ...w, status: 'sleeping' } : w))
+        );
+        toast.success('Chat saved. It sleeps until you send it a message.');
+        void loadNode();
+        return;
+      }
       toast.success('Workspace stopping');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to stop workspace');
@@ -248,7 +274,7 @@ export function Node() {
   };
 
   return (
-    <PageLayout title="Node" maxWidth="xl">
+    <PageLayout title={isOwnMachine ? 'Your machine' : 'Node'} maxWidth="xl">
       {/* Breadcrumb navigation */}
       <nav
         className="flex flex-wrap items-center gap-2 mb-4 text-fg-muted"
@@ -276,28 +302,33 @@ export function Node() {
         </span>
       </nav>
 
+      {/* SAM cannot power off a person's own machine, and never deletes the computer itself. */}
+      {node && isOwnMachine && <OwnMachineActions node={node} onChanged={() => void loadNode()} />}
+
       {/* Action buttons */}
-      <div className="flex items-center gap-3 mb-6 flex-wrap">
-        <Button
-          variant="secondary"
-          onClick={handleStop}
-          disabled={stopping || deleting || !node || node.status === 'stopped'}
-        >
-          {stopping ? 'Stopping...' : 'Stop Node'}
-        </Button>
-        <Button variant="danger" onClick={handleDelete} disabled={stopping || deleting || !node}>
-          {deleting ? 'Deleting...' : isDeploymentNode ? 'Delete Node Only' : 'Delete Node'}
-        </Button>
-        {canConfirmManualDeletion && (
+      {!isOwnMachine && (
+        <div className="flex items-center gap-3 mb-6 flex-wrap">
           <Button
-            variant="ghost"
-            onClick={() => void handleConfirmManualDeletion()}
-            disabled={stopping || deleting}
+            variant="secondary"
+            onClick={handleStop}
+            disabled={stopping || deleting || !node || node.status === 'stopped'}
           >
-            I already deleted this server
+            {stopping ? 'Stopping...' : 'Stop Node'}
           </Button>
-        )}
-      </div>
+          <Button variant="danger" onClick={handleDelete} disabled={stopping || deleting || !node}>
+            {deleting ? 'Deleting...' : isDeploymentNode ? 'Delete Node Only' : 'Delete Node'}
+          </Button>
+          {canConfirmManualDeletion && (
+            <Button
+              variant="ghost"
+              onClick={() => void handleConfirmManualDeletion()}
+              disabled={stopping || deleting}
+            >
+              I already deleted this server
+            </Button>
+          )}
+        </div>
+      )}
 
       {error && (
         <div className="mb-4">
@@ -367,6 +398,15 @@ export function Node() {
 
           <NodeOverviewSection node={node} systemInfo={systemInfo} catalogs={catalogs} />
 
+          {isOwnMachine && (
+            <MachineTools
+              node={node}
+              openChats={
+                workspaces.filter((ws) => OPEN_WORKSPACE_STATUSES.includes(ws.status)).length
+              }
+            />
+          )}
+
           {node.status === 'running' && (
             <>
               <SystemResourcesSection
@@ -374,7 +414,7 @@ export function Node() {
                 fallbackMetrics={node.lastMetrics}
                 loading={sysInfoLoading}
               />
-              <DockerSection docker={systemInfo?.docker} loading={sysInfoLoading} />
+              {showDocker && <DockerSection docker={systemInfo?.docker} loading={sysInfoLoading} />}
               <SoftwareSection
                 software={systemInfo?.software}
                 agent={systemInfo?.agent}
@@ -383,7 +423,8 @@ export function Node() {
             </>
           )}
 
-          <LogsSection nodeId={id} nodeStatus={node.status} />
+          {/* Own machines do not expose their host logs to SAM. */}
+          {!isOwnMachine && <LogsSection nodeId={id} nodeStatus={node.status} />}
 
           {!isDeploymentNode && (
             <NodeWorkspacesSection

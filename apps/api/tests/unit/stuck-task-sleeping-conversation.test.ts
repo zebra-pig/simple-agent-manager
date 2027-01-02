@@ -31,7 +31,7 @@ import type { Env } from '../../src/env';
 import { runSessionSnapshotPurge } from '../../src/scheduled/session-snapshot-purge';
 import { recoverStuckTasks } from '../../src/scheduled/stuck-tasks';
 import { stopSession } from '../../src/services/project-data';
-import { createSchemaTables, createSqliteD1 } from '../helpers/sqlite-d1';
+import { applySqliteMigration, createSchemaTables, createSqliteD1 } from '../helpers/sqlite-d1';
 
 const { fetchWithTimeoutMock } = vi.hoisted(() => ({ fetchWithTimeoutMock: vi.fn() }));
 vi.mock('../../src/services/fetch-timeout', async (importOriginal) => {
@@ -285,12 +285,18 @@ beforeEach(() => {
     schema.workspaces,
     schema.nodes,
     schema.sessionSnapshots,
+    schema.sessionSnapshotKeptSaves,
     // Read by the snapshot-expiry sweep to leave archived and fenced sessions alone.
     schema.projectDataSessionLocations,
     schema.triggerExecutions,
     schema.projectEventSourceOutbox,
     observabilitySchema.platformErrors,
   ]);
+  // The cleanup outbox is private to the API and deliberately absent from the shared schema.
+  applySqliteMigration(
+    sqlite,
+    new URL('../../src/db/migrations/0289_session_snapshot_purge_objects.sql', import.meta.url)
+  );
 });
 
 describe('runaway-cost ceiling — a sleeping conversation is not runaway compute', () => {

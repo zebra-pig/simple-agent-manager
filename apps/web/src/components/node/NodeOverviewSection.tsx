@@ -1,9 +1,14 @@
 import type { NodeResponse, NodeSystemInfo, ProviderCatalog } from '@simple-agent-manager/shared';
 import { PROVIDER_LABELS, VM_LOCATIONS } from '@simple-agent-manager/shared';
-import { StatusBadge } from '@simple-agent-manager/ui';
+import { Chip, StatusBadge } from '@simple-agent-manager/ui';
+import { useQuery } from '@tanstack/react-query';
 import { Server } from 'lucide-react';
 import type { FC } from 'react';
 
+import { useQueryScope } from '../../hooks/useQueryScope';
+import { formatFileSize } from '../../lib/file-utils';
+import { machineStatus, machineUse } from '../../lib/own-machine';
+import { machinesQueryOptions } from '../../lib/query-options';
 import { HardwareDetails } from '../hardware/HardwareDetails';
 import { Section } from './Section';
 import { SectionHeader } from './SectionHeader';
@@ -34,6 +39,17 @@ function formatRelativeTime(iso: string | null): string {
 }
 
 export const NodeOverviewSection: FC<NodeOverviewSectionProps> = ({ node, systemInfo }) => {
+  const own = node.nodeClass === 'user-owned';
+  const ownStatus = own ? machineStatus(node) : null;
+  const queryScope = useQueryScope();
+  const { data: machines } = useQuery({
+    ...machinesQueryOptions(queryScope),
+    enabled: own && Boolean(queryScope),
+  });
+  const machine = machines?.machines.find((entry) => entry.nodeId === node.id);
+  const providerName = node.cloudProvider
+    ? (PROVIDER_LABELS[node.cloudProvider] ?? node.cloudProvider)
+    : 'Unknown';
   const locationConfig = VM_LOCATIONS[node.vmLocation];
   const locationLabel = locationConfig
     ? `${locationConfig.name}, ${locationConfig.country}`
@@ -45,12 +61,20 @@ export const NodeOverviewSection: FC<NodeOverviewSectionProps> = ({ node, system
         icon={<Server size={20} color="var(--sam-color-info-fg)" />}
         iconBg="var(--sam-color-info-tint)"
         title={node.name}
-        description="Node overview and configuration"
+        description={own ? 'Your own machine' : 'Node overview and configuration'}
       />
 
       <div className="flex gap-2 items-center mb-4">
-        <StatusBadge status={node.status} />
-        <StatusBadge status={node.healthStatus || 'stale'} />
+        {ownStatus ? (
+          <Chip tone={ownStatus.tone} size="sm" dot={ownStatus.dot}>
+            {ownStatus.label}
+          </Chip>
+        ) : (
+          <>
+            <StatusBadge status={node.status} />
+            <StatusBadge status={node.healthStatus || 'stale'} />
+          </>
+        )}
       </div>
 
       <div
@@ -59,29 +83,32 @@ export const NodeOverviewSection: FC<NodeOverviewSectionProps> = ({ node, system
       >
         <div>
           <div className="text-fg-muted mb-1" style={{ fontSize: 'var(--sam-type-caption-size)' }}>
-            Provider
+            {own ? 'Used for' : 'Provider'}
           </div>
           <div
             className="text-fg-primary font-medium"
             style={{ fontSize: 'var(--sam-type-secondary-size)' }}
           >
-            {node.cloudProvider
-              ? (PROVIDER_LABELS[node.cloudProvider] ?? node.cloudProvider)
-              : 'Unknown'}
+            {own ? (machine ? machineUse(machine) : '…') : providerName}
           </div>
         </div>
         <HardwareDetails hardware={node} />
-        <div>
-          <div className="text-fg-muted mb-1" style={{ fontSize: 'var(--sam-type-caption-size)' }}>
-            Location
+        {!own && (
+          <div>
+            <div
+              className="text-fg-muted mb-1"
+              style={{ fontSize: 'var(--sam-type-caption-size)' }}
+            >
+              Location
+            </div>
+            <div
+              className="text-fg-primary font-medium"
+              style={{ fontSize: 'var(--sam-type-secondary-size)' }}
+            >
+              {locationLabel}
+            </div>
           </div>
-          <div
-            className="text-fg-primary font-medium"
-            style={{ fontSize: 'var(--sam-type-secondary-size)' }}
-          >
-            {locationLabel}
-          </div>
-        </div>
+        )}
         {node.ipAddress && (
           <div>
             <div
@@ -100,7 +127,7 @@ export const NodeOverviewSection: FC<NodeOverviewSectionProps> = ({ node, system
         )}
         <div>
           <div className="text-fg-muted mb-1" style={{ fontSize: 'var(--sam-type-caption-size)' }}>
-            Last Heartbeat
+            {own ? 'Last heard from' : 'Last Heartbeat'}
           </div>
           <div
             className="text-fg-primary font-medium"
@@ -113,6 +140,8 @@ export const NodeOverviewSection: FC<NodeOverviewSectionProps> = ({ node, system
                   ({formatTimestamp(node.lastHeartbeatAt)})
                 </span>
               </>
+            ) : own ? (
+              'Not yet'
             ) : (
               'No heartbeat yet'
             )}
@@ -134,9 +163,28 @@ export const NodeOverviewSection: FC<NodeOverviewSectionProps> = ({ node, system
             </div>
           </div>
         )}
+        {own && node.lastMetrics?.keptChats !== undefined && (
+          <div>
+            <div
+              className="text-fg-muted mb-1"
+              style={{ fontSize: 'var(--sam-type-caption-size)' }}
+            >
+              Sleeping chats
+            </div>
+            <div
+              className="text-fg-primary font-medium"
+              style={{ fontSize: 'var(--sam-type-secondary-size)' }}
+            >
+              {node.lastMetrics.keptChats || 'None'}
+              {node.lastMetrics.keptBytes
+                ? ` · ${formatFileSize(node.lastMetrics.keptBytes)} on disk`
+                : null}
+            </div>
+          </div>
+        )}
         <div>
           <div className="text-fg-muted mb-1" style={{ fontSize: 'var(--sam-type-caption-size)' }}>
-            Created
+            {own ? 'Added' : 'Created'}
           </div>
           <div
             className="text-fg-primary font-medium"

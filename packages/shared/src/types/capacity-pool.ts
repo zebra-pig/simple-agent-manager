@@ -3,7 +3,7 @@
 // =============================================================================
 
 import type { ProviderInstanceCatalogSource } from './provider';
-import type { ResourceRequirements } from './resource';
+import type { ResourceDefaults } from './resource';
 import type { CredentialProvider } from './user';
 import type { VMSize } from './workspace';
 
@@ -173,6 +173,11 @@ export interface CapacityPoolFallback {
 
 export interface CapacityPlacementSnapshot {
   placementPlanVersion?: number;
+  /**
+   * Set when the snapshot places onto a registered machine (`nodes.node_class = 'user-owned'`).
+   * Such a snapshot names the pool only: no cloud account, offering or credential applies.
+   */
+  nodeClass?: 'user-owned';
   capacityPoolId: string | null;
   capacityPoolScope: CapacityPoolScope | null;
   capacityPoolRevision: number | null;
@@ -244,8 +249,8 @@ export interface SafeCapacityPoolPlacementSettingsSummary {
     selection: 'persisted' | 'environment' | 'default';
   };
   resourceDefaults: {
-    legacyWorkloadMapping: Record<VMSize, Required<ResourceRequirements>>;
-    platformDefaults: Required<ResourceRequirements>;
+    legacyWorkloadMapping: Record<VMSize, ResourceDefaults>;
+    platformDefaults: ResourceDefaults;
   };
   /**
    * Memory (MB) each node keeps for its host before placing any workspace, as this installation

@@ -62,6 +62,7 @@ func TestDownloadAndRestoreWIPKeepsOriginalBranch(t *testing.T) {
 	server := serveSnapshotBundle(t, bundlePath)
 	defer server.Close()
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
+	withoutAutoMaintenance(t, repo)
 	if err := s.downloadAndRestoreWIP(context.Background(), server.URL, "token", time.Second, repo, base); err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +113,7 @@ func TestDownloadAndRestoreWIPPreservesIndexAndWorktree(t *testing.T) {
 	defer server.Close()
 
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
+	withoutAutoMaintenance(t, repo)
 	if err := s.downloadAndRestoreWIP(context.Background(), server.URL, "token", time.Second, repo, base); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +198,7 @@ func TestCaptureWIPUploadsAndRestoresCleanLocalOnlyCommit(t *testing.T) {
 		progress:    &snapshotProgressReporter{},
 		manifest:    manifest,
 	}
-	if failed := capture.captureWIP(context.Background()); failed {
+	if failed, _ := capture.captureWIP(context.Background()); failed {
 		t.Fatalf("captureWIP failed: skipped=%#v", manifest.Skipped)
 	}
 	if len(uploaded) == 0 {
@@ -228,6 +230,7 @@ func TestCaptureWIPUploadsAndRestoresCleanLocalOnlyCommit(t *testing.T) {
 	restored := filepath.Join(t.TempDir(), "restored")
 	runGit(t, filepath.Dir(restored), "clone", "--single-branch", "--branch", "main", remote, restored)
 	state := snapshotGitState{BaseCommit: manifest.BaseCommit, Git: manifest.Git}
+	withoutAutoMaintenance(t, restored)
 	if err := server.downloadAndRestoreWIPWithGitState(context.Background(), artifactServer.URL+"/wip", "", time.Second, restored, state); err != nil {
 		t.Fatal(err)
 	}
@@ -293,6 +296,7 @@ func TestCleanLocalOnlyCommitBundlesAndRestoresExactGitState(t *testing.T) {
 	server := serveSnapshotBundle(t, bundlePath)
 	defer server.Close()
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
+	withoutAutoMaintenance(t, restored)
 	if err := s.downloadAndRestoreWIPWithGitState(context.Background(), server.URL, "token", time.Second, restored, state); err != nil {
 		t.Fatal(err)
 	}
@@ -324,6 +328,7 @@ func TestRestoreCleanRemoteCommitFromMain(t *testing.T) {
 
 	restored := filepath.Join(t.TempDir(), "restored")
 	runGit(t, filepath.Dir(restored), "clone", "--single-branch", "--branch", "main", remote, restored)
+	withoutAutoMaintenance(t, restored)
 	if err := restoreStandaloneSnapshotGitState(context.Background(), restored, state); err != nil {
 		t.Fatal(err)
 	}
@@ -349,6 +354,7 @@ func TestRestoreDetachedSnapshotGitState(t *testing.T) {
 
 	restored := filepath.Join(t.TempDir(), "restored")
 	runGit(t, filepath.Dir(restored), "clone", "--branch", "main", remote, restored)
+	withoutAutoMaintenance(t, restored)
 	if err := restoreStandaloneSnapshotGitState(context.Background(), restored, state); err != nil {
 		t.Fatal(err)
 	}
@@ -380,6 +386,7 @@ func TestRestoreDirtySnapshotMovesToSavedCommitBeforeApplyingWIP(t *testing.T) {
 	server := serveSnapshotBundle(t, bundlePath)
 	defer server.Close()
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
+	withoutAutoMaintenance(t, restored)
 	if err := s.downloadAndRestoreWIPWithGitState(context.Background(), server.URL, "token", time.Second, restored, state); err != nil {
 		t.Fatal(err)
 	}
@@ -492,6 +499,7 @@ func TestEnsureSnapshotUpstreamAvailableFetchesExactRemoteTrackingRef(t *testing
 		Upstream: "origin/main",
 		Remote:   "origin",
 	}}
+	withoutAutoMaintenance(t, repo)
 	if err := ensureSnapshotUpstreamAvailable(context.Background(), standaloneSnapshotGit(repo), state); err != nil {
 		t.Fatal(err)
 	}
@@ -632,6 +640,7 @@ func captureContainerSnapshotBundle(t *testing.T, s *Server, target *containerSn
 
 func restoreContainerSnapshotBundle(t *testing.T, s *Server, restored, bundlePath string, state snapshotGitState) {
 	t.Helper()
+	withoutAutoMaintenance(t, restored)
 	bundleServer := serveSnapshotBundle(t, bundlePath)
 	t.Cleanup(bundleServer.Close)
 	s.config.ControlPlaneURL = bundleServer.URL
@@ -649,6 +658,7 @@ func initSnapshotRemoteRepo(t *testing.T) (string, string) {
 	runGit(t, repo, "branch", "-M", "main")
 	runGit(t, repo, "remote", "add", "origin", remote)
 	runGit(t, repo, "push", "-u", "origin", "main")
+	runGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
 	return repo, remote
 }
 
@@ -694,7 +704,7 @@ func TestDownloadAndExtractTarRejectsExistingHomeSymlink(t *testing.T) {
 	}))
 	defer server.Close()
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
-	if err := s.downloadAndExtractTar(context.Background(), server.URL, "token", time.Second); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if err := s.downloadAndExtractSessionStateTar(context.Background(), server.URL, "token", time.Second, plainHomeLimits(1<<20, 1<<30)); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("error = %v, want symlink rejection", err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "credential")); !os.IsNotExist(err) {

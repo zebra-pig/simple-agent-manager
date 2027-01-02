@@ -12,8 +12,7 @@ export interface WorkspaceHeaderProps {
   workspace: WorkspaceResponse | null;
   isMobile: boolean;
   isRunning: boolean;
-  terminalToken: string | null;
-  error: string | null;
+  connectionToken: string | null;
   gitChangeCount: number;
   gitStatusStale: boolean;
   worktrees: WorktreeInfo[];
@@ -22,7 +21,6 @@ export interface WorkspaceHeaderProps {
   remoteBranches: Array<{ name: string }>;
   remoteBranchesLoading: boolean;
   onBack: () => void;
-  onClearError: () => void;
   onOpenFileBrowser: () => void;
   onOpenGitChanges: () => void;
   onOpenCommandPalette: () => void;
@@ -41,8 +39,7 @@ export function WorkspaceHeader({
   workspace,
   isMobile,
   isRunning,
-  terminalToken,
-  error,
+  connectionToken,
   gitChangeCount,
   gitStatusStale,
   worktrees,
@@ -51,7 +48,6 @@ export function WorkspaceHeader({
   remoteBranches,
   remoteBranchesLoading,
   onBack,
-  onClearError,
   onOpenFileBrowser,
   onOpenGitChanges,
   onOpenCommandPalette,
@@ -175,7 +171,7 @@ export function WorkspaceHeader({
       <div style={{ flex: isMobile ? undefined : 1 }} />
 
       {/* Worktree selector */}
-      {isRunning && terminalToken && workspace?.url && workspace?.id && (
+      {isRunning && connectionToken && workspace?.url && workspace?.id && (
         <WorktreeSelector
           worktrees={worktrees}
           activeWorktree={activeWorktree}
@@ -190,34 +186,8 @@ export function WorkspaceHeader({
         />
       )}
 
-      {/* Error inline (desktop only) */}
-      {!isMobile && error && (
-        <span
-          style={{
-            fontSize: 'var(--sam-type-caption-size)',
-            color: 'var(--sam-color-danger-fg)',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {error}
-          <button
-            onClick={onClearError}
-            style={{
-              background: 'none',
-              border: 'none',
-              color: 'var(--sam-color-danger-fg)',
-              cursor: 'pointer',
-              marginLeft: '4px',
-              fontSize: 'var(--sam-type-caption-size)',
-            }}
-          >
-            x
-          </button>
-        </span>
-      )}
-
       {/* File browser button */}
-      {isRunning && terminalToken && (
+      {isRunning && connectionToken && (
         <FileBrowserButton
           onClick={onOpenFileBrowser}
           isMobile={isMobile}
@@ -226,7 +196,7 @@ export function WorkspaceHeader({
       )}
 
       {/* Git changes button */}
-      {isRunning && terminalToken && (
+      {isRunning && connectionToken && (
         <GitChangesButton
           onClick={onOpenGitChanges}
           changeCount={gitChangeCount}
@@ -237,7 +207,7 @@ export function WorkspaceHeader({
       )}
 
       {/* Mobile command palette access */}
-      {isRunning && terminalToken && isMobile && (
+      {isRunning && connectionToken && isMobile && (
         <CommandPaletteButton onClick={onOpenCommandPalette} isMobile compactMobile />
       )}
 

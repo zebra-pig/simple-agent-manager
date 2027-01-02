@@ -21,7 +21,9 @@ if (!Array.isArray(parsedManifest)) {
   throw new Error(`agent-install-manifest.json must be a JSON array (${manifestPath})`);
 }
 const specs = parsedManifest as Spec[];
-const goSource = readFileSync(join(root, 'packages/vm-agent/internal/acp/gateway.go'), 'utf8');
+const goSource = ['gateway.go', 'gateway_models.go']
+  .map((file) => readFileSync(join(root, 'packages/vm-agent/internal/acp', file), 'utf8'))
+  .join('\n');
 const dockerfile = readFileSync(join(root, 'apps/api/Dockerfile.vm-agent-container'), 'utf8');
 const catalog = readFileSync(join(root, 'packages/shared/src/agents.ts'), 'utf8');
 // apps/api/Dockerfile.sandbox pins a smaller CLI subset (claude-code + codex, no
@@ -79,6 +81,7 @@ for (const spec of specs) {
       'linux-x64-baseline-musl',
       'linux-arm64',
       'linux-arm64-musl',
+      'darwin-arm64',
     ]) {
       const digest = spec.assets?.[target];
       if (
@@ -113,7 +116,7 @@ for (const spec of specs) {
       !/apt-get install[^;]*\bunzip\b/.test(dockerfile)
     )
       throw new Error('Antigravity release installer is not synchronized across VM and Instant');
-    for (const target of ['linux-x86_64', 'linux-arm64']) {
+    for (const target of ['linux-x86_64', 'linux-arm64', 'darwin-arm64']) {
       const digest = spec.assets?.[target];
       if (
         !digest ||

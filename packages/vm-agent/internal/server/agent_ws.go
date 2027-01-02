@@ -23,26 +23,14 @@ func (a *serverEventAppender) AppendEvent(workspaceID, level, eventType, message
 	a.server.appendNodeEvent(workspaceID, level, eventType, message, detail)
 }
 
-func (s *Server) gitHubTokenFetcherForWorkspace(workspaceID string) func(context.Context) (string, error) {
+func (s *Server) isGitHubWorkspace(workspaceID string) bool {
 	repository := ""
 	if strings.TrimSpace(workspaceID) == strings.TrimSpace(s.config.WorkspaceID) {
 		repository = s.config.Repository
 	} else if runtime, ok := s.getWorkspaceRuntime(workspaceID); ok {
 		repository = runtime.Repository
 	}
-	if !gitrepo.IsGitHubRepo(repository) {
-		return nil
-	}
-
-	// Override GitTokenFetcher per-session so it targets the correct workspace's
-	// git-token endpoint. The callback token is resolved at call time via
-	// callbackTokenForWorkspace(), so token rotations are automatically picked up.
-	// Without this override, the server-level default (nil) would leave GH_TOKEN
-	// unset; the previous bug had a server-level s.fetchGitToken that silently
-	// used s.config.WorkspaceID (the node-level ID) instead.
-	return func(ctx context.Context) (string, error) {
-		return s.fetchGitTokenForWorkspace(ctx, workspaceID, "")
-	}
+	return gitrepo.IsGitHubRepo(repository)
 }
 
 func writeSessionError(w http.ResponseWriter, statusCode int, code, message string) {
@@ -138,6 +126,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			session = resumed
+			s.rememberSessionStatus(workspaceID, requestedSessionID)
 			slog.Info("Auto-resumed suspended session on WebSocket attach", "workspace", workspaceID, "session", requestedSessionID)
 		}
 	}
@@ -262,6 +251,10 @@ func (s *Server) getOrCreateSessionHostForRestore(ctx context.Context, hostKey, 
 	// already hold it and prohibit recovery through their explicit options.
 	if runtime != nil {
 		s.recoverSessionHostContainer(ctx, runtime, workspaceID, options)
+		if err := s.endPreviousAgents(ctx, runtime); err != nil {
+			slog.Error("Coding agent not started: an earlier one may still work in the workspace", "workspace", workspaceID, "sessionId", sessionID, "error", err)
+			return nil
+		}
 	}
 	s.sessionHostMu.Lock()
 	defer s.sessionHostMu.Unlock()
@@ -282,6 +275,7 @@ func (s *Server) getOrCreateSessionHostForRestore(ctx context.Context, hostKey, 
 	runtimeAssetsProvider := s.configureSessionHostRuntime(&cfg, workspaceID, sessionID, runtime, options.requestedWorktree, options)
 
 	s.configureSessionHostOverrides(&cfg, hostKey, workspaceID, sessionID, prefetchedMcpServers)
+	s.rememberConversations(&cfg, session, runtime)
 
 	hostCfg := acp.SessionHostConfig{
 		GatewayConfig:         cfg,
@@ -292,6 +286,10 @@ func (s *Server) getOrCreateSessionHostForRestore(ctx context.Context, hostKey, 
 		RuntimeAssetsProvider: runtimeAssetsProvider,
 	}
 	host := acp.NewSessionHost(hostCfg)
+	if s.agentsAreEnding() {
+		// Made while this agent shuts down: see beginEndingAgents.
+		host.RetryFailedStart(true)
+	}
 	if interactionConfig, ok := s.sessionManualInteractionConfig[hostKey]; ok {
 		host.ConfigureAcpInteractions(interactionConfig)
 	}

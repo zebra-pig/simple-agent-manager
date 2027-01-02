@@ -8,6 +8,7 @@ import { usePlatformCapabilities } from '../../hooks/usePlatformCapabilities';
 import { useAuth } from '../AuthProvider';
 import { ChatFilePanel } from '../chat/ChatFilePanel';
 import { LoadingPane } from '../LoadingPane';
+import { SentAttachmentViewerHost } from '../sent-attachments/SentAttachmentViewerHost';
 import { CommentableConversationItem } from './comments/CommentableConversationItem';
 import { DesktopCommentRail } from './comments/MessageCommentPanels';
 import { useMessageComments } from './comments/useMessageComments';
@@ -64,6 +65,7 @@ export const SessionMessageView: FC<ProjectMessageViewProps> = ({
   targetMessageId,
   targetMessageTimestamp,
   onTargetMessageConsumed,
+  endedWorkspaceId = null,
   permissionRefreshSignal,
   focusCommentThreadId,
 }) => {
@@ -100,7 +102,8 @@ export const SessionMessageView: FC<ProjectMessageViewProps> = ({
     sessionId,
     isProvisioning,
     onSessionMutated,
-    messageComments.applyRealtimeEvent
+    messageComments.applyRealtimeEvent,
+    endedWorkspaceId
   );
   const permissionInteractions = useAcpPermissionInteractions({
     projectId,
@@ -408,7 +411,8 @@ export const SessionMessageView: FC<ProjectMessageViewProps> = ({
         <SessionStatusBanners lc={lc} projectId={projectId} />
         {/* Retained work only matters once the live runtime is gone; active and sleeping
             sessions keep their workspace path, so the control stays out of their way. */}
-        {(lc.session?.status === 'stopped' || lc.session?.status === 'failed') && (
+        {(lc.session?.status === 'stopped' ||
+          (lc.session?.status === 'failed' && !lc.isWaking)) && (
           <RetainedSnapshotExport
             key={sessionId}
             projectId={projectId}
@@ -419,19 +423,22 @@ export const SessionMessageView: FC<ProjectMessageViewProps> = ({
 
         {floatingHeader}
 
-        <ConversationPane
-          lc={lc}
-          displayItems={displayItems}
-          chatLogRef={chatLogRef}
-          virtuosoRef={virtuosoRef}
-          renderItem={renderConversationItem}
-          listContext={chatListContext}
-          selectionControls={commentUi.selectionControls}
-          commentRail={desktopCommentRail}
-          toolRail={isMobile ? sessionToolRail : null}
-          tail={chatListContext.footer}
-          statusCapsules={<SessionStatusCapsules lc={lc} />}
-        />
+        {/* Above the list: a sent file's viewer outlives the row that opened it. */}
+        <SentAttachmentViewerHost>
+          <ConversationPane
+            lc={lc}
+            displayItems={displayItems}
+            chatLogRef={chatLogRef}
+            virtuosoRef={virtuosoRef}
+            renderItem={renderConversationItem}
+            listContext={chatListContext}
+            selectionControls={commentUi.selectionControls}
+            commentRail={desktopCommentRail}
+            toolRail={isMobile ? sessionToolRail : null}
+            tail={chatListContext.footer}
+            statusCapsules={<SessionStatusCapsules lc={lc} />}
+          />
+        </SentAttachmentViewerHost>
 
         <SessionFooter
           projectId={projectId}

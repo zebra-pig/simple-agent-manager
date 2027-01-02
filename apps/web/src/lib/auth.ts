@@ -2,12 +2,9 @@ import { createAuthClient } from 'better-auth/react';
 
 import { request } from './api/client';
 import { unsubscribeWebPush } from './api/notifications';
+import { broadcastAuthRevocation, cleanupAuthSecrets, resetAuthRevoked } from './auth-cleanup';
 import { clearLegacyLibraryCache, clearLibraryCache } from './library-cache';
-import {
-  broadcastAuthRevocation,
-  cleanupTerminalSecrets,
-  resetAuthRevoked,
-} from './terminal-cleanup';
+import { forgetIdentity, leaveSavedIdentityToSignOut } from './saved-identity';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8787';
 
@@ -18,6 +15,9 @@ const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8787';
 export const authClient: ReturnType<typeof createAuthClient> = createAuthClient({
   baseURL: API_URL,
   basePath: '/api/auth',
+  // Read `fetch` at each call: BetterAuth would keep the one it finds when it is created, and its
+  // calls would then pass the request barrier unseen (`lib/request-gate.ts`).
+  fetchOptions: { customFetchImpl: (input, init) => fetch(input, init) },
 });
 
 /**
@@ -134,7 +134,8 @@ export async function signInWithEmailCode(email: string, code: string): Promise<
  * Clears session and redirects to home.
  */
 export async function signOut() {
-  cleanupTerminalSecrets();
+  leaveSavedIdentityToSignOut();
+  cleanupAuthSecrets();
   broadcastAuthRevocation();
   try {
     await revokeBrowserPushSubscription();
@@ -155,13 +156,20 @@ export async function signOut() {
     .then((m) => m.removeAllPersistedQueryCaches())
     .catch(() => undefined);
   try {
-    await authClient.signOut({
+    // BetterAuth reports an HTTP failure in the result rather than throwing, so surface it the
+    // same way as a network failure: callers must be able to tell that nothing was signed out.
+    const result = await authClient.signOut({
       fetchOptions: {
         onSuccess: () => {
+          // Another tab may have confirmed the user again while this one was signing out.
+          forgetIdentity();
           window.location.href = '/';
         },
       },
     });
+    if (result?.error) {
+      throw new Error(result.error.message || 'Could not sign out. Try again.');
+    }
   } catch (err) {
     resetAuthRevoked();
     throw err;

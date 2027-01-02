@@ -26,7 +26,7 @@ import {
   getIssuer,
   LOCAL_FORWARD_AUDIENCE,
   PORT_ACCESS_AUDIENCE,
-  TERMINAL_AUDIENCE,
+  WORKSPACE_CONNECTION_AUDIENCE,
 } from './jwt-keys';
 
 /** Token scope discriminator. Every callback token names exactly one scope. */
@@ -44,10 +44,14 @@ export interface CallbackTokenPayload {
   callbackGeneration: string | null;
 }
 
-export interface TerminalTokenPayload {
+export interface WorkspaceConnectionTokenPayload {
   workspace: string;
   subject: string;
   sessionToken?: string;
+  /** The token's `exp` (unix seconds). */
+  expiresAtSeconds: number;
+  /** The `sessionNotAfter` cap (unix seconds) a capped control-plane session put on the token. */
+  sessionNotAfter?: number;
 }
 
 export interface PortAccessTokenPayload {
@@ -295,21 +299,24 @@ export async function verifyPublishJobClaims(env: Env, token: string) {
 }
 
 /**
- * Verify a browser-to-workspace terminal token.
+ * Verify a browser-to-workspace connection token.
  *
  * These tokens are minted after normal app authentication by
- * POST /api/terminal/token, then sent directly to workspace subdomains as a
+ * POST /api/workspace-connection/token, then sent directly to workspace subdomains as a
  * query parameter because WebSocket upgrades cannot reliably attach custom
  * headers. The API workspace proxy verifies the token before forwarding the
  * request to the VM agent so token-only project chat connections do not depend
  * on cross-subdomain app cookies.
  */
-export async function verifyTerminalToken(token: string, env: Env): Promise<TerminalTokenPayload> {
+export async function verifyWorkspaceConnectionToken(
+  token: string,
+  env: Env
+): Promise<WorkspaceConnectionTokenPayload> {
   const issuer = getIssuer(env);
 
   const { payload } = await verifyPlatformJwt(token, env, {
     issuer,
-    audience: TERMINAL_AUDIENCE,
+    audience: WORKSPACE_CONNECTION_AUDIENCE,
   });
 
   if (typeof payload.workspace !== 'string') {
@@ -317,6 +324,9 @@ export async function verifyTerminalToken(token: string, env: Env): Promise<Term
   }
   if (typeof payload.sub !== 'string' || payload.sub.length === 0) {
     throw new Error('Missing subject claim');
+  }
+  if (typeof payload.exp !== 'number') {
+    throw new Error('Missing expiry claim');
   }
 
   return {
@@ -326,6 +336,10 @@ export async function verifyTerminalToken(token: string, env: Env): Promise<Term
       typeof payload.sessionToken === 'string' && payload.sessionToken.length > 0
         ? payload.sessionToken
         : undefined,
+    expiresAtSeconds: payload.exp,
+    ...(typeof payload.sessionNotAfter === 'number'
+      ? { sessionNotAfter: payload.sessionNotAfter }
+      : {}),
   };
 }
 

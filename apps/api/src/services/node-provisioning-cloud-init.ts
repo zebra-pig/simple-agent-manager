@@ -3,12 +3,12 @@
  * (rule 18) so the transport-specific variables live next to the rest of the boot config.
  */
 import { type CloudInitVariables, generateCloudInit } from '@simple-agent-manager/cloud-init';
-import {
-  resolveEffectiveNodeHostMemoryReserveMb,
-} from '@simple-agent-manager/scheduler-core';
+import { resolveEffectiveNodeHostMemoryReserveMb } from '@simple-agent-manager/scheduler-core';
 import { type TaskMode } from '@simple-agent-manager/shared';
 
 import type { Env } from '../env';
+import { isDevcontainerCacheEnabled } from './devcontainer-cache';
+import type { RecordedDockerMode } from './node-docker-mode';
 import type { NodeBootRenderer } from './node-transport-extension';
 import { nodeTunnelBootVariables } from './node-tunnel-config';
 import type { NodeTunnelProvisioning } from './node-tunnel-provisioning';
@@ -30,9 +30,11 @@ export interface NodeCloudInitInput {
   /** Present only for tunnel-transport workspace nodes. */
   tunnel?: NodeTunnelProvisioning | null;
   renderCloudInit?: NodeBootRenderer;
+  /** Recorded Docker mode of this incarnation (`node-docker-mode.ts`); null is the root daemon. */
+  dockerMode?: RecordedDockerMode;
 }
 
-export function buildNodeCloudInit(input: NodeCloudInitInput): string {
+export async function buildNodeCloudInit(input: NodeCloudInitInput): Promise<string> {
   const { env, node, taskContext, deploymentContext, tunnel } = input;
   const isDeploymentNode = !!deploymentContext;
   const variables: CloudInitVariables = {
@@ -73,7 +75,8 @@ export function buildNodeCloudInit(input: NodeCloudInitInput): string {
     heartbeatDockerStatsTimeout: env.HEARTBEAT_DOCKER_STATS_TIMEOUT,
     heartbeatWorkspaceMetricsMaxContainers: env.HEARTBEAT_WORKSPACE_METRICS_MAX_CONTAINERS,
     heartbeatWorkspaceMetricsMaxOutputBytes: env.HEARTBEAT_WORKSPACE_METRICS_MAX_OUTPUT_BYTES,
-    devcontainerCacheEnabled: env.DEVCONTAINER_CACHE_ENABLED,
+    devcontainerCacheEnabled: String(await isDevcontainerCacheEnabled(env)),
+    dockerMode: input.dockerMode ?? undefined,
     workspaceBuildQueueDepth: env.WORKSPACE_BUILD_QUEUE_DEPTH,
     swapSizeMb: env.SWAP_SIZE_MB,
     swapSwappiness: env.SWAP_SWAPPINESS,

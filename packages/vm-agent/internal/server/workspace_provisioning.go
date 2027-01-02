@@ -14,7 +14,6 @@ import (
 
 	"github.com/workspace/vm-agent/internal/bootlog"
 	"github.com/workspace/vm-agent/internal/bootstrap"
-	"github.com/workspace/vm-agent/internal/config"
 )
 
 var prepareWorkspaceForRuntime = bootstrap.PrepareWorkspace // returns (recoveryMode bool, error)
@@ -78,7 +77,6 @@ func (s *Server) applyDetectedContainerUser(runtime *WorkspaceRuntime, detected 
 	}
 
 	runtime.ContainerUser = nextUser
-	s.rebuildWorkspacePTYManager(runtime)
 }
 
 func workspaceRuntimeRequiresGitToken(runtime *WorkspaceRuntime) bool {
@@ -136,6 +134,11 @@ func (s *Server) provisionWorkspaceRuntimeWithLifecycleLockHeld(ctx context.Cont
 		return false, err
 	}
 
+	if s.config.IsStandaloneMode() {
+		nextLifecyclePhase(ctx, "workspace_prepare")
+		return false, s.reprovisionStandaloneWorkspace(ctx, runtime)
+	}
+
 	if err := s.createOwnedWorkspaceRoot(runtime, runtime.WorkspaceDir); err != nil {
 		return false, err
 	}
@@ -187,16 +190,25 @@ func (s *Server) provisionWorkspaceRuntimeWithLifecycleLockHeld(ctx context.Cont
 		RepoProvider:           runtime.RepoProvider,
 		CloneURL:               runtime.CloneURL,
 		RepositoryHost:         runtime.RepositoryHost,
+		InternalGitURL:         runtime.InternalGitURL,
 		RepositoryPath:         runtime.RepositoryPath,
 		ProjectEnvVars:         runtimeAssets.EnvVars,
 		ProjectFiles:           runtimeAssets.Files,
 		Lightweight:            runtime.Lightweight,
 		DevcontainerConfigName: runtime.DevcontainerConfigName,
+		DevcontainerCache:      s.devcontainerCache,
 	}, reporter)
 	if err != nil {
+		// A failed ready callback leaves a provisioned workspace that the caller marks running
+		// and reports again (startWorkspaceProvision), so it still needs gh.
+		if isProvisionedCallbackError(err) {
+			s.startGitHubCLIInstall(runtime.ID, cfg)
+		}
 		return false, err
 	}
 	s.applyDetectedContainerUser(runtime, cfg.ContainerUser)
+	// Off the critical path: the workspace reports ready and the agent starts while gh installs.
+	s.startGitHubCLIInstall(runtime.ID, cfg)
 	return recoveryMode, nil
 }
 
@@ -219,9 +231,8 @@ func (s *Server) requireCurrentWorkspaceGeneration(runtime *WorkspaceRuntime) er
 // resolved and a workspace recovery attempt is therefore worth making.
 //
 // This is a TRIGGER, not a classifier: every caller reacts by calling
-// recoverWorkspaceRuntime (websocket.go terminal + multi-terminal create, agent_ws.go
-// SessionHost start). Do not widen it to make some other code path treat an error as
-// expected — that silently adds a recovery attempt at all three call sites. Compose a
+// recoverWorkspaceRuntimeLocked during SessionHost start. Do not widen it to make
+// another code path treat an error as expected: that changes recovery behavior. Compose a
 // separate named predicate instead, as isSnapshotTeardownRaceError does.
 // See .claude/rules/67-shared-predicates-that-trigger-actions.md.
 func isContainerUnavailableError(err error) bool {
@@ -233,20 +244,7 @@ func isContainerUnavailableError(err error) bool {
 		strings.Contains(errMsg, "no running devcontainer found")
 }
 
-func (s *Server) recoverWorkspaceRuntime(ctx context.Context, runtime *WorkspaceRuntime) error {
-	if runtime == nil {
-		return fmt.Errorf("workspace runtime is required")
-	}
-	lock := s.workspaceLifecycleLock(runtime.ID)
-	if err := lock.Lock(ctx); err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	return s.recoverWorkspaceRuntimeLocked(ctx, runtime)
-}
-
-// Caller holds workspace lifecycle. Factory callers enter here before taking
-// sessionHostMu; terminal recovery uses the locking wrapper above.
+// Caller holds the workspace lifecycle lock before entering recovery.
 func (s *Server) recoverWorkspaceRuntimeLocked(ctx context.Context, runtime *WorkspaceRuntime) error {
 	snapshot, stateErr := s.refreshWorkspaceEvictionState(runtime)
 	if stateErr != nil {
@@ -292,30 +290,24 @@ func (s *Server) recoverWorkspaceRuntimeLocked(ctx context.Context, runtime *Wor
 	state.ProjectFiles = runtimeAssets.Files
 	state.Lightweight = runtime.Lightweight
 	state.DevcontainerConfigName = runtime.DevcontainerConfigName
+	state.DevcontainerCache = s.devcontainerCache
 	state.RepoProvider = runtime.RepoProvider
 	state.CloneURL = runtime.CloneURL
 	state.RepositoryHost = runtime.RepositoryHost
+	state.InternalGitURL = runtime.InternalGitURL
 	state.RepositoryPath = runtime.RepositoryPath
 
 	_, err := prepareWorkspaceForRuntime(recoveryCtx, &cfg, state, nil)
 	if err != nil {
+		if isProvisionedCallbackError(err) {
+			s.startGitHubCLIInstall(runtime.ID, cfg)
+		}
 		return err
 	}
 	s.applyDetectedContainerUser(runtime, cfg.ContainerUser)
+	// A recovered container may be a new one without gh.
+	s.startGitHubCLIInstall(runtime.ID, cfg)
 	return nil
-}
-
-func applyDevcontainerCacheCredentials(cfg *config.Config, credentials DevcontainerCacheCredentials) {
-	if cfg == nil || credentials.Ref == "" {
-		return
-	}
-	cfg.DevcontainerCacheEnabled = true
-	if credentials.Registry != "" {
-		cfg.DevcontainerCacheRegistry = credentials.Registry
-	}
-	cfg.DevcontainerCacheUsername = credentials.Username
-	cfg.DevcontainerCachePassword = credentials.Password
-	cfg.DevcontainerCacheRef = credentials.Ref
 }
 
 func (s *Server) hydrateWorkspaceRuntimeForRecovery(
@@ -327,7 +319,6 @@ func (s *Server) hydrateWorkspaceRuntimeForRecovery(
 		return
 	}
 
-	updated := false
 	if strings.TrimSpace(runtime.Repository) == "" || strings.TrimSpace(runtime.Branch) == "" {
 		metadata, err := s.fetchWorkspaceRuntimeMetadata(ctx, runtime.ID, callbackToken)
 		if err != nil {
@@ -335,22 +326,14 @@ func (s *Server) hydrateWorkspaceRuntimeForRecovery(
 		} else if metadata != nil {
 			if strings.TrimSpace(runtime.Repository) == "" && strings.TrimSpace(metadata.Repository) != "" {
 				runtime.Repository = strings.TrimSpace(metadata.Repository)
-				updated = true
 			}
 			if strings.TrimSpace(runtime.Branch) == "" && strings.TrimSpace(metadata.Branch) != "" {
 				runtime.Branch = strings.TrimSpace(metadata.Branch)
-				updated = true
 			}
 		}
 	}
 
-	if s.adoptLegacyWorkspaceLayout(runtime) {
-		updated = true
-	}
-
-	if updated {
-		s.rebuildWorkspacePTYManager(runtime)
-	}
+	s.adoptLegacyWorkspaceLayout(runtime)
 }
 
 func (s *Server) fetchWorkspaceRuntimeMetadata(

@@ -5,7 +5,6 @@
  * the browser (token). VM-agent callbacks use callback JWT auth; the token
  * issuance route uses user session auth through the nodes route middleware.
  */
-import { isUserOwnedNodeClass } from '@simple-agent-manager/shared';
 import { and, eq, isNull, ne, notInArray } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/d1';
 import { Hono } from 'hono';
@@ -35,31 +34,18 @@ import {
   nodeStatusTerminatesCallbacks,
   verifyNodeCallbackAuth,
 } from '../services/node-callback-auth';
+import { dockerModeReportUpdate } from '../services/node-docker-mode';
 import { recordNodeHealthEvent } from '../services/node-health';
-import { issueNodeOriginCertificate } from '../services/origin-ca-certificates';
 import * as projectDataService from '../services/project-data';
 import { wakeVmAdmissionWaiters } from '../services/vm-admission-control';
 import { resolveWorkspaceGitSourceByProjectId } from '../services/workspace-git-source';
+import { rejectTerminalNodeCallback } from './node-callback-terminal';
 import { nodeDiagnosticIncidentRoutes } from './node-diagnostic-incidents';
 import { applyDeploymentHeartbeat } from './node-heartbeat-deployment';
 import { applyHeartbeatIp } from './node-heartbeat-ip';
+import { nodeOriginCaCertificateRoutes } from './node-origin-ca-certificate';
 
 const nodeLifecycleRoutes = new Hono<{ Bindings: Env }>();
-
-function rejectTerminalNodeCallback(
-  nodeId: string,
-  status: string | null | undefined,
-  callback: string
-): never {
-  const observedStatus = status ?? 'missing';
-  log.info('node_callback.terminal_resource', {
-    nodeId,
-    status: observedStatus,
-    callback,
-    action: 'terminal_gone',
-  });
-  throw errors.gone(`Node is ${observedStatus}; callback resource is gone`);
-}
 
 /**
  * POST /:id/token — Issue a node-scoped management token for direct VM Agent access.
@@ -92,7 +78,13 @@ nodeLifecycleRoutes.post('/:id/ready', async (c) => {
   await verifyNodeCallbackAuth(c, nodeId);
   const db = drizzle(c.env.DATABASE, { schema });
   const nodeRows = await db
-    .select({ status: schema.nodes.status, runtime: schema.nodes.runtime })
+    .select({
+      status: schema.nodes.status,
+      runtime: schema.nodes.runtime,
+      dockerMode: schema.nodes.dockerMode,
+      dockerModeApplied: schema.nodes.dockerModeApplied,
+      dockerModeProblem: schema.nodes.dockerModeProblem,
+    })
     .from(schema.nodes)
     .where(eq(schema.nodes.id, nodeId))
     .limit(1);
@@ -134,6 +126,7 @@ nodeLifecycleRoutes.post('/:id/ready', async (c) => {
       lastHeartbeatAt: now,
       agentReadyAt: now,
       agentVersion,
+      ...dockerModeReportUpdate(nodeId, node, readyPayload ?? {}),
       updatedAt: now,
       cleanupBlockedSince: null,
       cleanupBlockedReason: null,
@@ -166,6 +159,7 @@ nodeLifecycleRoutes.post('/:id/ready', async (c) => {
           repository: schema.workspaces.repository,
           branch: schema.workspaces.branch,
           projectId: schema.workspaces.projectId,
+          workspaceProfile: schema.workspaces.workspaceProfile,
         })
         .from(schema.workspaces)
         .where(
@@ -197,6 +191,11 @@ nodeLifecycleRoutes.post('/:id/ready', async (c) => {
             branch: workspace.branch,
             ...gitSource,
             callbackToken,
+            // Same profile signal the TaskRunner dispatch sends
+            // (workspace-dispatch-step.ts). Omitting it would make the agent run a
+            // full devcontainer build, and take the build slot, for a workspace the
+            // control plane counts as lightweight (startupQueueWorkspaceSql).
+            lightweight: workspace.workspaceProfile === 'lightweight',
           });
           await innerDb
             .update(schema.workspaces)
@@ -240,73 +239,6 @@ nodeLifecycleRoutes.post('/:id/ready', async (c) => {
   return c.json({ status: 'running', readyAt: now });
 });
 
-/**
- * POST /:id/origin-ca-certificate — Sign a node-generated CSR with Cloudflare Origin CA.
- *
- * Cloud-init generates the private key locally and sends only the CSR here.
- * The returned certificate is paired with that node-local private key, so the
- * platform-wide Origin CA private key is never embedded in static user-data.
- */
-nodeLifecycleRoutes.post('/:id/origin-ca-certificate', async (c) => {
-  const nodeId = c.req.param('id');
-  await verifyNodeCallbackAuth(c, nodeId);
-
-  // Server-side ownership gate: NEVER hand a platform-wide `*.{BASE_DOMAIN}` wildcard Origin CA
-  // cert to a user-owned (BYO) machine — a BYO owner holds a valid callback token for their own
-  // node and could otherwise `curl` this endpoint to extract the platform wildcard cert+key.
-  // Tunnel-transport nodes never need Origin CA at all (cloudflared terminates TLS at the edge).
-  // This gate is independent of what the agent chooses to send. See security-critique #2, rule 28.
-  const gateDb = drizzle(c.env.DATABASE, { schema });
-  const nodeRow = await gateDb
-    .select({
-      nodeClass: schema.nodes.nodeClass,
-      status: schema.nodes.status,
-      transport: schema.nodes.transport,
-    })
-    .from(schema.nodes)
-    .where(eq(schema.nodes.id, nodeId))
-    .get();
-  if (!nodeRow || nodeStatusTerminatesCallbacks(nodeRow.status)) {
-    rejectTerminalNodeCallback(nodeId, nodeRow?.status, 'origin_ca_certificate');
-  }
-  if (
-    isUserOwnedNodeClass(nodeRow.nodeClass) ||
-    nodeRow.transport === 'cloudflare-tunnel' ||
-    nodeRow.transport === 'reverse-tunnel'
-  ) {
-    log.error('node_origin_ca_certificate.denied_user_owned', {
-      nodeId,
-      nodeClass: nodeRow.nodeClass,
-      transport: nodeRow.transport,
-      action: 'rejected',
-    });
-    throw errors.forbidden('Origin CA issuance is not available for user-owned nodes');
-  }
-
-  const csr = await c.req.text();
-  try {
-    const result = await issueNodeOriginCertificate(c.env, csr);
-    log.info('node_origin_ca_certificate.issued', {
-      nodeId,
-      certificateId: result.certificateId,
-      expiresOn: result.expiresOn,
-      hostnames: result.hostnames,
-      requestedValidity: result.requestedValidity,
-    });
-    return c.text(result.certificate, 200, {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Cache-Control': 'no-store',
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Origin CA certificate issuance failed';
-    log.error('node_origin_ca_certificate.failed', { nodeId, error: message });
-    if (message.includes('CSR')) {
-      throw errors.badRequest('Invalid Origin CA CSR');
-    }
-    throw errors.internal('Origin CA certificate issuance failed');
-  }
-});
-
 nodeLifecycleRoutes.post('/:id/heartbeat', jsonValidator(NodeHeartbeatSchema), async (c) => {
   const nodeId = c.req.param('id');
   const auth = await verifyNodeCallbackAuth(c, nodeId);
@@ -337,6 +269,7 @@ nodeLifecycleRoutes.post('/:id/heartbeat', jsonValidator(NodeHeartbeatSchema), a
   if (body.agentVersion) {
     updatePayload.agentVersion = body.agentVersion;
   }
+  Object.assign(updatePayload, dockerModeReportUpdate(nodeId, node, body));
 
   if (body.metrics || body.deployment || typeof body.creatingWorkspaces === 'number') {
     updatePayload.lastMetrics = JSON.stringify({
@@ -470,6 +403,7 @@ nodeLifecycleRoutes.post('/:id/heartbeat', jsonValidator(NodeHeartbeatSchema), a
   return c.json(response);
 });
 
+nodeLifecycleRoutes.route('/', nodeOriginCaCertificateRoutes);
 nodeLifecycleRoutes.route('/', nodeDiagnosticIncidentRoutes);
 
 export { nodeLifecycleRoutes };

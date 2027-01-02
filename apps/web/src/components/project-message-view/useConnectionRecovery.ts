@@ -10,7 +10,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { ChatConnectionState } from '../../hooks/useChatWebSocket';
 import type { ChatSessionResponse } from '../../lib/api';
-import { resumeChatSessionAgent, sendFollowUpPrompt } from '../../lib/api';
+import { resumeChatSessionAgent, sendFollowUpPrompt, type SentFollowUpPrompt } from '../../lib/api';
+import { useRequestsHeld } from '../../lib/request-gate';
 import {
   DEFAULT_DELIVERY_ERROR_MESSAGE,
   getResumeFailureMessage,
@@ -22,8 +23,11 @@ import { AUTO_RESUME_DELAY_MS, DEFAULT_IDLE_TIMEOUT_MS, RECONNECT_BANNER_DELAY_M
 
 /** Outcome callbacks for a follow-up dispatched through the resume path. */
 export interface ResumeSendHandlers {
-  /** Fired once the follow-up was resumed AND delivered successfully. */
-  onDelivered?: () => void;
+  /**
+   * Fired once the follow-up was resumed AND delivered successfully, with the server's reply
+   * (its `messageId` is the stored transcript row, which replaces the optimistic one).
+   */
+  onDelivered?: (sent: SentFollowUpPrompt) => void;
   /** Fired when the resume or the delivery failed (including terminal stop). */
   onFailed?: () => void;
 }
@@ -226,10 +230,10 @@ export function useConnectionRecovery(
           pendingFollowUpRef.current = null;
           if (!pending) return;
           try {
-            await sendFollowUpPrompt(projectId, sessionId, pending.text);
+            const sent = await sendFollowUpPrompt(projectId, sessionId, pending.text);
             if (attempt !== resumeAttemptRef.current) return;
             setResumeError(null);
-            pending.handlers?.onDelivered?.();
+            pending.handlers?.onDelivered?.(sent);
           } catch (err) {
             if (attempt !== resumeAttemptRef.current) return;
             applyDeliveryError(err);
@@ -267,9 +271,11 @@ export function useConnectionRecovery(
     beginResumeRef.current = beginResume;
   }, [beginResume]);
 
-  // Auto-resume for idle sessions (one attempt only)
+  // Auto-resume for idle sessions (one attempt only, so not spent while it could not be sent)
+  const requestsHeld = useRequestsHeld();
   useEffect(() => {
     if (
+      requestsHeld ||
       sessionState !== 'idle' ||
       !canDriveSession ||
       isResuming ||
@@ -287,7 +293,15 @@ export function useConnectionRecovery(
 
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- beginResume is intentionally read via beginResumeRef (see comment above), not listed here
-  }, [sessionState, canDriveSession, isResuming, isProvisioning, workspaceId, agentSessionId]);
+  }, [
+    requestsHeld,
+    sessionState,
+    canDriveSession,
+    isResuming,
+    isProvisioning,
+    workspaceId,
+    agentSessionId,
+  ]);
 
   // Debounced connection banner
   useEffect(() => {

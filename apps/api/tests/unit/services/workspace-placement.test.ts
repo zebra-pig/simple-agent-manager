@@ -12,7 +12,10 @@ import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import * as schema from '../../../src/db/schema';
-import type { TaskRunnerContext, TaskRunnerState } from '../../../src/durable-objects/task-runner/types';
+import type {
+  TaskRunnerContext,
+  TaskRunnerState,
+} from '../../../src/durable-objects/task-runner/types';
 import { tryClaimWarmNode } from '../../../src/durable-objects/task-runner/warm-node-claim';
 import type { Env } from '../../../src/env';
 import { nodeLifecycleRoutes } from '../../../src/routes/node-lifecycle';
@@ -369,8 +372,14 @@ describe('reserveWorkspacePlacement', () => {
         operation === 'attach' ? attachPrecreatedWorkspacePlacement : reserveWorkspacePlacement;
       await expect(claim(database, input, policy)).resolves.toBe(true);
       expect(
-        sqlite?.prepare('SELECT node_id, status FROM workspaces WHERE id = ?').get(input.id)
-      ).toEqual({ node_id: 'node-1', status: 'creating' });
+        sqlite
+          ?.prepare('SELECT node_id, status, callback_generation FROM workspaces WHERE id = ?')
+          .get(input.id)
+      ).toEqual({
+        node_id: 'node-1',
+        status: 'creating',
+        callback_generation: expect.stringMatching(/^[a-f0-9]{32}$/),
+      });
 
       // Occupancy is re-read at the final claim, even on the same heartbeat.
       await expect(
@@ -553,6 +562,63 @@ describe('reserveWorkspacePlacement', () => {
     expect(countWorkspace()).toBe(0);
   });
 
+  // The final atomic write repeats the Docker-mode refusal (rule 69): a reported problem or a
+  // report that differs from the recorded mode refuses. "Not reported yet" is admitted here and
+  // refused at dispatch (`nodeDockerModeDispatchRefusal`), because a workspace may be attached
+  // before the machine's first report.
+  it.each([
+    [
+      'a reported problem',
+      {
+        docker_mode: 'rootless',
+        docker_mode_applied: 'rootless',
+        docker_mode_problem: 'block missing',
+      },
+      false,
+    ],
+    [
+      'a rootless node running the root daemon',
+      { docker_mode: 'rootless', docker_mode_applied: 'root', docker_mode_problem: null },
+      false,
+    ],
+    [
+      'a root node running the rootless daemon',
+      { docker_mode: null, docker_mode_applied: 'rootless', docker_mode_problem: null },
+      false,
+    ],
+    [
+      'a rootless node that has not reported yet',
+      { docker_mode: 'rootless', docker_mode_applied: null, docker_mode_problem: null },
+      true,
+    ],
+    [
+      'a rootless node that reported rootless',
+      { docker_mode: 'rootless', docker_mode_applied: 'rootless', docker_mode_problem: null },
+      true,
+    ],
+    [
+      'a root node from before the report',
+      { docker_mode: null, docker_mode_applied: null, docker_mode_problem: null },
+      true,
+    ],
+    [
+      'a root node that reported root',
+      { docker_mode: null, docker_mode_applied: 'root', docker_mode_problem: null },
+      true,
+    ],
+  ])(
+    'final admission applies the Docker-mode refusal on %s',
+    async (_name, dockerColumns, admitted) => {
+      const database = createDb();
+      seedNode(dockerColumns);
+
+      await expect(
+        reserveWorkspacePlacement(database, reserveInput(capacitySnapshot()), admissionPolicy())
+      ).resolves.toBe(admitted);
+      expect(countWorkspace()).toBe(admitted ? 1 : 0);
+    }
+  );
+
   it('uses observed hardware for final capacity instead of planned provider estimates', async () => {
     const database = createDb();
     const snapshot = capacitySnapshot();
@@ -720,6 +786,24 @@ describe('reserveWorkspacePlacement', () => {
       )
     ).resolves.toBe(true);
   });
+
+  it.each([
+    ['linux', true],
+    ['any', true],
+    ['windows', false],
+    [null, false],
+  ] as const)(
+    'checks the OS of an active reservation (%s) before sharing capacity',
+    async (requiredOs, admitted) => {
+      const database = createDb();
+      const snapshot = capacitySnapshot();
+      seedNode();
+      seedActiveWorkspace('workspace-existing', JSON.stringify({ ...reservationV3(), requiredOs }));
+      await expect(
+        reserveWorkspacePlacement(database, reserveInput(snapshot), admissionPolicy())
+      ).resolves.toBe(admitted);
+    }
+  );
 
   it('vetoes disk pressure and malformed occupied reservations', async () => {
     const database = createDb();
@@ -923,7 +1007,9 @@ describe('reserveWorkspacePlacement', () => {
         type: 'callback',
         callbackGeneration: 'generation-1',
       });
-      const refreshToken = vi.spyOn(jwtService, 'shouldRefreshCallbackToken').mockReturnValue(false);
+      const refreshToken = vi
+        .spyOn(jwtService, 'shouldRefreshCallbackToken')
+        .mockReturnValue(false);
       const updateHeartbeats = vi
         .spyOn(projectDataService, 'updateNodeHeartbeats')
         .mockResolvedValue(0);
@@ -969,7 +1055,10 @@ describe('reserveWorkspacePlacement', () => {
         await expect(
           reserveWorkspacePlacement(
             database,
-            { ...reserveInput(capacitySnapshot()), resolvedReservation: reservation({ memoryMb: 2048 }) },
+            {
+              ...reserveInput(capacitySnapshot()),
+              resolvedReservation: reservation({ memoryMb: 2048 }),
+            },
             admissionPolicy()
           )
         ).resolves.toBe(reported);
@@ -1139,44 +1228,22 @@ describe('reserveWorkspacePlacement', () => {
     ).resolves.toBe(false);
   });
 
-  it('admits a user-owned direct node only through verified observed capacity and project access', async () => {
+  it('refuses a user-owned node that is in no pool', async () => {
+    // Every registered machine is in one pool; machine-pool-placement.test.ts has the admitted cases.
     const database = createDb();
     seedUserOwnedNode();
-
     await expect(
       reserveWorkspacePlacement(
         database,
         {
           ...reserveInput(capacitySnapshot()),
-          capacityPlacementSnapshot: null,
-          authorityNodeClass: 'user-owned',
-        },
-        admissionPolicy()
-      )
-    ).resolves.toBe(true);
-
-    sqlite?.prepare(`DELETE FROM workspaces WHERE id = 'workspace-1'`).run();
-    sqlite
-      ?.prepare(
-        `UPDATE nodes
-         SET observed_hardware_source = NULL
-         WHERE id = 'node-1'`
-      )
-      .run();
-
-    await expect(
-      reserveWorkspacePlacement(
-        database,
-        {
-          ...reserveInput(capacitySnapshot()),
-          id: 'workspace-byo-unverified',
           capacityPlacementSnapshot: null,
           authorityNodeClass: 'user-owned',
         },
         admissionPolicy()
       )
     ).resolves.toBe(false);
-    expect(countWorkspace('workspace-byo-unverified')).toBe(0);
+    expect(countWorkspace('workspace-1')).toBe(0);
   });
 });
 
@@ -1332,16 +1399,21 @@ describe('startup backlog fairness guard in the atomic reservation', () => {
     creatingWorkspaces: 1,
   });
 
-  function seedStartingWorkspace(id: string, nodeId = 'node-1', status = 'creating'): void {
+  function seedStartingWorkspace(
+    id: string,
+    nodeId = 'node-1',
+    status = 'creating',
+    workspaceProfile: 'full' | 'lightweight' | null = 'full'
+  ): void {
     sqlite
       ?.prepare(
         `INSERT INTO workspaces
          (id, node_id, user_id, project_id, name, repository, branch, status, vm_size, vm_location,
-          resolved_reservation_json, created_at, updated_at)
-         VALUES (?, ?, 'user-1', 'project-1', ?, 'acme/repo', 'main', ?, 'large', 'fsn1', ?,
+          workspace_profile, resolved_reservation_json, created_at, updated_at)
+         VALUES (?, ?, 'user-1', 'project-1', ?, 'acme/repo', 'main', ?, 'large', 'fsn1', ?, ?,
           '2026-11-08T22:00:00.000Z', '2026-11-08T22:00:00.000Z')`
       )
-      .run(id, nodeId, id, status, JSON.stringify(reservation()));
+      .run(id, nodeId, id, status, workspaceProfile, JSON.stringify(reservation()));
   }
 
   function seedTwoNodes(): void {
@@ -1399,6 +1471,46 @@ describe('startup backlog fairness guard in the atomic reservation', () => {
         admissionPolicy()
       )
     ).resolves.toBe(true);
+  });
+
+  // The VM agent lets lightweight setups skip its build slot, so they are not in the queue a
+  // new build would join. Full and legacy (NULL profile) starts still are.
+  it('counts only full-build starts as the queue, in both the loader and the reservation', async () => {
+    const database = createDb();
+    seedNode();
+    seedStartingWorkspace('light-1', 'node-1', 'creating', 'lightweight');
+    seedStartingWorkspace('light-2', 'node-1', 'creating', 'lightweight');
+    const input = reserveInput(capacitySnapshot());
+
+    const lightOnly = (await loadActiveWorkspaceReservationUsage(database, ['node-1'])).get(
+      'node-1'
+    );
+    expect(lightOnly?.activeCount).toBe(2); // liveness: both rows were read and still reserve
+    expect(lightOnly?.startupBacklog).toBe(0);
+    await expect(
+      reserveWorkspacePlacement(
+        database,
+        { ...input, id: 'ranked-with-light-starts', maxStartupBacklog: 0 },
+        admissionPolicy()
+      )
+    ).resolves.toBe(true);
+
+    // Controls: a full build and a legacy row with no profile are both queued starts.
+    seedStartingWorkspace('full-start', 'node-1', 'creating', 'full');
+    seedStartingWorkspace('legacy-start', 'node-1', 'creating', null);
+    const withBuilds = (await loadActiveWorkspaceReservationUsage(database, ['node-1'])).get(
+      'node-1'
+    );
+    // The full-profile reservation admitted above is itself a queued start: 3, not 2.
+    expect(withBuilds?.startupBacklog).toBe(3);
+    await expect(
+      reserveWorkspacePlacement(
+        database,
+        { ...input, id: 'ranked-before-builds', maxStartupBacklog: 2 },
+        admissionPolicy()
+      )
+    ).resolves.toBe(false);
+    expect(countWorkspace('ranked-before-builds')).toBe(0);
   });
 
   it('never lets a missing guard bypass a capacity check', async () => {
@@ -2013,53 +2125,85 @@ describe('auto-provisioned node owner hold', () => {
     });
   }
 
-  it.each(['owner', 'contender'])('revalidates warm discovery at the claim boundary (%s)', async (requester) => {
-    const database = createDb();
-    seedNode({ capacity_pool_id: null, capacity_pool_scope: null, capacity_pool_revision: null,
-      capacity_source_id: null, capacity_pool_candidate_id: null, capacity_pool_project_id: null,
-      warm_since: new Date().toISOString() });
-    sqlite?.exec('DELETE FROM capacity_pools');
-    sqlite?.prepare('INSERT INTO tasks(id, user_id, project_id, status) VALUES (?, ?, ?, ?)')
-      .run(requester, 'user-1', 'project-1', 'queued');
-    let authorityReads = 0;
-    const prepare = database.prepare.bind(database);
-    vi.spyOn(database, 'prepare').mockImplementation((query) => {
-      const statement = prepare(query);
-      if (!query.includes('SELECT n.id FROM nodes n')) return statement;
-      const bind = statement.bind.bind(statement);
-      statement.bind = (...values) => {
-        const bound = bind(...values);
-        const all = bound.all.bind(bound);
-        Object.defineProperty(bound, 'all', { value: async () => {
-          const result = await all();
-          if (++authorityReads === 1) {
-            if (requester === 'owner') sqlite?.exec("DELETE FROM tasks WHERE id = 'owner'");
-            seedOwner(); // Owner claim arrives AFTER discovery, BEFORE the final warm claim.
-          }
-          return result;
-        }});
-        return bound;
-      };
-      return statement;
-    });
-    const tryClaim = vi.fn(async () => {
-      await database.prepare('UPDATE tasks SET claimed_warm_node_id = ? WHERE id = ?').bind('node-1', requester).run();
-      return { claimed: true };
-    });
-    const state = { taskId: requester, userId: 'user-1', projectId: 'project-1', stepResults: {},
-      config: { vmSize: 'large', vmLocation: 'fsn1', resolvedReservation: reservation(), projectScaling: {} }
-    } as unknown as TaskRunnerState;
-    const rc = { env: { DATABASE: database, NODE_LIFECYCLE: { idFromName: (id: string) => id, get: () => ({ tryClaim }) } },
-      ctx: { storage: { put: async () => undefined } }, assertRecoveryAuthority: async () => undefined
-    } as unknown as TaskRunnerContext;
-    const result = await tryClaimWarmNode(state, rc);
-    expect(authorityReads).toBe(2);
-    expect(tryClaim).toHaveBeenCalledTimes(requester === 'owner' ? 1 : 0);
-    if (requester === 'owner') expect(result?.nodeId).toBe('node-1');
-    else expect(result).toBeNull();
-    expect(sqlite?.prepare('SELECT claimed_warm_node_id AS nodeId FROM tasks WHERE id = ?').get(requester))
-      .toEqual({ nodeId: requester === 'owner' ? 'node-1' : null });
-  });
+  it.each(['owner', 'contender'])(
+    'revalidates warm discovery at the claim boundary (%s)',
+    async (requester) => {
+      const database = createDb();
+      seedNode({
+        capacity_pool_id: null,
+        capacity_pool_scope: null,
+        capacity_pool_revision: null,
+        capacity_source_id: null,
+        capacity_pool_candidate_id: null,
+        capacity_pool_project_id: null,
+        warm_since: new Date().toISOString(),
+      });
+      sqlite?.exec('DELETE FROM capacity_pools');
+      sqlite
+        ?.prepare('INSERT INTO tasks(id, user_id, project_id, status) VALUES (?, ?, ?, ?)')
+        .run(requester, 'user-1', 'project-1', 'queued');
+      let authorityReads = 0;
+      const prepare = database.prepare.bind(database);
+      vi.spyOn(database, 'prepare').mockImplementation((query) => {
+        const statement = prepare(query);
+        if (!query.includes('SELECT n.id FROM nodes n')) return statement;
+        const bind = statement.bind.bind(statement);
+        statement.bind = (...values) => {
+          const bound = bind(...values);
+          const all = bound.all.bind(bound);
+          Object.defineProperty(bound, 'all', {
+            value: async () => {
+              const result = await all();
+              if (++authorityReads === 1) {
+                if (requester === 'owner') sqlite?.exec("DELETE FROM tasks WHERE id = 'owner'");
+                seedOwner(); // Owner claim arrives AFTER discovery, BEFORE the final warm claim.
+              }
+              return result;
+            },
+          });
+          return bound;
+        };
+        return statement;
+      });
+      const tryClaim = vi.fn(async () => {
+        await database
+          .prepare('UPDATE tasks SET claimed_warm_node_id = ? WHERE id = ?')
+          .bind('node-1', requester)
+          .run();
+        return { claimed: true };
+      });
+      const state = {
+        taskId: requester,
+        userId: 'user-1',
+        projectId: 'project-1',
+        stepResults: {},
+        config: {
+          vmSize: 'large',
+          vmLocation: 'fsn1',
+          resolvedReservation: reservation(),
+          projectScaling: {},
+        },
+      } as unknown as TaskRunnerState;
+      const rc = {
+        env: {
+          DATABASE: database,
+          NODE_LIFECYCLE: { idFromName: (id: string) => id, get: () => ({ tryClaim }) },
+        },
+        ctx: { storage: { put: async () => undefined } },
+        assertRecoveryAuthority: async () => undefined,
+      } as unknown as TaskRunnerContext;
+      const result = await tryClaimWarmNode(state, rc);
+      expect(authorityReads).toBe(2);
+      expect(tryClaim).toHaveBeenCalledTimes(requester === 'owner' ? 1 : 0);
+      if (requester === 'owner') expect(result?.nodeId).toBe('node-1');
+      else expect(result).toBeNull();
+      expect(
+        sqlite
+          ?.prepare('SELECT claimed_warm_node_id AS nodeId FROM tasks WHERE id = ?')
+          .get(requester)
+      ).toEqual({ nodeId: requester === 'owner' ? 'node-1' : null });
+    }
+  );
 
   it.each(['queued', 'delegated', 'in_progress'])(
     'holds an unplaced %s owner node in selection and atomic admission',
@@ -2136,11 +2280,7 @@ describe('auto-provisioned node owner hold', () => {
       seedOwner();
       const admit = () =>
         path === 'insert'
-          ? reserveWorkspacePlacement(
-              database,
-              reserveInput(capacitySnapshot()),
-              admissionPolicy()
-            )
+          ? reserveWorkspacePlacement(database, reserveInput(capacitySnapshot()), admissionPolicy())
           : path === 'attach'
             ? attachPrecreatedWorkspacePlacement(
                 database,

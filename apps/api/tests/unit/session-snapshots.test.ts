@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import * as schema from '../../src/db/schema';
 import type { Env } from '../../src/env';
+import { sessionSnapshotWakeCommitStatement } from '../../src/services/session-snapshot-wake-commit';
 import {
   buildSessionSnapshotR2Key,
   claimSessionSnapshotRecovery,
@@ -11,12 +12,9 @@ import {
   completeSessionSnapshotRecovery,
   DEFAULT_SESSION_SLEEP_AFTER_MS,
   DEFAULT_SESSION_SLEEP_MAX_ATTEMPTS,
-  DEFAULT_SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES,
   DEFAULT_SESSION_SNAPSHOT_JSON_BODY_MAX_BYTES,
   DEFAULT_SESSION_SNAPSHOT_R2_PREFIX,
-  DEFAULT_SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES,
   DEFAULT_SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS,
-  DEFAULT_SESSION_SNAPSHOT_TTL_DAYS,
   failSessionSnapshotRecovery,
   getSessionSnapshotConfig,
   isSessionSnapshotSleepReleasable,
@@ -38,35 +36,25 @@ describe('session snapshot config', () => {
   it('uses constitution-compliant defaults when env vars are absent', () => {
     const config = getSessionSnapshotConfig(env());
 
+    // Save size and retention are admin settings: session-snapshot-limits.test.ts.
     expect(config).toEqual({
-      ttlDays: DEFAULT_SESSION_SNAPSHOT_TTL_DAYS,
-      totalBudgetBytes: DEFAULT_SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES,
-      entryThresholdBytes: DEFAULT_SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES,
       transferIdleTimeoutMs: DEFAULT_SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS,
       jsonBodyMaxBytes: DEFAULT_SESSION_SNAPSHOT_JSON_BODY_MAX_BYTES,
       r2Prefix: DEFAULT_SESSION_SNAPSHOT_R2_PREFIX,
     });
     expect(DEFAULT_SESSION_SLEEP_AFTER_MS).toBe(15 * 60 * 1000);
     expect(DEFAULT_SESSION_SLEEP_MAX_ATTEMPTS).toBe(9);
-    expect(DEFAULT_SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES).toBe(256 * 1024 * 1024);
-    expect(DEFAULT_SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES).toBe(256 * 1024 * 1024);
   });
 
   it('uses positive env overrides and sanitizes the R2 prefix', () => {
     const config = getSessionSnapshotConfig(
       env({
-        SESSION_SNAPSHOT_TTL_DAYS: '3',
-        SESSION_SNAPSHOT_TOTAL_BUDGET_BYTES: '1234',
-        SESSION_SNAPSHOT_ENTRY_THRESHOLD_BYTES: '567',
         SESSION_SNAPSHOT_TRANSFER_IDLE_TIMEOUT_MS: '890',
         SESSION_SNAPSHOT_JSON_BODY_MAX_BYTES: '1024',
         SESSION_SNAPSHOT_R2_PREFIX: '/tenant snapshots/private/',
       })
     );
 
-    expect(config.ttlDays).toBe(3);
-    expect(config.totalBudgetBytes).toBe(1234);
-    expect(config.entryThresholdBytes).toBe(567);
     expect(config.transferIdleTimeoutMs).toBe(890);
     expect(config.jsonBodyMaxBytes).toBe(1024);
     expect(config.r2Prefix).toBe('tenant-snapshots/private');
@@ -950,7 +938,7 @@ describe('session snapshot recovery lifecycle', () => {
     }
   });
 
-  it('clears the sleeping claim when snapshot recovery completes', async () => {
+  it('retains the sleeping claim when only the snapshot files were restored', async () => {
     const sqlite = new Database(':memory:');
     try {
       createSchemaTables(sqlite, [
@@ -997,9 +985,9 @@ describe('session snapshot recovery lifecycle', () => {
         recovery_task_id: 'wake-task-1',
         recovery_workspace_id: 'workspace-new',
         recovery_error: null,
-        sleep_status: null,
+        sleep_status: 'sleeping',
         sleep_error: null,
-        sleeping_at: null,
+        sleeping_at: '2026-08-15T00:00:00.000Z',
         restored_at: expect.any(String),
       });
     } finally {
@@ -1139,6 +1127,7 @@ describe('session snapshot recovery lifecycle', () => {
     try {
       createSchemaTables(sqlite, [
         schema.sessionSnapshots,
+        schema.tasks,
         schema.agentSessions,
         schema.projectDataSessionLocations,
 
@@ -1185,6 +1174,31 @@ describe('session snapshot recovery lifecycle', () => {
           `wake-${cycle}`,
           `workspace-new-${cycle}`
         );
+
+        expect(sqlite.prepare('SELECT recovery_attempts FROM session_snapshots').get()).toEqual({
+          recovery_attempts: 1,
+        });
+        const startedAt = new Date().toISOString();
+        sqlite
+          .prepare(
+            `INSERT INTO tasks (id, project_id, user_id, chat_session_id, workspace_id, status)
+          VALUES (?, 'project-1', 'user-1', 'chat-cycle', ?, 'delegated')`
+          )
+          .run(`wake-${cycle}`, `workspace-new-${cycle}`);
+        const snapshot = await db.select().from(schema.sessionSnapshots).get();
+        await testEnv.DATABASE.batch([
+          testEnv.DATABASE.prepare(
+            "UPDATE tasks SET status = 'in_progress', started_at = ? WHERE id = ? AND status = 'delegated'"
+          ).bind(startedAt, `wake-${cycle}`),
+          sessionSnapshotWakeCommitStatement(testEnv.DATABASE, {
+            taskId: `wake-${cycle}`,
+            projectId: 'project-1',
+            chatSessionId: 'chat-cycle',
+            workspaceId: `workspace-new-${cycle}`,
+            recoveryAttemptId: snapshot?.recoveryAttemptId ?? null,
+            startedAt,
+          }),
+        ]);
 
         const afterComplete = sqlite
           .prepare(

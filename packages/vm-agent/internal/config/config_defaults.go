@@ -28,12 +28,30 @@ const DefaultDevcontainerImage = "mcr.microsoft.com/devcontainers/typescript-nod
 
 // DefaultDevcontainerConfigPath is where the VM agent writes the default devcontainer.json
 // when a repo has no devcontainer config. Override via DEFAULT_DEVCONTAINER_CONFIG_PATH env var.
+// Bootstrap suffixes it with the workspace ID (default-devcontainer-<id>.json) so
+// concurrent setups on one node never read each other's config.
 const DefaultDevcontainerConfigPath = "/etc/sam/default-devcontainer.json"
 
 const (
 	// DefaultCodexRuntimeInstallTimeout bounds an opted-in runtime download/install.
 	DefaultCodexRuntimeInstallTimeout   = 5 * time.Minute
 	DefaultCodexRuntimeInstallKillGrace = 5 * time.Second
+
+	// A rented VM keeps installed coding agents here for its next containers (acp.AgentCopies).
+	// Override via AGENT_COPY_DIR, AGENT_COPY_PREPARE_TIMEOUT, AGENT_COPY_INSTALL_TIMEOUT
+	// and AGENT_COPY_MIN_FREE_BYTES.
+	DefaultAgentCopyDir            = "/var/lib/vm-agent/agent-copies"
+	DefaultAgentCopyPrepareTimeout = 10 * time.Minute
+	// DefaultAgentCopyInstallTimeout bounds one copy into a container, after which the network
+	// install runs. It is for a stuck copy: a slow one on a busy VM still beats the network install.
+	DefaultAgentCopyInstallTimeout = 2 * time.Minute
+	// DefaultAgentCopyMinFreeBytes is the free disk space needed before preparing a copy. One needs
+	// about 1.7 GB at its peak and 0.7 GB afterwards.
+	DefaultAgentCopyMinFreeBytes int64 = 5 << 30
+
+	// DefaultGitHubCLIInstallTimeout bounds one background GitHub CLI install. Override via
+	// GH_CLI_INSTALL_TIMEOUT.
+	DefaultGitHubCLIInstallTimeout = 5 * time.Minute
 
 	// DefaultACPRecoveryWatchdogTimeout bounds crash recovery after an ACP
 	// disconnect. Override via DEFAULT_RECOVERY_WATCHDOG_TIMEOUT.
@@ -101,19 +119,26 @@ const (
 	MaxGitTokenAttempts                      = 10
 	DefaultGitTokenRetryDelay                = 500 * time.Millisecond
 
-	// DefaultStandaloneCloneFilter is the git partial-clone filter used by
-	// standalone (container) workspace preparation. Blobless clones skip all
-	// history blobs that are not in the checked-out tree, keeping clone time
-	// proportional to the working tree instead of the full pack — critical
-	// because standalone clones run synchronously inside the control plane's
-	// create-workspace request deadline. Override via STANDALONE_CLONE_FILTER;
-	// set to "off" (or "none"/"false") to force a full clone.
+	// DefaultStandaloneCloneFilter is the git partial-clone filter for workspace
+	// clones. Standalone (container) workspaces always use it; VM workspaces use
+	// it for the Git hosts where it is faster (gitrepo.CloneFilterSpeedsUp).
+	// Blobless clones
+	// skip all history blobs that are not in the checked-out tree, keeping clone
+	// time proportional to the working tree instead of the full pack. That is
+	// critical for standalone clones, which run synchronously inside the control
+	// plane's create-workspace request deadline. Override via
+	// STANDALONE_CLONE_FILTER; set to "off" (or "none"/"false") to force a full
+	// clone.
 	DefaultStandaloneCloneFilter = "blob:none"
 
 	// DefaultSessionSnapshotOperationTimeout is the VM-agent deadline for one
 	// asynchronous snapshot checkpoint. Override via
 	// SESSION_SNAPSHOT_OPERATION_TIMEOUT.
 	DefaultSessionSnapshotOperationTimeout = 15 * time.Minute
+	// Required HOME gets this extra window after its first consistency failure. The original
+	// operation deadline still wins. The interval avoids spinning on a partial JSONL record.
+	DefaultSessionSnapshotHomeRetryTimeout  = 2 * time.Minute
+	DefaultSessionSnapshotHomeRetryInterval = 250 * time.Millisecond
 
 	// DefaultSessionSnapshotProgressReportInterval throttles control-plane
 	// progress callbacks while a data-scaled snapshot operation is still making
@@ -181,7 +206,8 @@ const (
 
 	// DefaultWorkspaceBuildQueueDepth preserves the historical single devcontainer
 	// build slot per VM while allowing operators to tune the per-node queue depth.
-	// Override via WORKSPACE_BUILD_QUEUE_DEPTH.
+	// Only setups that build a devcontainer image take a slot; lightweight setups
+	// skip it (see provisionBuildsDevcontainer). Override via WORKSPACE_BUILD_QUEUE_DEPTH.
 	DefaultWorkspaceBuildQueueDepth = 1
 
 	// MaxWorkspaceBuildQueueDepth bounds the per-node devcontainer build semaphore
@@ -206,3 +232,6 @@ const (
 
 // DeployAppIngressTunnel is the DEPLOY_APP_INGRESS value for app ingress through the tunnel.
 const DeployAppIngressTunnel = "tunnel"
+
+// DefaultGitCredentialHelperPath is the standalone git credential helper in the container image.
+const DefaultGitCredentialHelperPath = "/usr/local/bin/git-credential-sam"

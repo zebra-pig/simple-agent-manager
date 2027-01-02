@@ -1,6 +1,6 @@
 import {
   DEFAULT_GCP_IDENTITY_TOKEN_EXPIRY_SECONDS,
-  DEFAULT_TERMINAL_TOKEN_EXPIRY_MS,
+  DEFAULT_WORKSPACE_CONNECTION_TOKEN_EXPIRY_MS,
 } from '@simple-agent-manager/shared';
 import { decodeJwt, decodeProtectedHeader, importPKCS8, SignJWT } from 'jose';
 
@@ -18,9 +18,9 @@ import {
   LOCAL_FORWARD_AUDIENCE,
   NODE_MANAGEMENT_AUDIENCE,
   PORT_ACCESS_AUDIENCE,
-  TERMINAL_AUDIENCE,
+  WORKSPACE_CONNECTION_AUDIENCE,
 } from './jwt-keys';
-import type { LocalForwardTokenPayload } from './jwt-verify';
+import type { LocalForwardTokenPayload, WorkspaceConnectionTokenPayload } from './jwt-verify';
 
 // Verification and the JWKS document live in jwt-verify.ts; re-exported so importers keep using
 // this module.
@@ -29,7 +29,7 @@ export type {
   CallbackTokenScope,
   LocalForwardTokenPayload,
   PortAccessTokenPayload,
-  TerminalTokenPayload,
+  WorkspaceConnectionTokenPayload,
 } from './jwt-verify';
 export {
   getJWKS,
@@ -37,7 +37,7 @@ export {
   verifyLocalForwardToken,
   verifyPortAccessToken,
   verifyPublishJobClaims,
-  verifyTerminalToken,
+  verifyWorkspaceConnectionToken,
 } from './jwt-verify';
 
 const IDENTITY_TOKEN_TYPE = 'identity';
@@ -55,12 +55,12 @@ function cappedExpiry(expiryMs: number, notAfter?: Date, now = Date.now()): Date
 }
 
 /**
- * Get terminal token expiry in milliseconds.
+ * Get workspace connection token expiry in milliseconds.
  * Default: 1 hour.
  */
-function getTerminalTokenExpiry(env: Env): number {
-  const envValue = env.TERMINAL_TOKEN_EXPIRY_MS;
-  return envValue ? parseInt(envValue, 10) : DEFAULT_TERMINAL_TOKEN_EXPIRY_MS;
+function getWorkspaceConnectionTokenExpiry(env: Env): number {
+  const envValue = env.WORKSPACE_CONNECTION_TOKEN_EXPIRY_MS;
+  return envValue ? parseInt(envValue, 10) : DEFAULT_WORKSPACE_CONNECTION_TOKEN_EXPIRY_MS;
 }
 
 /**
@@ -73,31 +73,32 @@ function getCallbackTokenExpiry(env: Env): number {
 }
 
 /**
- * Sign a terminal access token for a user and workspace.
+ * Sign a workspace connection token for a user and workspace.
  * Used by browser to authenticate WebSocket connections to VM Agent.
  */
-export async function signTerminalToken(
+export async function signWorkspaceConnectionToken(
   userId: string,
   workspaceId: string,
   env: Env,
   options: { sessionToken?: string | null; notAfter?: Date } = {}
 ): Promise<{ token: string; expiresAt: string }> {
   const privateKey = await importPKCS8(env.JWT_PRIVATE_KEY, 'RS256');
-  const expiresAt = cappedExpiry(getTerminalTokenExpiry(env), options.notAfter);
+  const expiresAt = cappedExpiry(getWorkspaceConnectionTokenExpiry(env), options.notAfter);
   const issuer = getIssuer(env);
 
   const token = await new SignJWT({
     workspace: workspaceId,
     ...(options.sessionToken ? { sessionToken: options.sessionToken } : {}),
-    // The VM agent turns this token into its own session cookie (SESSION_TTL, 24 h by default)
-    // and caps that session here (packages/vm-agent/internal/auth/session.go sessionExpiry), so a
-    // capped control-plane session's terminal access ends with it even off the Worker path.
+    // The VM agent turns this token into its own session cookie. The session ends at the
+    // earliest of SESSION_TTL, this token's exp, and sessionNotAfter
+    // (packages/vm-agent/internal/auth/session.go sessionExpiry), so a capped control-plane
+    // session's workspace connection access ends with it even off the Worker path.
     ...(options.notAfter ? { sessionNotAfter: Math.floor(options.notAfter.getTime() / 1000) } : {}),
   })
     .setProtectedHeader({ alg: 'RS256', kid: currentJwtKeyId(env) })
     .setIssuer(issuer)
     .setSubject(userId)
-    .setAudience(TERMINAL_AUDIENCE)
+    .setAudience(WORKSPACE_CONNECTION_AUDIENCE)
     .setExpirationTime(expiresAt)
     .setIssuedAt()
     .sign(privateKey);
@@ -106,6 +107,31 @@ export async function signTerminalToken(
     token,
     expiresAt: expiresAt.toISOString(),
   };
+}
+
+/**
+ * Re-sign a verified browser workspace connection token for the node that serves the workspace.
+ * The copy keeps the subject, workspace, expiry and `sessionNotAfter` cap, and leaves out the
+ * control-plane `sessionToken` claim: the Worker checks that claim (session liveness) before it
+ * forwards anything, the VM agent never reads it, and a node must not hold it. A copy without the
+ * claim is refused if presented back to the Worker (`assertWorkspaceConnectionTokenSessionLive`).
+ */
+export async function signWorkspaceConnectionTokenForNode(
+  payload: WorkspaceConnectionTokenPayload,
+  env: Env
+): Promise<string> {
+  const privateKey = await importPKCS8(env.JWT_PRIVATE_KEY, 'RS256');
+  return new SignJWT({
+    workspace: payload.workspace,
+    ...(payload.sessionNotAfter !== undefined ? { sessionNotAfter: payload.sessionNotAfter } : {}),
+  })
+    .setProtectedHeader({ alg: 'RS256', kid: currentJwtKeyId(env) })
+    .setIssuer(getIssuer(env))
+    .setSubject(payload.subject)
+    .setAudience(WORKSPACE_CONNECTION_AUDIENCE)
+    .setExpirationTime(payload.expiresAtSeconds)
+    .setIssuedAt()
+    .sign(privateKey);
 }
 
 export interface SignCallbackTokenOptions {
@@ -233,7 +259,7 @@ export async function signNodeManagementToken(
   options: { notAfter?: Date } = {}
 ): Promise<{ token: string; expiresAt: string }> {
   const privateKey = await importPKCS8(env.JWT_PRIVATE_KEY, 'RS256');
-  const expiresAt = cappedExpiry(getTerminalTokenExpiry(env), options.notAfter);
+  const expiresAt = cappedExpiry(getWorkspaceConnectionTokenExpiry(env), options.notAfter);
   const issuer = getIssuer(env);
 
   const token = await new SignJWT({
@@ -254,7 +280,6 @@ export async function signNodeManagementToken(
     expiresAt: expiresAt.toISOString(),
   };
 }
-
 
 /**
  * Get port access token expiry in milliseconds.

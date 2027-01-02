@@ -1,7 +1,7 @@
 import type { ProjectSummary } from '@simple-agent-manager/shared';
-import { QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { dehydrate, QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { clear as idbClear, get as idbGet, keys as idbKeys, set as idbSet } from 'idb-keyval';
+import { clear as idbClear, get as idbGet, keys as idbKeys } from 'idb-keyval';
 import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -23,6 +23,7 @@ import {
   QUERY_PERSIST_SCHEMA_VERSION,
   RESTORED_QUERY_GC_TIME_MS,
 } from '../../../src/lib/query-persistence';
+import { seedPersistedCache } from '../../helpers/persisted-query-cache';
 
 const {
   mockUseSession,
@@ -30,7 +31,7 @@ const {
   mockClearLibraryCache,
   mockClearLegacyLibraryCache,
   mockBroadcastAuthRevocation,
-  mockCleanupTerminalSecrets,
+  mockCleanupAuthSecrets,
   mockInitAuthBroadcastListener,
   mockResetAuthRevoked,
   mockTeardownAuthBroadcastListener,
@@ -40,7 +41,7 @@ const {
   mockClearLibraryCache: vi.fn(),
   mockClearLegacyLibraryCache: vi.fn(),
   mockBroadcastAuthRevocation: vi.fn(),
-  mockCleanupTerminalSecrets: vi.fn(),
+  mockCleanupAuthSecrets: vi.fn(),
   mockInitAuthBroadcastListener: vi.fn(),
   mockResetAuthRevoked: vi.fn(),
   mockTeardownAuthBroadcastListener: vi.fn(),
@@ -57,9 +58,9 @@ vi.mock('../../../src/lib/library-cache', async (importOriginal) => ({
   clearLegacyLibraryCache: mockClearLegacyLibraryCache,
 }));
 
-vi.mock('../../../src/lib/terminal-cleanup', () => ({
+vi.mock('../../../src/lib/auth-cleanup', () => ({
   broadcastAuthRevocation: mockBroadcastAuthRevocation,
-  cleanupTerminalSecrets: mockCleanupTerminalSecrets,
+  cleanupAuthSecrets: mockCleanupAuthSecrets,
   initAuthBroadcastListener: mockInitAuthBroadcastListener,
   resetAuthRevoked: mockResetAuthRevoked,
   teardownAuthBroadcastListener: mockTeardownAuthBroadcastListener,
@@ -101,7 +102,6 @@ const PRIVATE_PROJECT = {
   lastActivityAt: '2026-08-07T20:00:00.000Z',
   createdAt: '2026-08-07T19:00:00.000Z',
   taskCountsByStatus: {},
-  linkedWorkspaces: 1,
 } satisfies ProjectSummary;
 
 const cacheRenderLog: string[] = [];
@@ -316,7 +316,7 @@ describe('AuthProvider', () => {
     expect(mockClearLegacyLibraryCache).toHaveBeenCalledTimes(1);
     clearQueryCacheSpy.mockClear();
     mockBroadcastAuthRevocation.mockClear();
-    mockCleanupTerminalSecrets.mockClear();
+    mockCleanupAuthSecrets.mockClear();
     mockResetAuthRevoked.mockClear();
 
     mockUseSession.mockReturnValue({
@@ -335,7 +335,7 @@ describe('AuthProvider', () => {
     expect(mockClearLibraryCache).not.toHaveBeenCalled();
     expect(mockClearLegacyLibraryCache).toHaveBeenCalledTimes(1);
     expect(clearQueryCacheSpy).not.toHaveBeenCalled();
-    expect(mockCleanupTerminalSecrets).not.toHaveBeenCalled();
+    expect(mockCleanupAuthSecrets).not.toHaveBeenCalled();
     expect(mockBroadcastAuthRevocation).not.toHaveBeenCalled();
     expect(mockResetAuthRevoked).not.toHaveBeenCalled();
   });
@@ -352,7 +352,7 @@ describe('AuthProvider', () => {
     mockClearLegacyLibraryCache.mockClear();
     clearQueryCacheSpy.mockClear();
     mockBroadcastAuthRevocation.mockClear();
-    mockCleanupTerminalSecrets.mockClear();
+    mockCleanupAuthSecrets.mockClear();
     mockResetAuthRevoked.mockClear();
 
     mockUseSession.mockReturnValue({
@@ -371,7 +371,7 @@ describe('AuthProvider', () => {
     expect(mockClearLibraryCache).toHaveBeenCalledWith('user:u1');
     expect(mockClearLegacyLibraryCache).toHaveBeenCalledOnce();
     expect(clearQueryCacheSpy).toHaveBeenCalledOnce();
-    expect(mockCleanupTerminalSecrets).toHaveBeenCalledOnce();
+    expect(mockCleanupAuthSecrets).toHaveBeenCalledOnce();
     expect(mockBroadcastAuthRevocation).toHaveBeenCalledOnce();
     expect(mockResetAuthRevoked).not.toHaveBeenCalled();
   });
@@ -389,7 +389,7 @@ describe('AuthProvider', () => {
     mockClearLegacyLibraryCache.mockClear();
     clearQueryCacheSpy.mockClear();
     mockBroadcastAuthRevocation.mockClear();
-    mockCleanupTerminalSecrets.mockClear();
+    mockCleanupAuthSecrets.mockClear();
     mockResetAuthRevoked.mockClear();
 
     mockUseSession.mockReturnValue({
@@ -413,7 +413,7 @@ describe('AuthProvider', () => {
     expect(mockClearLibraryCache).not.toHaveBeenCalledWith('user:u2');
     expect(mockClearLegacyLibraryCache).toHaveBeenCalledOnce();
     expect(clearQueryCacheSpy).toHaveBeenCalledOnce();
-    expect(mockCleanupTerminalSecrets).toHaveBeenCalledOnce();
+    expect(mockCleanupAuthSecrets).toHaveBeenCalledOnce();
     expect(mockBroadcastAuthRevocation).toHaveBeenCalledOnce();
     expect(mockResetAuthRevoked).toHaveBeenCalledOnce();
   });
@@ -591,7 +591,7 @@ describe('AuthProvider', () => {
       // Children must not appear until the restore has landed, otherwise the
       // first frame is an empty state and the cache is pointless.
       const storageKey = buildQueryPersistStorageKey('user:u1')!;
-      await idbSet(storageKey, {
+      await seedPersistedCache(storageKey, {
         timestamp: Date.now(),
         buster: QUERY_PERSIST_SCHEMA_VERSION,
         clientState: {
@@ -682,7 +682,7 @@ describe('AuthProvider', () => {
           fetchStatus: 'idle',
         },
       });
-      await idbSet(buildQueryPersistStorageKey('user:u1')!, {
+      await seedPersistedCache(buildQueryPersistStorageKey('user:u1')!, {
         timestamp: Date.now(),
         buster: QUERY_PERSIST_SCHEMA_VERSION,
         clientState: {
@@ -746,7 +746,7 @@ describe('AuthProvider', () => {
       // The cross-user leak this whole design exists to prevent — the shape of
       // the incident in tasks/archive/2026-08-05-namespace-library-cache-by-user.md.
       const storageKey = buildQueryPersistStorageKey('user:u1')!;
-      await idbSet(storageKey, {
+      await seedPersistedCache(storageKey, {
         timestamp: Date.now(),
         buster: QUERY_PERSIST_SCHEMA_VERSION,
         clientState: {
@@ -805,11 +805,17 @@ describe('AuthProvider', () => {
 
     it("deletes the previous user's persisted record on account switch", async () => {
       const previousKey = buildQueryPersistStorageKey('user:u1')!;
-      await idbSet(previousKey, {
+      const previous = new QueryClient();
+      previous.setQueryData(projectQueryKeys.list('u1', 50), [PRIVATE_PROJECT]);
+      await seedPersistedCache(previousKey, {
         timestamp: Date.now(),
         buster: QUERY_PERSIST_SCHEMA_VERSION,
-        clientState: { mutations: [], queries: [] },
+        clientState: dehydrate(previous),
       });
+      const recordsOfPreviousUser = async () =>
+        (await idbKeys()).filter((key) => String(key).startsWith(previousKey));
+      // The header and the project list.
+      expect(await recordsOfPreviousUser()).toHaveLength(2);
 
       mockUseSession.mockReturnValue({
         data: validSession,
@@ -836,7 +842,7 @@ describe('AuthProvider', () => {
       );
 
       expect(await screen.findByTestId('user-name')).toHaveTextContent('Other User');
-      await waitFor(async () => expect(await idbGet(previousKey)).toBeUndefined());
+      await waitFor(async () => expect(await recordsOfPreviousUser()).toEqual([]));
     });
 
     it('renders normally when there is no persisted record', async () => {

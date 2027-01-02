@@ -14,12 +14,21 @@ task may use, so attribution costs no extra round trip. Runner rows use operatio
 `runner_start` / `runner_wake` and are written through `ctx.waitUntil`, with every value
 captured when the step ends, so they never delay a step's own state writes. A failed store is logged as
 `session_lifecycle.timings_store_failed` and never fails the callback or runner step.
+Each new or woken TaskRunner also writes one `runner_placement` / `d1_round_trip` row: the
+median of a few trivial D1 round trips timed from inside the object, in the background
+(`recordTaskRunnerPlacementProbe` in `durable-objects/task-runner/placement-probe.ts`). Its log line
+`task_runner.placement_probe` carries the object colo, caller colo, location hint and D1 region.
+No row is written when `taskRunner.placementProbeSamples` is 0, when the settings cannot be read,
+or when the probe itself fails (logged as `task_runner.placement_probe_failed`).
 Shared reads: `phaseDurationStats` and `listPhaseTimings` in
 `packages/operations/src/insights-phase-timings.ts`.
 
 - `session_lifecycle.timings`: VM node provisioning (`operation=provision`), workspace
   setup, the snapshot capture a sleep waits on (`sleep`), an idle or operator checkpoint
-  (`checkpoint`; agents before 2026-12-10 reported these as `sleep`), or snapshot restore (`wake`). `phases` contains
+  (`checkpoint`; agents before 2026-12-10 reported these as `sleep`), snapshot restore (`wake`),
+  or the background GitHub CLI install that runs after the agent can start (`github_cli`, one
+  `gh_cli` phase, outcome `success` or `error`; reported by `reportGitHubCLIInstall` in
+  `packages/vm-agent/internal/server/github_cli_install.go`, nothing when gh was not needed). `phases` contains
   only fixed names and integer milliseconds. Workspace identity comes from the
   authenticated callback route; provisioning is attached to the node-ready callback.
   The wire phase `sam_env` is logged as `platform_environment` so credential
@@ -44,7 +53,8 @@ Old agents can omit summaries, and old control planes may reject the new callbac
 without changing operation success. Node `/ready` accepts optional `provisionTimings`.
 
 Workspace `workspace_prepare` includes its bootstrap spans (`git_clone`,
-`devcontainer_up`, credentials/setup hooks); these are nested durations and must not
+`devcontainer_up`, credentials/setup hooks; agents before 2026-12-27 also included `gh_cli`
+here, synchronously); these are nested durations and must not
 be summed with their parent. Bootstrap spans also include synchronous boot-log
 delivery, so they measure wall-clock work rather than isolated command execution.
 Restore `workspace` includes fresh provisioning; `home_restore` and `git_restore` include download and extraction/application.

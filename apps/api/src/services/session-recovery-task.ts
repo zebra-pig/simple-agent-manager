@@ -1,10 +1,9 @@
-import { type VMSize } from '@simple-agent-manager/shared';
+import { isAgentEffort, type VMSize } from '@simple-agent-manager/shared';
 import { eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/d1';
 
 import * as schema from '../db/schema';
 import type { Env } from '../env';
-import { log } from '../lib/logger';
 import { ulid } from '../lib/ulid';
 import { isSessionRecoverySourceTaskGuardValid } from './session-recovery-authority';
 import type { RecoveryContext } from './session-recovery-context';
@@ -28,75 +27,10 @@ import {
   sessionRecoveryRestoredPrompt,
 } from './session-sleep-fallback-messages';
 import type { SessionRecoverySourceTaskGuard } from './session-snapshots';
+import { readTaskRunSettings } from './task-run-settings';
 import { startTaskRunnerDO } from './task-runner-do';
 
 export { SESSION_RECOVERY_INITIAL_PROMPT };
-
-export async function abandonRecoveryHandoff(
-  database: D1Database,
-  context: RecoveryContext,
-  task: schema.Task,
-  chatSessionId: string,
-  reason: string
-): Promise<void> {
-  if (!task.recoverySourceTaskId) return;
-  const now = new Date().toISOString();
-  const sourceTaskId = task.recoverySourceTaskId;
-  const results = await database.batch([
-    database
-      .prepare(
-        `UPDATE tasks
-            SET status = 'cancelled', execution_step = NULL, chat_session_id = NULL,
-                error_message = ?, completed_at = ?, updated_at = ?
-          WHERE id = ?
-            AND recovery_source_task_id = ?
-            AND status NOT IN ('completed', 'failed', 'cancelled')`
-      )
-      .bind(reason.slice(0, 2048), now, now, task.id, sourceTaskId),
-    database
-      .prepare(
-        `UPDATE tasks
-            SET chat_session_id = ?,
-                superseded_by_task_id = NULL,
-                updated_at = ?
-          WHERE id = ?
-            AND project_id = ?
-            AND chat_session_id IS NULL
-            AND NOT EXISTS (
-              SELECT 1 FROM tasks owner WHERE owner.chat_session_id = ?
-            )`
-      )
-      .bind(chatSessionId, now, sourceTaskId, context.project.id, chatSessionId),
-    database
-      .prepare(
-        `UPDATE workspaces
-            SET chat_session_id = ?, updated_at = ?
-          WHERE id = ?
-            AND chat_session_id IS NULL
-            AND NOT EXISTS (
-              SELECT 1 FROM workspaces owner WHERE owner.chat_session_id = ?
-            )`
-      )
-      .bind(chatSessionId, now, context.workspace.id, chatSessionId),
-    database
-      .prepare(
-        `INSERT INTO task_status_events
-           (id, task_id, from_status, to_status, actor_type, actor_id, reason, created_at)
-         SELECT ?, task.id, 'queued', 'cancelled', 'system', NULL, ?, ?
-           FROM tasks task
-          WHERE task.id = ? AND task.status = 'cancelled'`
-      )
-      .bind(ulid(), reason.slice(0, 2048), now, task.id),
-  ]);
-  if ((results[0]?.meta.changes ?? 0) > 0) {
-    log.info('session_recovery.handoff_abandoned', {
-      projectId: context.project.id,
-      chatSessionId,
-      taskId: task.id,
-      sourceTaskId,
-    });
-  }
-}
 
 // Mode describes the conversation, not whether its last turn was interrupted.
 function recoveryNextStep(options: SessionRecoveryOptions): SessionRecoveryNextStep {
@@ -128,6 +62,8 @@ export async function startRecoveryTask(
   if (task.status === 'in_progress') return;
 
   const contract = parseSessionRuntimeContract(context.snapshot.runtimeContractJson);
+  const storedRun = readTaskRunSettings(task.agentRunSettingsJson);
+  const hasStoredRun = task.agentRunSettingsJson != null;
   const taskMode =
     contract?.taskContext?.taskMode ?? (task.taskMode === 'task' ? 'task' : 'conversation');
   const nextStep = recoveryNextStep(options);
@@ -138,6 +74,18 @@ export async function startRecoveryTask(
         .where(eq(schema.agentProfiles.id, task.agentProfileHint))
         .get()
     : null;
+  const profileEffort = isAgentEffort(profile?.effort) ? profile.effort : null;
+  const fallbackRun = hasStoredRun
+    ? {
+        model: storedRun.model ?? null,
+        effort: storedRun.effort ?? null,
+        systemPromptAppend: storedRun.systemPromptAppend ?? null,
+      }
+    : {
+        model: profile?.model ?? null,
+        effort: profileEffort,
+        systemPromptAppend: profile?.systemPromptAppend ?? null,
+      };
 
   if (
     sourceTaskGuard &&
@@ -164,6 +112,7 @@ export async function startRecoveryTask(
       defaultBranch: context.project.defaultBranch,
       preferredNodeId: null,
       excludedNodeId: options.excludedNodeId ?? null,
+      sleptIn: { workspaceId: context.workspace.id, nodeId: context.workspace.nodeId },
       userName: context.user.name,
       userEmail: context.user.email,
       githubId: context.user.githubId,
@@ -179,6 +128,7 @@ export async function startRecoveryTask(
       chatSessionId,
       agentType:
         snapshotAgentType(context.snapshot) ??
+        storedRun.agentType ??
         profile?.agentType ??
         context.project.defaultAgentType ??
         null,
@@ -191,19 +141,12 @@ export async function startRecoveryTask(
       credentialAttributionProjectId: placementResolution.credentialAttributionProjectId,
       credentialAttributionSource: placementResolution.credentialAttributionSource,
       taskMode,
-      model: contract ? contract.model : (profile?.model ?? null),
-      effort: contract
-        ? contract.effort
-        : profile?.effort === 'low' ||
-            profile?.effort === 'medium' ||
-            profile?.effort === 'high' ||
-            profile?.effort === 'auto'
-          ? profile.effort
-          : null,
+      model: contract ? contract.model : fallbackRun.model,
+      effort: contract ? contract.effort : fallbackRun.effort,
       permissionMode: contract?.permissionMode ?? 'default',
       opencodeProvider: contract?.opencodeProvider ?? null,
       opencodeBaseUrl: contract?.opencodeBaseUrl ?? null,
-      systemPromptAppend: profile?.systemPromptAppend ?? null,
+      systemPromptAppend: fallbackRun.systemPromptAppend,
       agentProfileHint: task.agentProfileHint,
       skillId: task.skillId,
       projectScaling: {

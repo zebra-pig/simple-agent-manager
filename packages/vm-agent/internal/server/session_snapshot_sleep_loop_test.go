@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,7 @@ func cloneSnapshotRemote(t *testing.T, remote string) string {
 
 func restoreStandaloneSnapshotBundle(t *testing.T, restored, bundlePath string, state snapshotGitState) {
 	t.Helper()
+	withoutAutoMaintenance(t, restored)
 	server := serveSnapshotBundle(t, bundlePath)
 	t.Cleanup(server.Close)
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
@@ -152,8 +154,9 @@ func TestWIPBundleExcludesDefaultBranchHistory(t *testing.T) {
 	assertRestoredLocalTaskWork(t, restored, wantHead, "sam/basis-task")
 }
 
-func TestWIPBundleWithoutDefaultBranchRefStaysSelfContained(t *testing.T) {
+func TestWIPBundleWithoutCachedDefaultRefUsesRemoteBasis(t *testing.T) {
 	repo, _ := initSnapshotRemoteRepo(t)
+	tip := gitOutput(t, repo, "rev-parse", "HEAD")
 	if out, err := runStandaloneGitCommand(context.Background(), repo, nil, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
 		t.Fatalf("precondition: repository unexpectedly has origin/HEAD (%s)", out)
 	}
@@ -169,8 +172,8 @@ func TestWIPBundleWithoutDefaultBranchRefStaysSelfContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(prerequisites) != 0 {
-		t.Fatalf("bundle without a default-branch ref has prerequisites %v, want a self-contained bundle", prerequisites)
+	if !reflect.DeepEqual(prerequisites, []string{tip}) {
+		t.Fatalf("bundle without a cached default ref has prerequisites %v, want remote tip %s", prerequisites, tip)
 	}
 }
 
@@ -379,11 +382,13 @@ func TestSnapshotCaptureSkipsRegenerableHomeCaches(t *testing.T) {
 		".npm-global/lib/node_modules/@openai/codex/bin/codex": "agent cli",
 		".codex/cache/remote_plugin_catalog.json":              "catalog",
 		".local/share/uv/tools/ruff/bin/ruff":                  "tool",
-		".codex/sessions/2026/10/03/rollout.jsonl":             "conversation",
+		".codex/sessions/2026/10/03/rollout.jsonl":             "conversation\n",
 		".codex/plugins/cache/curated/skill/SKILL.md":          "plugin",
 		".gemini/antigravity/bin/webm_encoder":                 "helper",
 		".config/antigravity/plugin-secrets.json":              "secret",
-		".gemini/antigravity-acp/conversations/agy.db":         "conversation",
+		".config/git/credentials":                              "synthetic-credential",
+		".config/git/ignore":                                   "*.log",
+		".gemini/antigravity-acp/conversations/agy.db":         "conversation\n",
 	} {
 		path := filepath.Join(home, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -397,47 +402,40 @@ func TestSnapshotCaptureSkipsRegenerableHomeCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tarPath, skipped, err := createSessionStateTar(func() (string, error) { return home, nil }, 1<<20, 1<<30, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	saved := mustSaveTestHome(t, localTestHome(home), plainHomeLimits(1<<20, 1<<30))
+	tarPath, skipped := saved.path, saved.skipped
 	defer os.Remove(tarPath)
-	if len(skipped) != 0 {
+	if len(skipped) != 0 || len(saved.leftOut) != 0 {
 		t.Fatalf("skipped = %#v: excluded caches must not be recorded as lost state (their symlinks used to mark snapshots degraded)", skipped)
 	}
 	names := snapshotTarNames(t, tarPath)
-	for _, excluded := range []string{".npm-global/", ".codex/cache/", ".local/share/uv/", ".gemini/antigravity/bin/", ".config/antigravity/"} {
+	for _, excluded := range []string{".npm-global/", ".codex/cache/", ".local/share/uv/", ".gemini/antigravity/bin/", ".config/antigravity/", ".config/git/credentials"} {
 		for _, name := range names {
 			if strings.HasPrefix(name, excluded) {
 				t.Fatalf("snapshot captured regenerable %s", name)
 			}
 		}
 	}
-	for _, kept := range []string{".codex/sessions/2026/10/03/rollout.jsonl", ".codex/plugins/cache/curated/skill/SKILL.md", ".gemini/antigravity-acp/conversations/agy.db"} {
+	for _, kept := range []string{".codex/sessions/2026/10/03/rollout.jsonl", ".codex/plugins/cache/curated/skill/SKILL.md", ".gemini/antigravity-acp/conversations/agy.db", ".config/git/ignore"} {
 		if !containsString(names, kept) {
 			t.Fatalf("snapshot names %v are missing harness state %s", names, kept)
 		}
 	}
 
-	inventory := []byte("f\x0010\x00644\x00\x00sessions/s.jsonl\x00f\x0010\x00644\x00\x00cache/catalog.json\x00")
-	selected, rootSkipped, _, err := buildContainerSnapshotArchiveList(inventory, "/home/node/.codex", snapshotRootCodex, 1<<20, 1<<30)
-	if err != nil {
-		t.Fatal(err)
+	inventory := []byte("f\x0010\x00\x00/home/node/.codex/sessions/s.jsonl\x00f\x0010\x00\x00/home/node/.codex/cache/catalog.json\x00")
+	selected, err := parseContainerSnapshotInventory(inventory, snapshotArchiveRoot{logicalName: snapshotRootCodex, path: "/home/node/.codex"}, false)
+	if err != nil || len(selected) != 1 || selected[0].rel != "sessions/s.jsonl" {
+		t.Fatalf("external Codex root selection = %#v (err %v), want sessions without cache", selected, err)
 	}
-	if got := strings.Split(strings.TrimSuffix(string(selected), "\x00"), "\x00"); !reflect.DeepEqual(got, []string{"sessions/s.jsonl"}) || len(rootSkipped) != 0 {
-		t.Fatalf("external Codex root selection = %q (skipped %#v), want sessions without cache", got, rootSkipped)
-	}
-	homeInventory := []byte("f\x0010\x00644\x00\x00.codex/sessions/s.jsonl\x00f\x0010\x00644\x00\x00.npm-global/lib/cli.js\x00f\x0010\x00644\x00\x00.codex/cache/catalog.json\x00" +
-		"f\x0010\x00755\x00\x00.gemini/antigravity/bin/webm_encoder\x00f\x0010\x00600\x00\x00.config/antigravity/plugin-secrets.json\x00f\x0010\x00644\x00\x00.gemini/antigravity-acp/conversations/agy.db\x00")
-	homeSelected, homeSkipped, _, err := buildContainerSnapshotArchiveList(homeInventory, "/home/node", "", 1<<20, 1<<30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Split(strings.TrimSuffix(string(homeSelected), "\x00"), "\x00"); !reflect.DeepEqual(got, []string{".codex/sessions/s.jsonl", ".gemini/antigravity-acp/conversations/agy.db"}) || len(homeSkipped) != 0 {
-		t.Fatalf("container HOME selection = %q (skipped %#v), want sessions without regenerable caches", got, homeSkipped)
-	}
-	if args := strings.Join(containerSnapshotInventoryArgs("/home/node", ""), " "); !strings.Contains(args, "-path /home/node/.npm-global") {
-		t.Fatalf("container HOME inventory does not prune .npm-global: %s", args)
+	container := containerSnapshotHomeSource{server: &Server{config: &config.Config{Role: config.RoleStandalone}}, target: &containerSnapshotTarget{}}
+	t.Setenv("HOME", home)
+	fromContainer := mustSaveTestHome(t, container, plainHomeLimits(1<<20, 1<<30))
+	defer os.Remove(fromContainer.path)
+	containerNames := snapshotTarNames(t, fromContainer.path)
+	sort.Strings(names)
+	sort.Strings(containerNames)
+	if !reflect.DeepEqual(names, containerNames) {
+		t.Fatalf("container runtime saved %v, local runtime saved %v", containerNames, names)
 	}
 }
 
@@ -445,7 +443,7 @@ func TestSnapshotCaptureSkipsRegenerableHomeCaches(t *testing.T) {
 // them, and they must still wake. Credential paths stay rejected.
 func TestSnapshotHomeArchiveValidationStillAcceptsRegenerableCaches(t *testing.T) {
 	accepted := writeSnapshotTestTar(t, ".npm-global/lib/node_modules/x/index.js", ".codex/cache/remote_plugin_catalog.json", ".local/share/uv/tools/x/bin/x",
-		".gemini/antigravity/bin/webm_encoder", ".config/antigravity/plugin-secrets.json")
+		".gemini/antigravity/bin/webm_encoder", ".config/antigravity/plugin-secrets.json", ".config/git/credentials")
 	if _, err := validateSnapshotHomeTar(accepted, 1<<20, 1<<30); err != nil {
 		t.Fatalf("archive from an older agent with capture-only exclusions was rejected: %v", err)
 	}
@@ -584,7 +582,7 @@ func TestHibernateSessionSnapshotCompletesWhenHomeOverflowsBudget(t *testing.T) 
 		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(name, []byte(strings.Repeat("r", 600)), 0o600); err != nil {
+		if err := os.WriteFile(name, []byte(strings.Repeat("r", 599)+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -659,7 +657,7 @@ func TestHibernateSessionSnapshotContainerRuntimeCompletesWhenHomeOverflowsBudge
 		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(name, []byte(strings.Repeat("r", 600)), 0o600); err != nil {
+		if err := os.WriteFile(name, []byte(strings.Repeat("r", 599)+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -785,43 +783,86 @@ func TestCreateWIPBundleSkipsOversizedEntriesInStandaloneRuntime(t *testing.T) {
 	}
 }
 
-// Instant workspaces clone with --filter=blob:none (cloneStandaloneRepository).
-// A basis bundle is a thin pack, so restoring it into a partial clone depends on
-// git fetching missing delta bases and blobs from the promisor remote.
+// cloneFilteredSnapshotRemote clones as both runtimes do by default
+// (cloneStandaloneRepository and bootstrap.cloneWorkspaceRepository).
+func cloneFilteredSnapshotRemote(t *testing.T, remote string, extraArgs ...string) string {
+	t.Helper()
+	runGit(t, remote, "config", "uploadpack.allowFilter", "true")
+	runGit(t, remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+	clone := filepath.Join(t.TempDir(), "filtered")
+	args := append([]string{"clone", "--filter=" + config.DefaultStandaloneCloneFilter, "--branch", "main"}, extraArgs...)
+	runGit(t, filepath.Dir(clone), append(args, "file://"+remote, clone)...)
+	runGit(t, clone, "config", "user.name", "Snapshot fixture")
+	runGit(t, clone, "config", "user.email", "snapshot@localhost")
+	if got := gitOutput(t, clone, "config", "remote.origin.promisor"); got != "true" {
+		t.Fatalf("precondition: not a partial clone (promisor=%q)", got)
+	}
+	return clone
+}
+
+// cloneFullSnapshotRemote clones as VM agents did before filtered clones.
+func cloneFullSnapshotRemote(t *testing.T, remote string, extraArgs ...string) string {
+	t.Helper()
+	clone := filepath.Join(t.TempDir(), "full")
+	args := append([]string{"clone", "--branch", "main"}, extraArgs...)
+	runGit(t, filepath.Dir(clone), append(args, "file://"+remote, clone)...)
+	runGit(t, clone, "config", "user.name", "Snapshot fixture")
+	runGit(t, clone, "config", "user.email", "snapshot@localhost")
+	return clone
+}
+
+// Workspaces of both runtimes are filtered clones. A basis bundle is a thin
+// pack, and main may have moved on by the time of the wake, so restoring depends
+// on git fetching missing delta bases and older file versions from origin.
+// During an agent rollout or rollback one side can still be a full clone.
 func TestBasisBundleRestoresIntoPartialClone(t *testing.T) {
-	for _, checkout := range []bool{true, false} {
-		t.Run(fmt.Sprintf("checkout=%t", checkout), func(t *testing.T) {
-			repo, remote, _ := initSnapshotRemoteRepoWithHistory(t, 4096)
-			runGit(t, remote, "config", "uploadpack.allowFilter", "true")
-			runGit(t, remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+	cloneKinds := map[string]func(*testing.T, string, ...string) string{
+		"filtered": cloneFilteredSnapshotRemote,
+		"full":     cloneFullSnapshotRemote,
+	}
+	for _, tc := range []struct {
+		runtime, captured, restored string
+		checkout                    bool
+	}{
+		{"standalone", "filtered", "filtered", true},
+		{"standalone", "filtered", "filtered", false},
+		{"standalone", "full", "filtered", true},
+		{"standalone", "full", "filtered", false},
+		{"standalone", "filtered", "full", true},
+		{"container", "filtered", "filtered", true},
+		{"container", "filtered", "filtered", false},
+		{"container", "full", "filtered", true},
+		{"container", "full", "filtered", false},
+		{"container", "filtered", "full", true},
+	} {
+		t.Run(fmt.Sprintf("%s/%s to %s/checkout=%t", tc.runtime, tc.captured, tc.restored, tc.checkout), func(t *testing.T) {
+			seed, remote, _ := initSnapshotRemoteRepoWithHistory(t, 4096)
 			large := strings.Repeat("shared line for delta compression\n", 4000)
-			mustWriteSnapshotFile(t, repo, "large.txt", large)
-			mustWriteSnapshotFile(t, repo, "unchanged.txt", "unchanged since the default branch")
-			runGit(t, repo, "add", "large.txt", "unchanged.txt")
-			runGit(t, repo, "commit", "-m", "add large file")
-			runGit(t, repo, "push", "origin", "main")
+			mustWriteSnapshotFile(t, seed, "large.txt", large)
+			mustWriteSnapshotFile(t, seed, "unchanged.txt", "unchanged since the default branch")
+			runGit(t, seed, "add", "large.txt", "unchanged.txt")
+			runGit(t, seed, "commit", "-m", "add large file")
+			runGit(t, seed, "push", "origin", "main")
+			repo := cloneKinds[tc.captured](t, remote)
 			wantHead := writeLocalTaskWork(t, repo, "sam/partial-clone-task")
 			mustWriteSnapshotFile(t, repo, "large.txt", large+"one more local line\n")
-			state, err := captureStandaloneSnapshotGitState(context.Background(), repo)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, bundlePath, _, err := createWIPBundle(context.Background(), repo, 1<<20)
+			state, bundlePath, err := captureBasisRegressionBundle(t, tc.runtime, repo)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer os.Remove(bundlePath)
 
-			restored := filepath.Join(t.TempDir(), "restored")
-			args := []string{"clone", "--filter=blob:none", "--branch", "main"}
-			if !checkout {
-				args = append(args, "--no-checkout")
+			mustWriteSnapshotFile(t, seed, "large.txt", "rewritten on main during sleep")
+			mustWriteSnapshotFile(t, seed, "unchanged.txt", "changed on main during sleep")
+			runGit(t, seed, "commit", "-am", "advance main during sleep")
+			runGit(t, seed, "push", "origin", "main")
+
+			var extraArgs []string
+			if !tc.checkout {
+				extraArgs = []string{"--no-checkout"}
 			}
-			runGit(t, filepath.Dir(restored), append(args, "file://"+remote, restored)...)
-			if got := gitOutput(t, restored, "config", "remote.origin.promisor"); got != "true" {
-				t.Fatalf("precondition: restore target is not a partial clone (promisor=%q)", got)
-			}
-			restoreStandaloneSnapshotBundle(t, restored, bundlePath, state)
+			restored := cloneKinds[tc.restored](t, remote, extraArgs...)
+			restoreBasisRegressionBundle(t, tc.runtime, restored, bundlePath, state)
 
 			assertRestoredLocalTaskWork(t, restored, wantHead, "sam/partial-clone-task")
 			for name, want := range map[string]string{
@@ -831,6 +872,62 @@ func TestBasisBundleRestoresIntoPartialClone(t *testing.T) {
 				if got, err := os.ReadFile(filepath.Join(restored, name)); err != nil || string(got) != want {
 					t.Fatalf("restored %s has %d bytes (err %v), want %d", name, len(got), err, len(want))
 				}
+			}
+			if got, want := gitOutput(t, restored, "status", "--porcelain=v1"), gitOutput(t, repo, "status", "--porcelain=v1"); got != want {
+				t.Fatalf("restored status = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// Origin can become unreachable between the wake clone and the restore. Work
+// that needs nothing more from origin is restored. When main moved on, older
+// file versions are missing: the restore must say so, and succeed once origin
+// answers again.
+func TestRestoreIntoPartialCloneWhileOriginIsUnreachable(t *testing.T) {
+	for _, mainAdvanced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mainAdvanced=%t", mainAdvanced), func(t *testing.T) {
+			seed, remote, _ := initSnapshotRemoteRepoWithHistory(t, 4096)
+			mustWriteSnapshotFile(t, seed, "unchanged.txt", "version at capture")
+			runGit(t, seed, "add", "unchanged.txt")
+			runGit(t, seed, "commit", "-m", "add file")
+			runGit(t, seed, "push", "origin", "main")
+			repo := cloneFilteredSnapshotRemote(t, remote)
+			wantHead := writeLocalTaskWork(t, repo, "sam/offline-wake")
+			state, bundlePath, err := captureBasisRegressionBundle(t, "container", repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(bundlePath)
+			if mainAdvanced {
+				mustWriteSnapshotFile(t, seed, "unchanged.txt", "changed on main during sleep")
+				runGit(t, seed, "commit", "-am", "advance main during sleep")
+				runGit(t, seed, "push", "origin", "main")
+			}
+
+			restored := cloneFilteredSnapshotRemote(t, remote)
+			runGit(t, restored, "remote", "set-url", "origin", "file://"+remote+".unreachable")
+			bundleServer := serveSnapshotBundle(t, bundlePath)
+			defer bundleServer.Close()
+			s := &Server{config: &config.Config{Role: config.RoleStandalone, ControlPlaneURL: bundleServer.URL}}
+			withoutAutoMaintenance(t, restored)
+			restore := func() error {
+				return s.downloadAndRestoreContainerWIPWithGitState(context.Background(), &containerSnapshotTarget{workDir: restored}, bundleServer.URL, "token", time.Second, 1<<30, state)
+			}
+			err = restore()
+			if mainAdvanced {
+				if err == nil {
+					t.Fatal("restore reported success without the files it could not download")
+				}
+				runGit(t, restored, "remote", "set-url", "origin", "file://"+remote)
+				err = restore()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertRestoredLocalTaskWork(t, restored, wantHead, "sam/offline-wake")
+			if got, err := os.ReadFile(filepath.Join(restored, "unchanged.txt")); err != nil || string(got) != "version at capture" {
+				t.Fatalf("restored unchanged.txt = %q (err %v)", got, err)
 			}
 		})
 	}
@@ -852,11 +949,10 @@ func TestRestoreFailsVisiblyWhenBundlePrerequisiteIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, bundlePath, _, err := createWIPBundle(context.Background(), repo, 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(bundlePath)
+	// Construct a deliberately broken legacy bundle. Current capture no longer
+	// trusts the poisoned cached default ref used by this regression.
+	bundlePath := filepath.Join(t.TempDir(), "unfetchable.bundle")
+	runGit(t, repo, "bundle", "create", bundlePath, "HEAD", "^"+ghost)
 	if prerequisites, _ := snapshotBundlePrerequisites(bundlePath); !reflect.DeepEqual(prerequisites, []string{ghost}) {
 		t.Fatalf("precondition: prerequisites = %v, want the unpushed commit %s", prerequisites, ghost)
 	}
@@ -866,6 +962,7 @@ func TestRestoreFailsVisiblyWhenBundlePrerequisiteIsUnavailable(t *testing.T) {
 	server := serveSnapshotBundle(t, bundlePath)
 	defer server.Close()
 	s := &Server{config: &config.Config{ControlPlaneURL: server.URL}}
+	withoutAutoMaintenance(t, restored)
 	err = s.downloadAndRestoreWIPWithGitState(context.Background(), server.URL, "token", time.Second, restored, state)
 	if err == nil || !strings.Contains(err.Error(), "restore snapshot bundle prerequisite "+ghost) {
 		t.Fatalf("restore error = %v, want it to name the unavailable prerequisite %s", err, ghost)
@@ -918,17 +1015,20 @@ func TestSnapshotBundlePrerequisitesParsesHeaders(t *testing.T) {
 // the bundle basis carry self-contained full-history bundles, and they must
 // keep waking in both runtimes after this agent ships.
 func TestSelfContainedLegacyBundleRestoresWithCurrentAgent(t *testing.T) {
-	repo, remote := initSnapshotRemoteRepo(t) // no origin/HEAD: the pre-basis bundle shape
+	repo, remote := initSnapshotRemoteRepo(t)
 	wantHead := writeLocalTaskWork(t, repo, "sam/legacy-bundle")
 	state, err := captureStandaloneSnapshotGitState(context.Background(), repo)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A local-only capture deliberately produces the legacy full-history shape.
+	runGit(t, repo, "remote", "remove", "origin")
 	_, bundlePath, _, err := createWIPBundle(context.Background(), repo, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer os.Remove(bundlePath)
+	runGit(t, repo, "remote", "add", "origin", remote)
 	if prerequisites, _ := snapshotBundlePrerequisites(bundlePath); len(prerequisites) != 0 {
 		t.Fatalf("precondition: legacy-shaped bundle has prerequisites %v", prerequisites)
 	}

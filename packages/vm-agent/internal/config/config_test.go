@@ -361,33 +361,38 @@ func TestAdditionalFeaturesOverride(t *testing.T) {
 	}
 }
 
-func TestLoadDevcontainerCacheCredentials(t *testing.T) {
+func TestLoadDevcontainerCache(t *testing.T) {
 	t.Setenv("CONTROL_PLANE_URL", "https://api.example.com")
 	t.Setenv("WORKSPACE_ID", "ws-123")
-	t.Setenv("DEVCONTAINER_CACHE_ENABLED", "true")
-	t.Setenv("DEVCONTAINER_CACHE_REGISTRY", "registry.cloudflare.com")
-	t.Setenv("DEVCONTAINER_CACHE_USERNAME", "cache-user")
-	t.Setenv("DEVCONTAINER_CACHE_PASSWORD", "cache-password")
-	t.Setenv("DEVCONTAINER_CACHE_REF", "registry.cloudflare.com/acct/octo-repo:devcontainer-cache")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if !cfg.DevcontainerCacheEnabled {
-		t.Fatal("DevcontainerCacheEnabled = false, want true")
+	if cfg.DevcontainerCacheEnabled || cfg.DevcontainerCacheDir != "/var/lib/vm-agent/devcontainer-cache" ||
+		cfg.DevcontainerCacheDownloadTimeout != 3*time.Minute || cfg.DevcontainerCachePushTimeout != 10*time.Minute ||
+		cfg.DevcontainerCacheMinFreeBytes != 2<<30 {
+		t.Fatalf("unexpected defaults: %v %q %v %v %d", cfg.DevcontainerCacheEnabled, cfg.DevcontainerCacheDir,
+			cfg.DevcontainerCacheDownloadTimeout, cfg.DevcontainerCachePushTimeout, cfg.DevcontainerCacheMinFreeBytes)
 	}
-	if cfg.DevcontainerCacheRegistry != "registry.cloudflare.com" {
-		t.Fatalf("DevcontainerCacheRegistry = %q", cfg.DevcontainerCacheRegistry)
+
+	t.Setenv("DEVCONTAINER_CACHE_ENABLED", "true")
+	t.Setenv("DEVCONTAINER_CACHE_DIR", "/data/cache")
+	t.Setenv("DEVCONTAINER_CACHE_DOWNLOAD_TIMEOUT", "30s")
+	t.Setenv("DEVCONTAINER_CACHE_PUSH_TIMEOUT", "2m")
+	t.Setenv("DEVCONTAINER_CACHE_MIN_FREE_BYTES", "1024")
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load returned error: %v", err)
 	}
-	if cfg.DevcontainerCacheUsername != "cache-user" {
-		t.Fatalf("DevcontainerCacheUsername = %q", cfg.DevcontainerCacheUsername)
+	if !cfg.DevcontainerCacheEnabled || cfg.DevcontainerCacheDir != "/data/cache" ||
+		cfg.DevcontainerCacheDownloadTimeout != 30*time.Second || cfg.DevcontainerCachePushTimeout != 2*time.Minute ||
+		cfg.DevcontainerCacheMinFreeBytes != 1024 {
+		t.Fatalf("overrides were not applied: dir=%q download=%v", cfg.DevcontainerCacheDir, cfg.DevcontainerCacheDownloadTimeout)
 	}
-	if cfg.DevcontainerCachePassword != "cache-password" {
-		t.Fatalf("DevcontainerCachePassword = %q", cfg.DevcontainerCachePassword)
-	}
-	if cfg.DevcontainerCacheRef != "registry.cloudflare.com/acct/octo-repo:devcontainer-cache" {
-		t.Fatalf("DevcontainerCacheRef = %q", cfg.DevcontainerCacheRef)
+
+	t.Setenv("DEVCONTAINER_CACHE_MIN_FREE_BYTES", "2GB")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DEVCONTAINER_CACHE_MIN_FREE_BYTES") {
+		t.Fatalf("an unreadable size was accepted: %v", err)
 	}
 }
 
@@ -442,6 +447,9 @@ func TestSessionSnapshotOperationTimeoutDefault(t *testing.T) {
 	if cfg.SessionSnapshotOperationTimeout != DefaultSessionSnapshotOperationTimeout {
 		t.Fatalf("SessionSnapshotOperationTimeout=%v, want %v", cfg.SessionSnapshotOperationTimeout, DefaultSessionSnapshotOperationTimeout)
 	}
+	if cfg.SessionSnapshotHomeRetryTimeout != DefaultSessionSnapshotHomeRetryTimeout || cfg.SessionSnapshotHomeRetryInterval != DefaultSessionSnapshotHomeRetryInterval {
+		t.Fatalf("HOME retry = %s/%s, want defaults", cfg.SessionSnapshotHomeRetryTimeout, cfg.SessionSnapshotHomeRetryInterval)
+	}
 	if cfg.SessionSnapshotProgressReportInterval != DefaultSessionSnapshotProgressReportInterval {
 		t.Fatalf("SessionSnapshotProgressReportInterval=%v, want %v", cfg.SessionSnapshotProgressReportInterval, DefaultSessionSnapshotProgressReportInterval)
 	}
@@ -457,6 +465,8 @@ func TestSessionSnapshotOperationTimeoutOverride(t *testing.T) {
 	t.Setenv("CONTROL_PLANE_URL", "https://api.example.com")
 	t.Setenv("WORKSPACE_ID", "ws-123")
 	t.Setenv("SESSION_SNAPSHOT_OPERATION_TIMEOUT", "7m")
+	t.Setenv("SESSION_SNAPSHOT_HOME_RETRY_TIMEOUT", "12s")
+	t.Setenv("SESSION_SNAPSHOT_HOME_RETRY_INTERVAL", "80ms")
 	t.Setenv("SESSION_SNAPSHOT_PROGRESS_REPORT_INTERVAL", "3s")
 	t.Setenv("SESSION_SNAPSHOT_PROGRESS_REPORT_TIMEOUT", "750ms")
 	t.Setenv("SESSION_SNAPSHOT_UPLOAD_RESPONSE_HEADER_TIMEOUT", "90s")
@@ -467,6 +477,9 @@ func TestSessionSnapshotOperationTimeoutOverride(t *testing.T) {
 	}
 	if cfg.SessionSnapshotOperationTimeout != 7*time.Minute {
 		t.Fatalf("SessionSnapshotOperationTimeout=%v, want %v", cfg.SessionSnapshotOperationTimeout, 7*time.Minute)
+	}
+	if cfg.SessionSnapshotHomeRetryTimeout != 12*time.Second || cfg.SessionSnapshotHomeRetryInterval != 80*time.Millisecond {
+		t.Fatalf("HOME retry = %s/%s, want 12s/80ms", cfg.SessionSnapshotHomeRetryTimeout, cfg.SessionSnapshotHomeRetryInterval)
 	}
 	if cfg.SessionSnapshotProgressReportInterval != 3*time.Second {
 		t.Fatalf("SessionSnapshotProgressReportInterval=%v, want %v", cfg.SessionSnapshotProgressReportInterval, 3*time.Second)
@@ -729,47 +742,6 @@ func TestDeployRuntimeTimeoutOverride(t *testing.T) {
 	}
 	if cfg.DeployRuntimeTimeout != 7*time.Minute {
 		t.Fatalf("DeployRuntimeTimeout=%v, want %v", cfg.DeployRuntimeTimeout, 7*time.Minute)
-	}
-}
-
-func TestPTYOrphanGracePeriodDefaultDisabled(t *testing.T) {
-	t.Setenv("CONTROL_PLANE_URL", "https://api.example.com")
-	t.Setenv("WORKSPACE_ID", "ws-123")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.PTYOrphanGracePeriod != 0 {
-		t.Fatalf("PTYOrphanGracePeriod=%v, want 0", cfg.PTYOrphanGracePeriod)
-	}
-}
-
-func TestPTYOrphanGracePeriodOverride(t *testing.T) {
-	t.Setenv("CONTROL_PLANE_URL", "https://api.example.com")
-	t.Setenv("WORKSPACE_ID", "ws-123")
-	t.Setenv("PTY_ORPHAN_GRACE_PERIOD", "300")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.PTYOrphanGracePeriod != 5*time.Minute {
-		t.Fatalf("PTYOrphanGracePeriod=%v, want %v", cfg.PTYOrphanGracePeriod, 5*time.Minute)
-	}
-}
-
-func TestPTYCloseGracePeriodOverride(t *testing.T) {
-	t.Setenv("CONTROL_PLANE_URL", "https://api.example.com")
-	t.Setenv("WORKSPACE_ID", "ws-123")
-	t.Setenv("PTY_CLOSE_GRACE_PERIOD", "750ms")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.PTYCloseGracePeriod != 750*time.Millisecond {
-		t.Fatalf("PTYCloseGracePeriod=%v, want %v", cfg.PTYCloseGracePeriod, 750*time.Millisecond)
 	}
 }
 
@@ -1058,17 +1030,10 @@ func validConfig() *Config {
 		Port:                                    8080,
 		ControlPlaneURL:                         "https://api.example.com",
 		NodeID:                                  "node-1",
+		DevcontainerCacheDownloadTimeout:        DefaultDevcontainerCacheDownloadTimeout,
 		SessionMaxCount:                         100,
-		DefaultRows:                             24,
-		DefaultCols:                             80,
 		WSReadBufferSize:                        1024,
 		WSWriteBufferSize:                       1024,
-		TerminalWSMaxMessageBytes:               DefaultTerminalWSMaxMessageBytes,
-		TerminalWSReadTimeout:                   DefaultTerminalWSReadTimeout,
-		TerminalWSPingInterval:                  DefaultTerminalWSPingInterval,
-		TerminalWSMessageRate:                   DefaultTerminalWSMessageRate,
-		TerminalWSMessageBurst:                  DefaultTerminalWSMessageBurst,
-		TerminalSessionIDMaxLength:              DefaultTerminalSessionIDMaxLength,
 		GitCredentialTimeout:                    DefaultGitCredentialTimeout,
 		GitTokenTimeout:                         DefaultGitTokenTimeout,
 		GitTokenAttemptTimeout:                  DefaultGitTokenAttemptTimeout,
@@ -1090,6 +1055,8 @@ func validConfig() *Config {
 		MCPShortCommandTimeout:                  DefaultMCPShortCommandTimeout,
 		MCPDiffCommandTimeout:                   DefaultMCPDiffCommandTimeout,
 		MCPBuildPrepareTimeout:                  DefaultMCPBuildPrepareTimeout,
+		AgentCopyPrepareTimeout:                 DefaultAgentCopyPrepareTimeout,
+		AgentCopyInstallTimeout:                 DefaultAgentCopyInstallTimeout,
 		JWKSFetchTimeout:                        DefaultJWKSFetchTimeout,
 		ACPCredentialSyncTimeout:                DefaultACPCredentialSyncTimeout,
 		ACPRestartAttemptTimeout:                DefaultACPRestartAttemptTimeout,
@@ -1250,6 +1217,7 @@ func TestValidateOperationalTimeouts(t *testing.T) {
 		{"usage probe", func(cfg *Config) { cfg.ACPUsageProbeTimeout = 0 }, "ACP_USAGE_PROBE_TIMEOUT"},
 		{"harness activity debounce", func(cfg *Config) { cfg.ACPHarnessActivityReportDebounce = 0 }, "ACP_HARNESS_ACTIVITY_REPORT_DEBOUNCE"},
 		{"cache push", func(cfg *Config) { cfg.DevcontainerCachePushTimeout = 0 }, "DEVCONTAINER_CACHE_PUSH_TIMEOUT"},
+		{"cache free space", func(cfg *Config) { cfg.DevcontainerCacheMinFreeBytes = -1 }, "DEVCONTAINER_CACHE_MIN_FREE_BYTES"},
 		{"deploy preflight", func(cfg *Config) { cfg.DeployPreflightCommandTimeout = 0 }, "DEPLOY_PREFLIGHT_COMMAND_TIMEOUT"},
 		{"log stream ping write", func(cfg *Config) { cfg.LogStreamPingWriteTimeout = 0 }, "LOG_STREAM_PING_WRITE_TIMEOUT"},
 		{"workspace build queue depth low", func(cfg *Config) { cfg.WorkspaceBuildQueueDepth = 0 }, "WORKSPACE_BUILD_QUEUE_DEPTH"},
@@ -1505,36 +1473,6 @@ func TestValidateTLSPathsExist(t *testing.T) {
 	}
 }
 
-func TestValidateTerminalWSSettings(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name    string
-		mutate  func(*Config)
-		wantKey string
-	}{
-		{"max message bytes", func(cfg *Config) { cfg.TerminalWSMaxMessageBytes = 0 }, "TERMINAL_WS_MAX_MESSAGE_BYTES"},
-		{"read timeout", func(cfg *Config) { cfg.TerminalWSReadTimeout = 0 }, "TERMINAL_WS_READ_TIMEOUT"},
-		{"ping interval", func(cfg *Config) { cfg.TerminalWSPingInterval = 0 }, "TERMINAL_WS_PING_INTERVAL"},
-		{"ping interval below read timeout", func(cfg *Config) { cfg.TerminalWSPingInterval = cfg.TerminalWSReadTimeout }, "TERMINAL_WS_PING_INTERVAL"},
-		{"message rate", func(cfg *Config) { cfg.TerminalWSMessageRate = 0 }, "TERMINAL_WS_MESSAGE_RATE"},
-		{"message burst", func(cfg *Config) { cfg.TerminalWSMessageBurst = 0 }, "TERMINAL_WS_MESSAGE_BURST"},
-		{"session ID max length", func(cfg *Config) { cfg.TerminalSessionIDMaxLength = 0 }, "TERMINAL_SESSION_ID_MAX_LENGTH"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := validConfig()
-			tc.mutate(cfg)
-			err := cfg.Validate()
-			if err == nil {
-				t.Fatal("Validate() should return error for invalid terminal WS setting")
-			}
-			if !strings.Contains(err.Error(), tc.wantKey) {
-				t.Fatalf("expected %s error, got: %v", tc.wantKey, err)
-			}
-		})
-	}
-}
-
 func TestValidateSessionMaxCount(t *testing.T) {
 	t.Parallel()
 	cfg := validConfig()
@@ -1553,7 +1491,6 @@ func TestValidateMultipleErrors(t *testing.T) {
 	cfg := validConfig()
 	cfg.Port = -1
 	cfg.SessionMaxCount = 0
-	cfg.DefaultRows = 0
 	err := cfg.Validate()
 	if err == nil {
 		t.Fatal("Validate() should return error for multiple invalid fields")
@@ -1564,22 +1501,6 @@ func TestValidateMultipleErrors(t *testing.T) {
 	}
 	if !strings.Contains(errStr, "SESSION_MAX_COUNT") {
 		t.Errorf("expected SESSION_MAX_COUNT in error, got: %v", err)
-	}
-	if !strings.Contains(errStr, "DEFAULT_ROWS") {
-		t.Errorf("expected DEFAULT_ROWS in error, got: %v", err)
-	}
-}
-
-func TestValidateDefaultCols(t *testing.T) {
-	t.Parallel()
-	cfg := validConfig()
-	cfg.DefaultCols = 0
-	err := cfg.Validate()
-	if err == nil {
-		t.Fatal("Validate() should return error for DefaultCols = 0")
-	}
-	if !strings.Contains(err.Error(), "DEFAULT_COLS") {
-		t.Fatalf("expected DEFAULT_COLS error, got: %v", err)
 	}
 }
 

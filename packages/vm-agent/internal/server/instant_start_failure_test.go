@@ -30,6 +30,7 @@ func TestInstantRejectedACPProcess(t *testing.T) {
 		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
 		if err := decoder.Decode(&req); err != nil {
 			os.Exit(0)
@@ -45,6 +46,8 @@ func TestInstantRejectedACPProcess(t *testing.T) {
 			} else {
 				response["error"] = map[string]any{"code": -32000, "message": "Authentication required"}
 			}
+		} else if req.Method == "session/prompt" {
+			setInstantTestPromptResponse(req.Params, response)
 		} else {
 			response["result"] = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{}}
 		}
@@ -52,6 +55,35 @@ func TestInstantRejectedACPProcess(t *testing.T) {
 			os.Exit(2)
 		}
 	}
+}
+
+func setInstantTestPromptResponse(params json.RawMessage, response map[string]any) {
+	if appendInstantTestPrompt(params) != nil {
+		os.Exit(4)
+	}
+	if folder := os.Getenv("SAM_TEST_STATE_DENY_ON_PROMPT"); folder != "" {
+		if os.Chmod(folder, 0o500) != nil {
+			os.Exit(5)
+		}
+		response["error"] = map[string]any{"code": -32603, "message": "synthetic private-content-canary"}
+		return
+	}
+	response["result"] = map[string]any{"stopReason": "end_turn"}
+}
+
+// appendInstantTestPrompt records what the agent process received, one JSON line per prompt.
+func appendInstantTestPrompt(params json.RawMessage) error {
+	path := os.Getenv("SAM_TEST_INSTANT_PROMPT_LOG")
+	if path == "" {
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = file.Write(append(params, '\n'))
+	return err
 }
 
 func waitForInstantTestHandshakeBarrier() {
@@ -83,6 +115,9 @@ func (l instantRejectedACPLauncher) Start(cfg acp.ProcessConfig) (*acp.AgentProc
 	if l.acceptAuth {
 		cfg.EnvVars = append(cfg.EnvVars, "SAM_TEST_INSTANT_ACCEPT_AUTH=1")
 	}
+	if promptLog := os.Getenv("SAM_TEST_INSTANT_PROMPT_LOG"); promptLog != "" {
+		cfg.EnvVars = append(cfg.EnvVars, "SAM_TEST_INSTANT_PROMPT_LOG="+promptLog)
+	}
 	if l.handshakeBarrierURL != "" {
 		cfg.EnvVars = append(cfg.EnvVars, "SAM_TEST_INSTANT_HANDSHAKE_BARRIER="+l.handshakeBarrierURL)
 	}
@@ -90,11 +125,14 @@ func (l instantRejectedACPLauncher) Start(cfg acp.ProcessConfig) (*acp.AgentProc
 }
 
 type instantStartupScenario struct {
+	runtimeEnv                                                               []map[string]any
 	name, mode                                                               string
 	freshWorkspace, previousPrompt, previousACP, restored, sibling, retry503 bool
 	siblingDuringHandshake, stoppedSibling                                   bool
-	terminalDuringHandshake                                                  bool
+	holdHandshake                                                            bool
 	handleExtra                                                              func(http.ResponseWriter, *http.Request) bool
+	// beforeRetry503 runs while the first delivery is being refused (retry503).
+	beforeRetry503 func()
 }
 
 type instantStartupFixture struct {
@@ -102,6 +140,9 @@ type instantStartupFixture struct {
 	received         chan map[string]any
 	handshakeReached chan struct{}
 	releaseHandshake func()
+	// onAgentKey, when set, runs before the agent's credential is answered: agent selection is
+	// under way then, outside the host's lock, with the host starting.
+	onAgentKey atomic.Pointer[func()]
 }
 
 func TestInstantStartupFailureReportsTerminalTaskThroughStartEndpoint(t *testing.T) {
@@ -164,9 +205,13 @@ func newInstantStartupFixture(t *testing.T, tc instantStartupScenario) *instantS
 			<-releaseHandshake
 			io.WriteString(w, `{}`)
 		case strings.HasSuffix(r.URL.Path, "/agent-key"):
+			if hook := f.onAgentKey.Load(); hook != nil {
+				(*hook)()
+			}
 			io.WriteString(w, `{"apiKey":"test-only-invalid","credentialKind":"api-key","credentialProvider":"openai","providerMode":"direct"}`)
 		case strings.HasSuffix(r.URL.Path, "/runtime-assets"):
-			io.WriteString(w, `{"workspaceId":"workspace-1","envVars":[{"key":"SAM_CODEX_C2_CANDIDATE","value":"0"}],"files":[]}`)
+			env := append([]map[string]any{{"key": "SAM_CODEX_C2_CANDIDATE", "value": "0"}}, tc.runtimeEnv...)
+			_ = json.NewEncoder(w).Encode(map[string]any{"workspaceId": "workspace-1", "envVars": env, "files": []any{}})
 		case strings.HasSuffix(r.URL.Path, "/status/callback"):
 			f.receiveCallback(t, tc, w, r, &attempts)
 		default:
@@ -194,7 +239,7 @@ func newInstantStartupFixture(t *testing.T, tc instantStartupScenario) *instantS
 	s.config.ACPTerminalActivityReportBackoff = time.Millisecond
 	s.config.ACPActivityReportTimeout = time.Second
 	launcher := instantRejectedACPLauncher{}
-	if tc.siblingDuringHandshake || tc.terminalDuringHandshake {
+	if tc.siblingDuringHandshake || tc.holdHandshake {
 		launcher.handshakeBarrierURL = control.URL + "/handshake-barrier"
 	}
 	s.acpConfig = acp.GatewayConfig{ControlPlaneURL: control.URL, CallbackToken: "test-token", NodeID: "node-test", ProcessLauncher: launcher, ContainerWorkDir: bin, SettingsResolved: true, TerminalActivityReportAttempts: 1, ActivityReportTimeout: time.Second}
@@ -218,6 +263,9 @@ func (f *instantStartupFixture) receiveCallback(t *testing.T, tc instantStartupS
 	}
 	count := attempts.Add(1)
 	if count == 1 && tc.retry503 {
+		if tc.beforeRetry503 != nil {
+			tc.beforeRetry503()
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, `{"error":"temporary failure"}`)
 		return

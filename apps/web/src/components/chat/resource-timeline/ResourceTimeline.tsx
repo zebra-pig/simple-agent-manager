@@ -55,21 +55,20 @@ export function ResourceTimeline({ source }: Readonly<{ source: ResourceHistoryS
       case 'unsupported':
         return (
           <EmptyNotice title="Not recorded for Instant sessions">
-            Instant sessions run in a lightweight container that does not record CPU, memory or disk
-            usage yet. Sessions on a VM workspace record the full timeline.
+            Instant sessions run in a lightweight container that does not record resource usage yet.
           </EmptyNotice>
         );
       case 'expired':
         return (
           <EmptyNotice title="Detailed history has expired">
-            This session&apos;s CPU, memory and disk samples are older than the retention period and
-            have been deleted.
+            This session&apos;s resource samples are older than the retention period and have been
+            deleted.
           </EmptyNotice>
         );
       default:
         return (
           <EmptyNotice title="No resource samples yet">
-            The workspace samples CPU, memory and disk every few seconds and uploads them every{' '}
+            The workspace samples resources every few seconds and uploads them every{' '}
             {formatMinutes(indexQuery.data.uploadIntervalMs)}, so the first data appears about{' '}
             {formatMinutes(indexQuery.data.uploadIntervalMs)} after the session starts.
           </EmptyNotice>
@@ -106,7 +105,7 @@ function SessionSummary({
       </p>
       <p>
         Data until {formatDayTime(last)} · uploaded every {formatMinutes(index.uploadIntervalMs)}
-        {highWater > 0 && ` · kernel memory peak ${formatBytes(highWater)}`}
+        {highWater > 0 && ` · memory peak ${formatBytes(highWater)}`}
       </p>
       {index.completeness.kind === 'truncated' && (
         <p className="mt-1 flex items-start gap-1 text-warning-fg">
@@ -171,7 +170,8 @@ function TimelineBody({
         view.max,
         axis,
         data.aggregates,
-        index.completeness.kind === 'truncated'
+        index.completeness.kind === 'truncated',
+        data.networkTotals
       );
 
   const peaks = useMemo(
@@ -248,10 +248,16 @@ function TimelineBody({
         <summary className="cursor-pointer font-medium text-fg-primary">About this data</summary>
         <ul className="mt-2 list-disc space-y-1 pl-4">
           <li>
-            Sampled every {formatElapsed(index.sampleIntervalMs)} from the workspace
-            container&apos;s cgroup. It covers everything in the container, not one process.
+            Sampled every {formatElapsed(index.sampleIntervalMs)} from everything the chat runs, not
+            one process: the workspace container&apos;s cgroup, or on a Mac the processes of the
+            chat&apos;s own user. A Mac does not measure disk or out-of-memory kills.
           </li>
           <li>CPU is in cores: 1.0 means one core fully busy.</li>
+          <li>
+            Network counts bytes crossing the Linux workspace’s Docker interfaces. Received bytes
+            include replies to outbound requests. Rates and totals cover measured intervals only.
+            Gaps, older agents, host networking and Macs can leave traffic unmeasured.
+          </li>
           <li>
             Memory &ldquo;used&rdquo; is the working set the kernel cannot reclaim; &ldquo;incl.
             cache&rdquo; adds page cache it can drop under pressure. Size workspaces by

@@ -12,6 +12,7 @@ import type { RunNudgeWindow, RunReceiptFactsInput } from '@simple-agent-manager
 import {
   type AcpSessionEventActorType,
   type AcpSessionStatus,
+  type AgentMailboxMessage,
   type CheckpointEpisodeTransitionInput,
   type CreateCheckpointEpisodeInput,
   type IdeaUpdateNote,
@@ -60,6 +61,7 @@ import type * as commentContracts from './comment-contracts';
 import * as comments from './comments';
 import { stopTimedOutConversationWorkspaces } from './conversation-timeout';
 import * as durability from './durability-foundation';
+import { freshStartQueuedPrompt } from './fresh-start-queued-prompt';
 import * as groupedFtsCleanup from './grouped-fts-cleanup';
 import * as groupedFtsWallRecovery from './grouped-fts-wall-recovery';
 import * as ideaUpdates from './idea-updates';
@@ -114,6 +116,7 @@ import * as standingWatches from './project-standing-watches-storage';
 import type { AcceptedPromptDelivery, AcceptPromptDeliveryInput } from './prompt-delivery';
 import * as promptDelivery from './prompt-delivery';
 import { cancelUnissuedSessionPrompts } from './prompt-delivery-cancellation';
+import { labelInitialAttachmentDelivery } from './prompt-delivery-transcript';
 import {
   type ProviderLimitAttentionResult,
   syncProviderLimitAttention,
@@ -160,6 +163,7 @@ import {
 import * as storageReliefMeasurement from './storage-relief-measurement';
 import * as storageSafety from './storage-safety';
 import { readStorageSafetyMeta, writeStorageSafetyMeta } from './storage-safety-meta';
+import { SummarySyncScheduler } from './summary-sync-schedule';
 import { readTaskAcpLivenessSignals } from './task-acp-liveness-signals';
 import { resolveTaskWaitConfig } from './task-wait-config';
 import { processTaskWaits } from './task-wait-supervisor';
@@ -205,7 +209,14 @@ export class ProjectData extends DurableObject<Env> {
   /** The scheduler memory as last written, so an unchanged recalculation writes nothing. */
   private persistedAlarmSchedule: string | null = null;
   private alarmSchedulingFailed = false;
-  private summarySyncTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Debounces the summary sync, with a maximum wait (`summary-sync-schedule.ts`). */
+  private summarySync = new SummarySyncScheduler(async () => {
+    try {
+      await this.runSummarySyncLocked();
+    } catch (err) {
+      log.error('summary_sync_to_d1_failed', serializeError(err));
+    }
+  });
   /** Serializes summary syncs — see `runSummarySyncLocked` (rule 45). */
   private wakeReadyLock: Promise<unknown> = Promise.resolve();
   private summarySyncLock: Promise<unknown> = Promise.resolve();
@@ -530,6 +541,9 @@ export class ProjectData extends DurableObject<Env> {
    * nine alarm sources, so paying it per candidate is an N x full recompute
    * inside a single alarm tick (.claude/rules/47). A deferring caller MUST
    * recompute once when its batch completes.
+   * @param options.explanation Says in an active chat why SAM ends it. It comes before the stop,
+   * because readers leave the live connection when a chat ends, and in the same call, so that a
+   * chat never says it ended when nothing tried to end it. A repeat with the same id adds nothing.
    */
   async stopSession(
     sessionId: string,
@@ -537,8 +551,25 @@ export class ProjectData extends DurableObject<Env> {
       deferAlarm?: boolean;
       source?: 'workspace_eviction_finalization';
       guard?: sessions.SessionIdentityGuard;
+      explanation?: sessions.SessionStopExplanation;
     } = {}
   ): Promise<boolean> {
+    if (options.explanation && sessionReads.getSession(this.sql, sessionId)?.status === 'active') {
+      const { messageId, content, toolMetadata } = options.explanation;
+      try {
+        await this.persistMessage(
+          sessionId,
+          'system',
+          content,
+          toolMetadata,
+          messageId,
+          options.guard
+        );
+      } catch (error) {
+        // A chat that cannot take the explanation must still end.
+        log.warn('session_stop_explanation_failed', { sessionId, ...serializeError(error) });
+      }
+    }
     let result: ReturnType<typeof sessions.stopSession>;
     try {
       result = sessions.stopSession(this.sql, sessionId, options.guard, options);
@@ -908,6 +939,30 @@ export class ProjectData extends DurableObject<Env> {
     return stats;
   }
 
+  async recordInitialAttachmentDelivery(
+    sessionId: string,
+    workspaceId: string,
+    deliveryState: 'failed' | 'queued'
+  ): Promise<void> {
+    await this.withArchiveTranscriptLock(() => {
+      const messageId = labelInitialAttachmentDelivery(
+        this.sql,
+        sessionId,
+        workspaceId,
+        deliveryState
+      );
+      if (messageId)
+        this.broadcastEvent(
+          'mailbox.delivery_updated',
+          {
+            promptMessageId: messageId,
+            deliveryState,
+          },
+          sessionId
+        );
+    });
+  }
+
   async persistMessage(
     sessionId: string,
     role: string,
@@ -1015,6 +1070,11 @@ export class ProjectData extends DurableObject<Env> {
     return this.withArchiveTranscriptLock(() =>
       durability.acceptPromptDelivery(this.sql, this.env, this.durabilityHooks(), input)
     );
+  }
+
+  /** The person's queued message a wake's fresh agent start carries (`fresh-start-queued-prompt.ts`). */
+  async getFreshStartQueuedPrompt(targetSessionId: string): Promise<AgentMailboxMessage | null> {
+    return freshStartQueuedPrompt(this.sql, targetSessionId);
   }
 
   async registerTaskWait(input: taskWaits.RegisterTaskWaitInput) {
@@ -2920,9 +2980,6 @@ export class ProjectData extends DurableObject<Env> {
     this.broadcastEvent('session.agent_completed', { sessionId, agentCompletedAt: now }, sessionId);
   }
 
-  updateTerminalActivity(workspaceId: string, sessionId: string | null): void {
-    activity.updateTerminalActivity(this.sql, workspaceId, sessionId);
-  }
   cleanupWorkspaceActivity(workspaceId: string): void {
     activity.cleanupWorkspaceActivity(this.sql, workspaceId);
   }
@@ -3441,6 +3498,7 @@ export class ProjectData extends DurableObject<Env> {
       runtimeWorkSource?: string;
       runtimeWorkProgressAt?: number | null;
       steeringSupported?: boolean;
+      agentRestartStartedAt?: number | null;
     }
   ): Promise<ActivityReportOutcome> {
     return durability.reportActivity(this.sql, this.durabilityHooks(), sessionId, activity, extra);
@@ -3448,6 +3506,11 @@ export class ProjectData extends DurableObject<Env> {
 
   getSessionState(sessionId: string) {
     return sessionState.getSessionState(this.sql, sessionId);
+  }
+
+  /** Whether the machine ever reported a prompt for this chat (`chatPromptEverReported`). */
+  chatPromptEverReported(chatSessionId: string): boolean {
+    return sessionState.chatPromptEverReported(this.sql, chatSessionId);
   }
 
   /** Awake chats whose agent is mid-turn (the Project Overview's Running now). */
@@ -4530,23 +4593,14 @@ export class ProjectData extends DurableObject<Env> {
   }
 
   private scheduleSummarySync(): void {
-    const debounceMs = parseInt(this.env.DO_SUMMARY_SYNC_DEBOUNCE_MS || '5000', 10);
-    if (this.summarySyncTimer !== null) clearTimeout(this.summarySyncTimer);
-    this.summarySyncTimer = setTimeout(async () => {
-      this.summarySyncTimer = null;
-      try {
-        await this.runSummarySyncLocked();
-      } catch (err) {
-        log.error('summary_sync_to_d1_failed', serializeError(err));
-      }
-    }, debounceMs);
+    this.summarySync.schedule(this.env.DO_SUMMARY_SYNC_DEBOUNCE_MS);
   }
 
   /**
    * Serializes the summary sync's read → D1-write critical section.
    *
    * The debounce timer only stops two PENDING timers from coexisting — it does
-   * nothing once a callback has started, because `summarySyncTimer` is nulled at
+   * nothing once a callback has started, because the scheduler's timer is cleared at
    * the top of the callback and a fresh timer can be armed immediately. So two
    * syncs could overlap across their `await`s, and a Durable Object does NOT
    * serialize across `await` (rule 45). Both would read the DO's session rows at

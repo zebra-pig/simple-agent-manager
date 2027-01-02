@@ -3,13 +3,16 @@ import type { drizzle } from 'drizzle-orm/d1';
 
 import * as schema from '../db/schema';
 import type { Env } from '../env';
+import { log, serializeError } from '../lib/logger';
 import { sanitizeSnapshotDiagnosticText } from './secret-redaction';
+import { deleteKeptSavesForChat, isSaveKept } from './session-kept-saves';
 import { sleptFallbackRecord } from './session-sleep-episode';
 import { abandonSessionSnapshotCapture } from './session-sleep-fallback-state';
 import {
+  askedByCurrentRuntime,
+  assertAskedByCurrentRuntime,
   buildSessionSnapshotR2Key,
   type CompleteSessionSnapshotInput,
-  getSessionSnapshotConfig,
   sessionLifecycleError,
   type SessionSnapshotArtifact,
   type SessionSnapshotManifest,
@@ -18,6 +21,7 @@ import {
   deleteAbandonedSessionSnapshotObjects,
   sessionSnapshotCaptureKeys,
 } from './session-snapshot-capture-cleanup';
+import { resolveSessionSnapshotLimits } from './session-snapshot-limits';
 import { scheduleSessionSnapshotSleep } from './session-snapshot-sleep-lifecycle';
 import type { WorkspaceDeletionIdentity } from './workspace-deletion';
 
@@ -122,6 +126,13 @@ export async function deleteSessionSnapshotState(
     await db.insert(schema.sessionSnapshots).values(snapshot).onConflictDoNothing();
     throw error;
   }
+  if (snapshot.projectId) {
+    await deleteKeptSavesForChat(env, {
+      chatSessionId,
+      projectId: snapshot.projectId,
+      userId: snapshot.userId,
+    });
+  }
   return true;
 }
 
@@ -139,6 +150,7 @@ export async function completeSessionSnapshot(
   const current = await db
     .select({
       captureGeneration: schema.sessionSnapshots.captureGeneration,
+      snapshotGeneration: schema.sessionSnapshots.snapshotGeneration,
       homeR2Key: schema.sessionSnapshots.homeR2Key,
       wipR2Key: schema.sessionSnapshots.wipR2Key,
       manifestR2Key: schema.sessionSnapshots.manifestR2Key,
@@ -199,25 +211,45 @@ export async function completeSessionSnapshot(
               ELSE ${schema.sessionSnapshots.cleanupIdentityJson} END`,
           }
         : {}),
-      expiresAt: snapshotExpiry(completedAt, getSessionSnapshotConfig(env).ttlDays),
+      expiresAt: snapshotExpiry(completedAt, (await resolveSessionSnapshotLimits(env)).ttlDays),
       updatedAt: completedAt.toISOString(),
     })
     .where(
       and(
         eq(schema.sessionSnapshots.chatSessionId, input.chatSessionId),
         eq(schema.sessionSnapshots.captureGeneration, captureGeneration),
+        askedByCurrentRuntime(input),
         input.expectedStartupFailureIntentJson !== undefined
           ? sql`${schema.sessionSnapshots.startupFailureIntentJson} IS ${input.expectedStartupFailureIntentJson}`
           : undefined
       )
     );
   if (!(completed.meta.changes ?? 0)) {
+    await assertAskedByCurrentRuntime(db, input);
     throw new Error('Snapshot completion lost its capture-generation claim');
   }
 
+  // A wake that could not restore the replaced generation keeps it, so its work can be recovered.
+  // If that cannot be read, leave the objects: unlike their storage cost, a deleted one is final.
+  const replacedIsKept = await isSaveKept(
+    env,
+    input.chatSessionId,
+    current?.snapshotGeneration
+  ).catch((error) => {
+    log.error('session_snapshot.replaced_objects_left', {
+      chatSessionId: input.chatSessionId,
+      generation: current?.snapshotGeneration,
+      ...serializeError(error),
+    });
+    return true;
+  });
   const oldKeys = [current?.homeR2Key, current?.wipR2Key, current?.manifestR2Key].filter(
     (key): key is string =>
-      Boolean(key) && key !== homeR2Key && key !== wipR2Key && key !== manifestR2Key
+      !replacedIsKept &&
+      Boolean(key) &&
+      key !== homeR2Key &&
+      key !== wipR2Key &&
+      key !== manifestR2Key
   );
   // A degraded completion can leave an artifact this generation uploaded
   // unrecorded (for example a HOME upload whose capture then failed). Nothing

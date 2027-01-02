@@ -59,8 +59,11 @@ export function useWorkspaceNavigation(
   navigate: NavigateFunction,
   searchParams: URLSearchParams,
   workspaceUrl: string | undefined,
-  terminalToken: string | null,
-  isRunning: boolean
+  connectionToken: string | null,
+  isRunning: boolean,
+  /** While true (Stop waiting for its answer) no git status or worktree read is made; what is
+   * shown stays, and both are read again at once when it clears. */
+  machineReadsPaused = false
 ): UseWorkspaceNavigationResult {
   const worktreeParam = searchParams.get('worktree');
   const activeWorktree = worktreeParam || null;
@@ -82,31 +85,38 @@ export function useWorkspaceNavigation(
 
   // ── Git status polling ──
   useEffect(() => {
-    if (!workspaceUrl || !terminalToken || !id || !isRunning) {
+    if (!workspaceUrl || !connectionToken || !id || !isRunning) {
       setGitStatus(null);
       setGitChangeCount(0);
       setGitStatusStale(false);
       return;
     }
+    // Keep what is shown; this effect runs again, and reads at once, when the pause ends.
+    if (machineReadsPaused) return;
 
-    let disposed = false;
+    // Disposal (a pause, a new worktree, leaving the page) cancels the read in flight and any
+    // retry still waiting, so nothing reads the machine for a view that is gone.
+    const controller = new AbortController();
+    const { signal } = controller;
 
     const fetchGitStatus = async (retryOnFailure: boolean) => {
       const delays = retryOnFailure ? GIT_STATUS_RETRY_DELAYS_MS : [];
       const attempts = delays.length + 1;
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
+      for (let attempt = 0; attempt < attempts && !signal.aborted; attempt += 1) {
         try {
           const status = await getGitStatus(
             workspaceUrl,
             id,
-            terminalToken,
-            activeWorktree ?? undefined
+            connectionToken,
+            activeWorktree ?? undefined,
+            signal
           );
-          if (!disposed) applyGitStatus(status);
+          if (!signal.aborted) applyGitStatus(status);
           return;
         } catch {
+          if (signal.aborted) return;
           if (attempt === attempts - 1) {
-            if (!disposed) markGitStatusStale();
+            markGitStatusStale();
             return;
           }
           const delay = delays[attempt] ?? 0;
@@ -121,14 +131,15 @@ export function useWorkspaceNavigation(
     }, GIT_STATUS_POLL_INTERVAL_MS);
 
     return () => {
-      disposed = true;
+      controller.abort();
       clearInterval(interval);
     };
   }, [
     workspaceUrl,
-    terminalToken,
+    connectionToken,
     id,
     isRunning,
+    machineReadsPaused,
     activeWorktree,
     applyGitStatus,
     markGitStatusStale,
@@ -140,35 +151,42 @@ export function useWorkspaceNavigation(
   const [remoteBranches, setRemoteBranches] = useState<Array<{ name: string }>>([]);
   const [remoteBranchesLoading, setRemoteBranchesLoading] = useState(false);
 
-  const refreshWorktrees = useCallback(async () => {
-    if (!id || !workspaceUrl || !terminalToken || !isRunning) return;
-    try {
-      setWorktreeLoading(true);
-      const response = await getWorktrees(workspaceUrl, id, terminalToken);
-      setWorktrees(response.worktrees ?? []);
-    } catch {
-      setWorktrees([]);
-    } finally {
-      setWorktreeLoading(false);
-    }
-  }, [id, workspaceUrl, terminalToken, isRunning]);
+  const loadWorktrees = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!id || !workspaceUrl || !connectionToken || !isRunning || machineReadsPaused) return;
+      try {
+        setWorktreeLoading(true);
+        const response = await getWorktrees(workspaceUrl, id, connectionToken, signal);
+        if (!signal?.aborted) setWorktrees(response.worktrees ?? []);
+      } catch {
+        // A failed or cancelled read keeps what is shown, as the other machine reads do.
+      } finally {
+        setWorktreeLoading(false);
+      }
+    },
+    [id, workspaceUrl, connectionToken, isRunning, machineReadsPaused]
+  );
+  // The public refresh takes no arguments, so an event passed to it cannot become a signal.
+  const refreshWorktrees = useCallback(() => loadWorktrees(), [loadWorktrees]);
 
   const fetchRemoteBranches = useCallback(async () => {
-    if (!id || !workspaceUrl || !terminalToken || !isRunning) return;
+    if (!id || !workspaceUrl || !connectionToken || !isRunning || machineReadsPaused) return;
     try {
       setRemoteBranchesLoading(true);
-      const response = await getGitBranches(workspaceUrl, id, terminalToken);
+      const response = await getGitBranches(workspaceUrl, id, connectionToken);
       setRemoteBranches(response.branches ?? []);
     } catch {
       setRemoteBranches([]);
     } finally {
       setRemoteBranchesLoading(false);
     }
-  }, [id, workspaceUrl, terminalToken, isRunning]);
+  }, [id, workspaceUrl, connectionToken, isRunning, machineReadsPaused]);
 
   useEffect(() => {
-    void refreshWorktrees();
-  }, [refreshWorktrees]);
+    const controller = new AbortController();
+    void loadWorktrees(controller.signal);
+    return () => controller.abort();
+  }, [loadWorktrees]);
 
   // Reset worktree URL param if active worktree no longer exists
   useEffect(() => {
@@ -326,23 +344,25 @@ export function useWorkspaceNavigation(
 
   const handleCreateWorktree = useCallback(
     async (request: { branch: string; createBranch: boolean; baseBranch?: string }) => {
-      if (!id || !workspaceUrl || !terminalToken) return;
-      await createWorktree(workspaceUrl, id, terminalToken, request);
+      if (!id || !workspaceUrl || !connectionToken) return;
+      await createWorktree(workspaceUrl, id, connectionToken, request);
       await refreshWorktrees();
     },
-    [id, workspaceUrl, terminalToken, refreshWorktrees]
+    [id, workspaceUrl, connectionToken, refreshWorktrees]
   );
 
   const handleRemoveWorktree = useMemo(() => {
     return async (path: string, force: boolean) => {
-      if (!id || !workspaceUrl || !terminalToken) return;
-      await removeWorktree(workspaceUrl, id, terminalToken, path, force);
+      if (!id || !workspaceUrl || !connectionToken) return;
+      await removeWorktree(workspaceUrl, id, connectionToken, path, force);
+      // The machine removed it, so it leaves the list now; a refresh that fails keeps the rest.
+      setWorktrees((current) => current.filter((worktree) => worktree.path !== path));
       if (activeWorktree === path) {
         handleSelectWorktree(null);
       }
       await refreshWorktrees();
     };
-  }, [id, workspaceUrl, terminalToken, activeWorktree, handleSelectWorktree, refreshWorktrees]);
+  }, [id, workspaceUrl, connectionToken, activeWorktree, handleSelectWorktree, refreshWorktrees]);
 
   return {
     gitStatus,

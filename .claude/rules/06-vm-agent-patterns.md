@@ -11,7 +11,7 @@ paths:
 
 When the VM agent needs to make critical HTTP calls to the control plane (e.g., `/request-shutdown`):
 
-1. **Make the call BEFORE local shutdown** — `srv.Stop()` tears down the HTTP server, PTY sessions, and idle detector. Network calls after this may fail.
+1. **Make the call BEFORE local shutdown** — `srv.Stop()` tears down the HTTP server, agent sessions and reporters. Network calls after this may fail.
 2. **Always use retry logic with backoff** — A single HTTP call is never reliable enough. Use 3 attempts with 5-second delays.
 3. **Log response bodies on failure** — Status codes alone are insufficient. Always read and log `resp.Body` on non-2xx responses.
 4. **Never rely solely on the VM to clean itself up** — The control plane MUST have a fallback mechanism.
@@ -22,6 +22,15 @@ When the VM agent needs to make critical HTTP calls to the control plane (e.g., 
 - `systemctl disable` only prevents boot-time auto-start, NOT runtime restarts
 - `systemctl mask` requires `daemon-reload` to take effect on a running service
 - **Solution**: Block forever with `select {}` after requesting shutdown. The VM will be deleted externally.
+- A stop ends only when every process in the unit's cgroup is gone, not when the agent is. The
+  devcontainer CLI leaves an attached `docker run --sig-proxy=false` client there, and that client
+  ignores SIGTERM: until 2026-12-28 a stop or crash waited the full 90 s for it. The unit sets
+  `KillMode=mixed` (`packages/cloud-init/src/template.ts`). Measure a changed unit on a real VM, from
+  the journal's stop and start lines, with a workspace whose container the running agent started: an
+  idle VM, and an agent that was restarted already, have no such client
+- What the agent started is killed with it and cannot clean up. Work that a later start would take
+  for finished needs a mark on disk until it is (`unfinishedCloneFile` in
+  `packages/vm-agent/internal/bootstrap/workspace_dir_reset.go`)
 
 ## Defense-in-Depth for Async Operations
 

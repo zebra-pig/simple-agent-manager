@@ -5,6 +5,9 @@ const recoveryMocks = vi.hoisted(() => ({
   loadLiveAuthority: vi.fn(),
   persistLiveResumed: vi.fn(),
   transcriptStart: vi.fn(),
+  recoveryPointStart: vi.fn(),
+  failedRestoreStart: vi.fn(),
+  startWithQueuedPrompt: vi.fn(),
   persistRecovering: vi.fn(),
   persistRecovered: vi.fn(),
   persistFailed: vi.fn(),
@@ -45,6 +48,9 @@ vi.mock('../../../src/durable-objects/vm-agent-container-recovery-failure', () =
 
 vi.mock('../../../src/services/instant-transcript-fallback', () => ({
   instantTranscriptFallbackStart: recoveryMocks.transcriptStart,
+  instantRecoveryPointStart: recoveryMocks.recoveryPointStart,
+  instantFailedRestoreStart: recoveryMocks.failedRestoreStart,
+  instantStartWithQueuedPrompt: recoveryMocks.startWithQueuedPrompt,
 }));
 
 vi.mock('../../../src/services/container-wake-commit', () => ({
@@ -78,14 +84,19 @@ vi.mock('../../../src/durable-objects/vm-agent-container-runtime', async (import
   };
 });
 
+import * as schema from '../../../src/db/schema';
 import { VmAgentContainer } from '../../../src/durable-objects/vm-agent-container';
 import {
   RUNTIME_RECOVERY_DEGRADED_MESSAGE,
   type RuntimeRecoveryState,
 } from '../../../src/durable-objects/vm-agent-container-recovery';
+import { SAM_TOOLS_AUTH_KEY } from '../../../src/durable-objects/vm-agent-container-sam-tools-forward';
 import type { Env } from '../../../src/env';
 import { buildAcpInteractionRuntimeConfig } from '../../../src/services/acp-interaction-runtime-config';
+import { invalidateAdminSettings, updateAdminSettings } from '../../../src/services/admin-settings';
 import { SessionRecoveryAuthorityRevokedError } from '../../../src/services/session-recovery-authority';
+import { createAdminSettingsEnv } from '../../helpers/admin-settings-env';
+import { createSchemaTables } from '../../helpers/sqlite-d1';
 
 const launchConfig = {
   nodeId: 'node-1',
@@ -234,7 +245,7 @@ function makeRecoveryFake(input?: {
           input?.createResponse ?? Response.json({ sessionId: 'agent-session-1' }, { status: 201 })
         );
       return (
-        input?.restoreResponse ??
+        input?.restoreResponse?.clone() ??
         Response.json({ status: 'restored', degradation: 'none', skipped: [] })
       );
     }),
@@ -273,6 +284,8 @@ function callProxyHttp(fake: unknown, request: Request): Promise<Response> {
 beforeEach(() => {
   vi.clearAllMocks();
   recoveryMocks.transcriptStart.mockResolvedValue(null);
+  recoveryMocks.startWithQueuedPrompt.mockImplementation(async (_env, _input, start) => start);
+  recoveryMocks.recoveryPointStart.mockResolvedValue(null);
   recoveryMocks.loadContext.mockResolvedValue(runtimeContext);
   recoveryMocks.loadLiveAuthority.mockResolvedValue({
     status: 'stopped',
@@ -305,10 +318,140 @@ beforeEach(() => {
       { name: 'sam-mcp', url: 'https://api.example.test/mcp', token: 'fresh-restore-mcp-token' },
     ],
     revoke: recoveryMocks.revokeRestoreMcp,
+    token: 'fresh-restore-mcp-token',
   });
 });
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('SAM tools auth on wake', () => {
+  const endedEntry = [{ agentSessionId: 'ended-session', token: 'ended-token' }];
+  const internalEntry = {
+    name: 'sam-mcp',
+    url: 'http://sam-tools.internal/s/agent-session-1/mcp',
+    token: 'sam-slot-stand-in.internal',
+  };
+  let settings: ReturnType<typeof createAdminSettingsEnv>;
+
+  beforeEach(async () => {
+    settings = createAdminSettingsEnv({ BASE_DOMAIN: 'example.test' });
+    createSchemaTables(settings.sqlite, [schema.mcpConnections]);
+    invalidateAdminSettings(settings.env);
+    // The real preparation: it mints and stores the woken session's token and builds its entry.
+    const actual = await vi.importActual<
+      typeof import('../../../src/services/session-restore-mcp')
+    >('../../../src/services/session-restore-mcp');
+    recoveryMocks.prepareRestoreMcp.mockImplementation(actual.prepareSessionRestoreMcp);
+  });
+  afterEach(() => settings.sqlite.close());
+
+  /**
+   * Wakes the container; returns every body sent into it and the one token SAM minted.
+   * `running`: the previous container never went away, so the start finds it running.
+   */
+  async function wake(
+    capabilities: Record<string, unknown>,
+    { running = false, recorded = endedEntry as unknown[] } = {}
+  ) {
+    const { fake, values } = makeRecoveryFake({
+      capabilityResponse: Response.json({
+        sessionRuntimeContract: { supported: true, version: 1 },
+        ...capabilities,
+      }),
+    });
+    Object.assign(fake.env, settings.env);
+    values.set(SAM_TOOLS_AUTH_KEY, recorded);
+    fake.ctx.container.running = running;
+    fake.startRuntime.mockImplementation(async () => {
+      fake.ctx.container.running = true;
+    });
+    let recordedAtCreate: unknown;
+    const sent = new Map<string, string>();
+    const containerFetch = fake.containerFetch.getMockImplementation()!;
+    fake.containerFetch.mockImplementation(async (request: Request) => {
+      const step = new URL(request.url).pathname.split('/').at(-1)!;
+      sent.set(step, await request.clone().text());
+      if (step === 'agent-sessions') recordedAtCreate = values.get(SAM_TOOLS_AUTH_KEY);
+      return containerFetch(request);
+    });
+
+    expect(await callEnsureAwake(fake)).toMatchObject({ ok: true, status: 'running' });
+
+    const { keys } = await settings.env.KV.list({ prefix: 'mcp:' });
+    expect(keys).toHaveLength(1);
+    return { recordedAtCreate, sent, token: keys[0]!.name.slice('mcp:'.length) };
+  }
+  const deliveredEntry = (sent: Map<string, string>) =>
+    JSON.parse(sent.get('agent-sessions')!).mcpServers[0];
+
+  it('restore: sends the address and records only the fresh token, before the session exists', async () => {
+    const { recordedAtCreate, sent, token } = await wake({ samToolsLocalAddress: true });
+
+    expect(recordedAtCreate).toEqual([{ agentSessionId: 'agent-session-1', token }]);
+    expect(deliveredEntry(sent)).toEqual(internalEntry);
+    expect([...sent.keys()]).toEqual([
+      'agent-capabilities',
+      'workspaces',
+      'agent-sessions',
+      'restore',
+    ]);
+    expect([...sent.values()].join()).not.toContain(token);
+  });
+
+  it('fresh start: sends the address and never the token', async () => {
+    recoveryMocks.transcriptStart.mockImplementation(async (_env, input) => ({
+      agentType: 'codex',
+      mcpServers: input.mcpServers,
+    }));
+    const { sent, token } = await wake({ samToolsLocalAddress: true });
+
+    expect(JSON.parse(sent.get('start')!).mcpServers).toEqual([internalEntry]);
+    expect([...sent.values()].join()).not.toContain(token);
+  });
+
+  it('an image without the capability gets the direct entry and records nothing', async () => {
+    const { recordedAtCreate, sent, token } = await wake({});
+
+    expect(recordedAtCreate).toEqual([]);
+    expect(deliveredEntry(sent)).toEqual({
+      name: 'sam-mcp',
+      url: 'https://api.example.test/mcp',
+      token,
+    });
+  });
+
+  it('a container still running on the address keeps it, whatever it answers now', async () => {
+    const { recordedAtCreate, sent, token } = await wake({}, { running: true });
+
+    expect(recordedAtCreate).toEqual([{ agentSessionId: 'agent-session-1', token }]);
+    expect(deliveredEntry(sent)).toEqual(internalEntry);
+    expect([...sent.values()].join()).not.toContain(token);
+  });
+
+  it('a container still running with nothing recorded is an older image: direct entry', async () => {
+    const { recordedAtCreate, sent, token } = await wake({}, { running: true, recorded: [] });
+
+    expect(recordedAtCreate).toEqual([]);
+    expect(deliveredEntry(sent)).toMatchObject({ url: 'https://api.example.test/mcp', token });
+  });
+
+  it.each([
+    ['a new container', false],
+    ['a container still running on the address', true],
+  ])('the setting off gives the direct entry and records nothing: %s', async (_name, running) => {
+    await updateAdminSettings(settings.env, {
+      changes: [{ name: 'chat.instantSamToolsLocalAddressEnabled', value: false }],
+      actorUserId: 'admin',
+    });
+    const { recordedAtCreate, sent, token } = await wake(
+      { samToolsLocalAddress: true },
+      { running }
+    );
+
+    expect(recordedAtCreate).toEqual([]);
+    expect(deliveredEntry(sent)).toMatchObject({ url: 'https://api.example.test/mcp', token });
+  });
+});
 
 describe('VmAgentContainer snapshot recovery state machine', () => {
   it('signals only the committed Instant incarnation after D1 and lifecycle are running', async () => {
@@ -728,6 +871,31 @@ describe('VmAgentContainer snapshot recovery state machine', () => {
     expect(values.get('lifecycleStatus')).toBe('running');
   });
 
+  it("sends the person's queued message as the fresh start, checked against this container", async () => {
+    const { fake } = makeRecoveryFake();
+    const fresh = { protocolVersion: 1, initialPrompt: 'Rebuild', deliveryId: 'sleep-fallback-1' };
+    const carried = {
+      ...fresh,
+      initialPrompt: 'Did CI pass?',
+      queuedPrompt: true,
+      deliveryId: 'q-1',
+    };
+    recoveryMocks.transcriptStart.mockResolvedValue(fresh);
+    recoveryMocks.startWithQueuedPrompt.mockResolvedValue(carried);
+    await expect(callEnsureAwake(fake)).resolves.toEqual({ ok: true, status: 'running' });
+    const requests = fake.containerFetch.mock.calls.map(([request]) => request as Request);
+    const started = requests.find((request) => new URL(request.url).pathname.endsWith('/start'));
+    await expect(started!.json()).resolves.toEqual(carried);
+    // It decides from the capabilities this live container advertised, not from a deploy.
+    const [, input, start, capabilities] = recoveryMocks.startWithQueuedPrompt.mock.calls[0]!;
+    expect(input).toMatchObject({
+      chatSessionId: expect.any(String),
+      projectId: expect.any(String),
+    });
+    expect(start).toEqual(fresh);
+    expect(capabilities).toMatchObject({ sessionRuntimeContract: { supported: true } });
+  });
+
   it.each(['stopping', 'stopped'])(
     'does not fresh-start after lifecycle becomes %s',
     async (status) => {
@@ -782,6 +950,94 @@ describe('VmAgentContainer snapshot recovery state machine', () => {
     expect(recoveryMocks.commitWake).not.toHaveBeenCalled();
   });
 
+  describe('when the restore itself reports degraded', () => {
+    const answer = { status: 'degraded', restoredParts: { home: true, repository: false } };
+    const fresh = { protocolVersion: 1, initialPrompt: 'Continue', deliveryId: 'failed-restore' };
+    const paths = (fake: { containerFetch: { mock: { calls: unknown[][] } } }) =>
+      fake.containerFetch.mock.calls.map(([request]) =>
+        new URL((request as Request).url).pathname.split('/').at(-1)!
+      );
+
+    it('retries the restore, then keeps the save and starts a fresh agent on the last attempt', async () => {
+      // Two is the least a deployment can configure (`getCfContainerConfig`).
+      const { fake, values } = makeRecoveryFake({
+        maxAttempts: 2,
+        restoreResponse: Response.json(answer),
+      });
+      recoveryMocks.failedRestoreStart.mockResolvedValue(fresh);
+
+      expect(await callEnsureAwake(fake)).toMatchObject({ ok: false, status: 'degraded' });
+      expect(recoveryMocks.failedRestoreStart).not.toHaveBeenCalled();
+      await expect(callEnsureAwake(fake)).resolves.toEqual({ ok: true, status: 'running' });
+
+      expect(paths(fake).filter((path) => path === 'restore')).toHaveLength(2);
+      expect(recoveryMocks.failedRestoreStart).toHaveBeenCalledTimes(1);
+
+      expect(recoveryMocks.failedRestoreStart).toHaveBeenCalledWith(
+        fake.env,
+        expect.objectContaining({
+          chatSessionId: 'chat-1',
+          projectId: 'project-1',
+          userId: 'user-1',
+          agentSessionId: 'agent-session-1',
+        }),
+        answer
+      );
+      expect(paths(fake).slice(-2)).toEqual(['restore', 'start']);
+      const start = fake.containerFetch.mock.calls.at(-1)![0] as Request;
+      await expect(start.json()).resolves.toEqual(fresh);
+      expect(recoveryMocks.commitWake).toHaveBeenCalledTimes(1);
+      expect(recoveryMocks.persistFailed).not.toHaveBeenCalled();
+      expect(values.get('lifecycleStatus')).toBe('running');
+    });
+
+    it('still retries the restore first while attempts remain', async () => {
+      const { fake, values } = makeRecoveryFake({
+        maxAttempts: 2,
+        restoreResponse: Response.json(answer),
+      });
+      expect(await callEnsureAwake(fake)).toMatchObject({ ok: false, status: 'degraded' });
+      expect(recoveryMocks.failedRestoreStart).not.toHaveBeenCalled();
+      expect(paths(fake)).not.toContain('start');
+      expect(values.get('runtimeRecovery')).toMatchObject({ phase: 'degraded', attempts: 1 });
+    });
+
+    it.each([
+      ['another status', Response.json({ status: 'transcript-replay' })],
+      ['an unreadable answer', new Response('{not-json')],
+    ])('does not start fresh on the last attempt after %s', async (_name, restoreResponse) => {
+      const { fake } = makeRecoveryFake({ maxAttempts: 1, restoreResponse });
+      expect(await callEnsureAwake(fake)).toMatchObject({ ok: false, status: 'degraded' });
+      expect(recoveryMocks.failedRestoreStart).not.toHaveBeenCalled();
+      expect(recoveryMocks.persistFailed).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails the wake without starting an agent when the save could not be kept', async () => {
+      const { fake } = makeRecoveryFake({
+        maxAttempts: 1,
+        restoreResponse: Response.json(answer),
+      });
+      recoveryMocks.failedRestoreStart.mockRejectedValue(new Error('D1 unavailable'));
+      expect(await callEnsureAwake(fake)).toMatchObject({ ok: false });
+      expect(paths(fake)).not.toContain('start');
+      expect(recoveryMocks.commitWake).not.toHaveBeenCalled();
+    });
+
+    it('does not start fresh after an explicit stop', async () => {
+      const { fake, values } = makeRecoveryFake({
+        maxAttempts: 1,
+        restoreResponse: Response.json(answer),
+      });
+      recoveryMocks.failedRestoreStart.mockImplementation(async () => {
+        values.set('lifecycleStatus', 'stopping');
+        return fresh;
+      });
+      expect(await callEnsureAwake(fake)).toMatchObject({ ok: false });
+      expect(paths(fake)).not.toContain('start');
+      expect(values.get('lifecycleStatus')).toBe('stopping');
+    });
+  });
+
   it('cold-wakes, reinjects fresh callback tokens, restores, then reconciles running', async () => {
     const { fake, values } = makeRecoveryFake();
 
@@ -790,9 +1046,11 @@ describe('VmAgentContainer snapshot recovery state machine', () => {
     expect(timeout).toHaveBeenCalledWith(90001);
 
     expect(result).toEqual({ ok: true, status: 'running' });
-    expect(fake.startRuntime).toHaveBeenCalledWith(launchConfig, {
-      nodeCallbackToken: 'fresh-node-token',
-    });
+    expect(fake.startRuntime).toHaveBeenCalledWith(
+      launchConfig,
+      { nodeCallbackToken: 'fresh-node-token' },
+      expect.any(AbortSignal)
+    );
     const capabilityRequest = fake.containerFetch.mock.calls[0]?.[0] as Request;
     expect(capabilityRequest.method).toBe('GET');
     expect(new URL(capabilityRequest.url).pathname).toBe(
@@ -1159,6 +1417,119 @@ describe('VmAgentContainer wake concurrency and persistence', () => {
     });
   });
 
+  describe('a request whose caller stopped waiting', () => {
+    function interrupt(fake: unknown): Promise<unknown> {
+      return VmAgentContainer.prototype.markRequestInterrupted.call(fake as VmAgentContainer, {
+        method: 'POST',
+        errorName: 'request_timeout',
+      });
+    }
+
+    function hangUntilAborted(signal?: AbortSignal | null): Promise<Response> {
+      return new Promise((_resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason))
+      );
+    }
+
+    function answerHealth(
+      fake: ReturnType<typeof makeRecoveryFake>['fake'],
+      answer: (signal?: AbortSignal | null) => Promise<Response> = async () =>
+        Response.json({ status: 'healthy' })
+    ) {
+      const health = vi.fn(answer);
+      const { getTcpPort } = fake.ctx.container;
+      fake.ctx.container.getTcpPort = (port) => ({
+        fetch: (url, request) =>
+          url.endsWith('/health') ? health(request?.signal) : getTcpPort(port).fetch(url, request),
+      });
+      return health;
+    }
+
+    it('joins the recovery in progress, although the new container already answers', async () => {
+      const { fake, values } = makeRecoveryFake();
+      answerHealth(fake);
+      const restore = fake.containerFetch.getMockImplementation()!;
+      let interrupted: unknown;
+      fake.containerFetch.mockImplementation(async (request) => {
+        if (request.url.endsWith('/restore')) {
+          interrupted = await interrupt(fake);
+          expect(values.get('runtimeRecovery')).toMatchObject({
+            phase: 'restoring',
+            promptDisposition: 'manual_retry',
+          });
+        }
+        return restore(request);
+      });
+
+      expect(await callEnsureAwake(fake)).toMatchObject({ ok: true, status: 'running' });
+
+      expect(interrupted).toMatchObject({ ok: false, code: 'RUNTIME_REQUEST_INTERRUPTED' });
+    });
+
+    it('does not retire the container whose recovery is committed while it waits', async () => {
+      const { fake, values } = makeRecoveryFake();
+      answerHealth(fake);
+      let interrupted: Promise<unknown> | undefined;
+      recoveryMocks.persistRecovered.mockImplementation(async () => {
+        interrupted = interrupt(fake);
+        return true;
+      });
+
+      await callEnsureAwake(fake);
+
+      expect(await interrupted).toEqual({ ok: true, status: 'running' });
+      expect(recoveryMocks.persistRecovering).toHaveBeenCalledOnce(); // the wake itself
+      expect(values.get('lifecycleStatus')).toBe('running');
+      expect(values.has('runtimeRecovery')).toBe(false);
+    });
+
+    it('does not ask a container that is not running', async () => {
+      const { fake, values } = makeRecoveryFake({ lifecycle: 'running' });
+      const health = answerHealth(fake);
+      fake.ctx.container.running = false;
+
+      expect(await interrupt(fake)).toMatchObject({ ok: false, status: 'recovering' });
+
+      expect(health).not.toHaveBeenCalled();
+      expect(values.get('lifecycleStatus')).toBe('recovering');
+    });
+
+    it('waits for the health answer only as long as a background request', async () => {
+      const { fake, values } = makeRecoveryFake({ lifecycle: 'running' });
+      Object.assign(fake.env, {
+        NODE_AGENT_BACKGROUND_REQUEST_TIMEOUT_MS: '40',
+        NODE_AGENT_REQUEST_TIMEOUT_MS: '60000',
+      });
+      const health = answerHealth(fake, hangUntilAborted);
+
+      const startedAt = Date.now();
+      expect(await interrupt(fake)).toMatchObject({ ok: false, status: 'recovering' });
+
+      expect(health).toHaveBeenCalledOnce();
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(values.get('lifecycleStatus')).toBe('recovering');
+    });
+
+    // Sleep takes no lifecycle lock, so it can begin while the agent is being asked.
+    it.each(['sleeping', 'sleep-preparing'])(
+      'does not recover a container that is %s once its agent has not answered',
+      async (asleep) => {
+        const { fake, values } = makeRecoveryFake({ lifecycle: 'running' });
+        const health = answerHealth(fake, async () => {
+          values.set('lifecycleStatus', asleep);
+          throw new Error('container stopped');
+        });
+
+        expect(await interrupt(fake)).toMatchObject({ ok: false });
+
+        expect(health).toHaveBeenCalledOnce();
+        expect(values.get('lifecycleStatus')).toBe(asleep);
+        expect(values.has('runtimeRecovery')).toBe(false);
+        expect(recoveryMocks.persistRecovering).not.toHaveBeenCalled();
+      }
+    );
+  });
+
   it('S6: re-invoking an exhausted recovery returns degraded without re-running the D1 batch', async () => {
     const { fake, values } = makeRecoveryFake({
       maxAttempts: 1,
@@ -1376,7 +1747,8 @@ describe('VmAgentContainer replacement classification', () => {
   it('keeps an explicit stop terminal and does not create recovery state', async () => {
     const { fake, values } = makeRecoveryFake({ lifecycle: 'stopping' });
     const markRuntimeEnded = vi.fn().mockResolvedValue(undefined);
-    Object.assign(fake, { markRuntimeEnded });
+    const { storeRequestedEnd } = VmAgentContainer.prototype as unknown as Record<string, unknown>;
+    Object.assign(fake, { markRuntimeEnded, storeRequestedEnd });
     const onStop = (
       VmAgentContainer.prototype as unknown as {
         onStop: (this: unknown, input: { exitCode: number; reason: 'exit' }) => Promise<void>;

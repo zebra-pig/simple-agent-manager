@@ -11,6 +11,8 @@ import type { KnowledgeEntityIndexEntry } from '../../durable-objects/project-da
 import type { Env } from '../../env';
 import { log } from '../../lib/logger';
 import { resolveAgentMessageChannelsConfig } from '../../services/agent-message-channels';
+import { isArtifactsAvailable } from '../../services/artifacts/backend';
+import { validInternalRemote } from '../../services/artifacts/internal-remote';
 import { resolveOperationsPlaybook } from '../../services/fleet-ops/playbook';
 import * as projectDataService from '../../services/project-data';
 import {
@@ -30,6 +32,8 @@ import {
 import { buildInstructionIdeaSlice, type InstructionIdeaContext } from './instruction-idea-context';
 import { INBOX_TURN_END_INSTRUCTION } from './instruction-inbox-guidance';
 import { renderWithinBudgets } from './instruction-payload';
+import { buildMacInstructions } from './mac-instructions';
+import { buildSleepInstruction } from './sleep-instructions';
 
 export { handleRequestHumanInput } from './human-input-tool';
 
@@ -132,6 +136,18 @@ export async function handleGetInstructions(
     return jsonRpcError(requestId, INTERNAL_ERROR, 'Project not found');
   }
 
+  const internalGit =
+    isArtifactsAvailable(env) &&
+    project.artifactsRepoId &&
+    project.internalGitUrl &&
+    validInternalRemote(project.internalGitUrl, project.artifactsRepoId)
+      ? {
+          url: project.internalGitUrl,
+          remotes: ['sam', 'sam-internal'],
+          branch: 'experiments/' + (tokenData.taskId || tokenData.workspaceId),
+        }
+      : undefined;
+
   // Auto-retrieve high-confidence knowledge for this project.
   // Keyword-matching against the task title misses most relevant knowledge, so instead
   // of guessing from the title we take everything above a confidence bar and rank it by
@@ -175,22 +191,34 @@ export async function handleGetInstructions(
   // entity index, which is what tells the agent the injected set is partial — if ranked
   // retrieval dies, the index alone still says what exists and how to fetch it, instead
   // of the pre-existing behaviour of silently injecting nothing at all.
-  const [knowledgeResult, entityIndexResult, policyResult, ideaSliceResult, playbookResult] =
-    await Promise.allSettled([
-      projectDataService.getAllHighConfidenceKnowledge(
-        env,
-        tokenData.projectId,
-        minConfidence,
-        highConfidenceLimit,
-        perEntityLimit
-      ),
-      projectDataService.getKnowledgeEntityIndex(env, tokenData.projectId, entityIndexLimit),
-      projectDataService.getActivePolicies(env, tokenData.projectId),
-      // Already isolated internally; a failure degrades to "no idea block".
-      buildInstructionIdeaSlice(env, tokenData.projectId, chatSessionId),
-      // Already isolated internally; null outside the Operations project or with tools off.
-      resolveOperationsPlaybook(env, tokenData.projectId),
-    ]);
+  const [
+    knowledgeResult,
+    entityIndexResult,
+    policyResult,
+    ideaSliceResult,
+    playbookResult,
+    macResult,
+    sleepResult,
+  ] = await Promise.allSettled([
+    projectDataService.getAllHighConfidenceKnowledge(
+      env,
+      tokenData.projectId,
+      minConfidence,
+      highConfidenceLimit,
+      perEntityLimit
+    ),
+    projectDataService.getKnowledgeEntityIndex(env, tokenData.projectId, entityIndexLimit),
+    projectDataService.getActivePolicies(env, tokenData.projectId),
+    // Already isolated internally; a failure degrades to "no idea block".
+    buildInstructionIdeaSlice(env, tokenData.projectId, chatSessionId),
+    // Already isolated internally; null outside the Operations project or with tools off.
+    resolveOperationsPlaybook(env, tokenData.projectId),
+    // Only a hint: without it the agent works as before.
+    buildMacInstructions(env, tokenData.projectId, tokenData.workspaceId),
+    // The save size and retention it quotes are admin settings. When they cannot be read it
+    // quotes the default size and no number of days.
+    tokenData.workspaceId ? buildSleepInstruction(env) : null,
+  ]);
   const operationsPlaybook = playbookResult.status === 'fulfilled' ? playbookResult.value : null;
 
   // Each slice is shape-checked, not just status-checked. `allSettled` only reports
@@ -239,6 +267,14 @@ export async function handleGetInstructions(
       projectId: tokenData.projectId,
       chatSessionId,
       error: serializeRejection(ideaSliceResult.reason),
+    });
+  }
+
+  if (macResult.status === 'rejected') {
+    log.warn('mcp.get_instructions.mac_hint_failed', {
+      projectId: tokenData.projectId,
+      workspaceId: tokenData.workspaceId,
+      error: serializeRejection(macResult.reason),
     });
   }
 
@@ -320,6 +356,7 @@ export async function handleGetInstructions(
       repository: project.repository,
       defaultBranch: project.defaultBranch,
       repoProvider: project.repoProvider || 'github',
+      ...(internalGit ? { internalGit } : {}),
     },
     instructions: [
       'Tool names in these instructions refer to SAM MCP tools from the `sam-mcp` MCP server.',
@@ -345,9 +382,11 @@ export async function handleGetInstructions(
         : [
             'Call the SAM MCP `update_task_status` tool to report progress as you complete significant milestones.',
             'Call the SAM MCP `complete_task` tool with a summary when all work is done; when a pull request exists, pass its URL as `evidence.prUrl`.',
-            'Push your changes to the output branch before calling the SAM MCP `complete_task` tool.',
+            'For external delivery, push your changes to the output branch before calling the SAM MCP `complete_task` tool.',
             'If you encounter blockers, report them via the SAM MCP `update_task_status` tool with a clear description.',
           ]),
+      ...(sleepResult.status === 'fulfilled' && sleepResult.value ? [sleepResult.value] : []),
+      ...(macResult.status === 'fulfilled' ? macResult.value : []),
       // Event tools need a task-backed agent token.
       ...(tokenData.taskId
         ? buildEventingInstructions({
@@ -362,6 +401,19 @@ export async function handleGetInstructions(
       ...knowledgeInstructions,
       ...policyInstructions,
       ...parts.sizeNotes,
+      ...(internalGit
+        ? [
+            'Optional project Git storage for experiments on this codebase is in project.internalGit. Use ordinary Git. Check git remote get-url --all and --push --all for sam or sam-internal. Use only a remote whose sole fetch and push URLs both equal project.internalGit.url. If missing, report unavailable. Never substitute origin.',
+            'For scratch work use a local branch without upstream. The first push shares its history with the project. Save with git push <remote> HEAD:refs/heads/<branch>, verify the tip with git ls-remote, and share the branch and commit. Resume with git fetch --no-tags <remote> refs/heads/<branch>, compare FETCH_HEAD with the saved commit before switching. Do not publish scratch work externally.',
+          ]
+        : []),
+      ...((project.repoProvider || 'github') === 'github' && tokenData.workspaceId
+        ? [
+            'Run every `gh` command and GitHub API call through the SAM MCP `exec_with_secrets` tool with `github: { access: "read" }`, or `github: { access: "write" }` plus an `idempotencyKey` when it changes something. ' +
+              'The shell has no GitHub token, so `gh` fails there; SAM gives each of these commands a current one. Example: `{ "argv": ["gh", "pr", "view", "12"], "secretNames": [], "github": { "access": "read" }, "waitMs": 7000 }`. If the answer says `running`, poll `exec_with_secrets_status`. ' +
+              'Plain `git fetch` and `git push` work in the shell as usual; never run `gh auth login` or `gh auth setup-git`, which would replace the sign-in Git uses.',
+          ]
+        : []),
       ...(project.repoProvider === 'artifacts'
         ? [
             'This project uses SAM Git (Cloudflare Artifacts) — NOT GitHub.',
@@ -373,7 +425,7 @@ export async function handleGetInstructions(
         ? [
             'This project uses GitLab — NOT GitHub.',
             'Do NOT use `gh pr create`, `gh` CLI, or any GitHub-specific commands.',
-            'Push your changes to the remote branch. SAM will create a GitLab merge request from the workspace completion path when applicable.',
+            'For external delivery, push your changes to the remote branch. SAM will create a GitLab merge request from the workspace completion path when applicable.',
           ]
         : []),
     ],

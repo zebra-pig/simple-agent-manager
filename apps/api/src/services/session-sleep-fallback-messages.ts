@@ -35,8 +35,10 @@ function lastErrorClause(record: SessionSleepFallbackRecord): string {
   return record.lastError ? ` Last error: ${record.lastError}` : '';
 }
 
+/** The time comes from the machine's manifest and ends up in a prompt, so only a real time is shown. */
 function capturedClause(capturedAt: string | null): string {
-  return capturedAt ? ` (saved ${capturedAt})` : '';
+  const time = Date.parse(capturedAt ?? '');
+  return Number.isFinite(time) ? ` (saved ${new Date(time).toISOString()})` : '';
 }
 
 function gitLocation(record: SessionSleepFallbackRecord): string {
@@ -74,7 +76,7 @@ export function sessionSleepFallbackNotice(record: SessionSleepFallbackRecord): 
       `Saving a fresh snapshot failed after ${attemptsSummary(record)}, so SAM is releasing the workspace to stop using compute. Cleanup retries until runtime removal is confirmed.${lastErrorClause(record)}`,
       '',
       `Kept: this conversation and the complete snapshot${capturedClause(point.capturedAt)}, including ${gitLocation(record)}.`,
-      'Not kept: any change made after that snapshot was saved.',
+      'Not kept: any change made after that snapshot was saved, and what no snapshot holds: files Git ignores, and files outside the repository and the home folder.',
       '',
       'Send a message to wake it. SAM restores that snapshot, and the agent starts a new session that rebuilds its context from this conversation.',
     ].join('\n');
@@ -89,7 +91,10 @@ export function sessionSleepFallbackNotice(record: SessionSleepFallbackRecord): 
     `- the repository: ${gitLocation(record)}, with its uncommitted changes${capturedClause(point.capturedAt)}`,
     '',
     'Not kept:',
-    `- files outside the repository${point.homeSaved ? ' that the snapshot skipped' : ', including installed tools and the agent’s own session files'}`,
+    point.homeSaved
+      ? '- files in the home folder that the snapshot skipped, and the agent’s own session, which starts new'
+      : '- the home folder, including installed tools and the agent’s own session files',
+    '- files Git ignores, also inside the repository, and anything outside the repository and the home folder, such as /tmp',
     '- any change made after the recovery point was saved',
     '',
     'Send a message to wake it. SAM starts a fresh workspace at that commit, and the agent rebuilds its context from this conversation instead of resuming its old session.',
@@ -157,6 +162,20 @@ export const SESSION_RECOVERY_CONTINUE_TASK_PROMPT = [
 ].join('\n');
 
 /**
+ * Sent to a chat whose turn was cut off by a restart of the VM agent on its machine
+ * (`services/agent-restart-report.ts`). Unlike after a wake, the workspace is the same one.
+ */
+export const AGENT_RESTART_CONTINUE_PROMPT = [
+  'The SAM agent on this machine restarted and cut off your last turn. The workspace and its files are as you left them. Whatever you were running has been ended, and its result did not reach you.',
+  '',
+  'Continue from where you were cut off. If this conversation does not show your earlier work, read it first with sessions_read method messages for this chat session. Check the files and anything you had started before you repeat a step. Follow any newer human directions before continuing.',
+  '',
+  'If the work had already finished or control had returned to the human with nothing still in flight, do not invent new work; wait for their next message.',
+  '',
+  `${NO_EXTERNAL_REPLAY}.`,
+].join('\n');
+
+/**
  * What the woken agent does once it has caught up: answer the queued message that
  * caused the wake, or continue the assigned task whose runtime was lost.
  */
@@ -201,12 +220,13 @@ export function sessionRecoveryInitialPrompt(
   const complete = point.snapshotStatus === 'available' && point.degradation === 'none';
   const short = shortCommit(point.commit);
   const where = point.branch ? `on branch ${point.branch}` : 'in this repository';
+  const alsoGone = point.homeSaved ? 'Files the snapshot skipped' : 'Files outside the repository';
   return [
     'Resume this sleeping conversation from the persisted transcript. Use sessions_read method messages for this chat session before relying on memory.',
     '',
     complete
       ? `Important: this session slept from its last complete snapshot${capturedClause(point.capturedAt)} because saving a fresh one failed. SAM restored that snapshot, so changes made after it are not in this workspace.`
-      : `Important: this session slept through SAM's fallback, so its workspace was not fully saved. SAM restored commit ${point.commit} ${where} with the uncommitted changes from the recovery point${capturedClause(point.capturedAt)}. ${point.homeSaved ? 'Files the snapshot skipped' : 'Files outside the repository'} and any changes made after that point are gone.`,
+      : `Important: this session slept through SAM's fallback, so its workspace was not fully saved. SAM restored commit ${point.commit} ${where} with the uncommitted changes from the recovery point${capturedClause(point.capturedAt)}. ${alsoGone}, files Git ignores, and any changes made after that point are gone.`,
     'You are starting a new agent session, so this transcript is your only record of the earlier work.',
     '',
     'Before continuing:',
@@ -218,4 +238,19 @@ export function sessionRecoveryInitialPrompt(
       ? 'Then continue your assigned task from where the transcript ends.'
       : 'Then wait for and answer the latest queued follow-up message.',
   ].join('\n');
+}
+
+const ANSWER_QUEUED_FOLLOW_UP = /(?:wait for and )?answer the latest queued follow-up message/gi;
+
+/**
+ * The wake prompt above, rewritten as instructions for a fresh start whose own prompt is the
+ * queued message (`services/fresh-start-queued-prompt.ts`). Every variant above names that
+ * message the same way; only that clause changes, so the recovery guidance stays as written.
+ */
+export function sessionRecoveryInstructionsForQueuedMessage(recoveryPrompt: string): string {
+  return recoveryPrompt.replace(
+    ANSWER_QUEUED_FOLLOW_UP,
+    (clause) =>
+      `${clause.startsWith('A') ? 'A' : 'a'}nswer the latest queued follow-up message, which is this turn's prompt from the person`
+  );
 }

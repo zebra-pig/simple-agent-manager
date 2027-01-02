@@ -11,6 +11,7 @@ import { getUserId } from '../middleware/auth';
 import { requireProjectCapability } from '../middleware/project-auth';
 import * as chatPersistence from '../services/chat-persistence';
 import { requireSessionWriter } from '../services/session-access';
+import { deleteKeptSavesForChat } from '../services/session-kept-saves';
 import { ensureSessionTaskBacked } from '../services/session-task-repair';
 import { isSleepingContainerRuntime } from '../services/sleeping-container-runtime';
 import { retireTaskCancellationPrompts } from '../services/task-cancellation-prompts';
@@ -206,7 +207,14 @@ async function signalAgentStopBestEffort(
     // — so inheriting the 30s interactive budget would add up to a minute of
     // latency to a foreground archive precisely when the node is unreachable,
     // which is the case where the signal cannot land anyway (.claude/rules/47).
-    const requestTimeoutMs = getNodeAgentBackgroundRequestTimeoutMs(env);
+    //
+    // Nor may a signal start or recover the container that the teardown below destroys: that
+    // recovery holds the container's lifecycle lock, and the teardown would wait for it.
+    const signalOptions = {
+      requestTimeoutMs: getNodeAgentBackgroundRequestTimeoutMs(env),
+      noWakeContainer: true,
+      recoverContainerOnTimeout: false,
+    };
 
     // Cancel first so an in-flight prompt is interrupted rather than left to
     // race the stop, then stop the session host itself.
@@ -217,7 +225,7 @@ async function signalAgentStopBestEffort(
       agentSession.id,
       env,
       context.userId,
-      { requestTimeoutMs }
+      signalOptions
     );
     await context.assertEffectAllowed?.();
     await stopAgentSessionOnNode(
@@ -226,7 +234,7 @@ async function signalAgentStopBestEffort(
       agentSession.id,
       env,
       context.userId,
-      { requestTimeoutMs }
+      signalOptions
     );
   } catch (err) {
     log.info('chat.stop_agent_signal_skipped', {
@@ -286,6 +294,8 @@ export async function stopChat(
   await stopTaskBackedSession(env, db, backingTask.id, context);
   await assertEffectAllowed?.();
   await chatPersistence.stopChatSession(env, projectId, sessionId);
+  // As with the workspace, somebody else archiving the chat does not delete its owner's saves.
+  await deleteKeptSavesForChat(env, { chatSessionId: sessionId, projectId, userId });
 
   // VM stop retains the workspace row for deferred deletion. SAM must not
   // present a stop acknowledgement as proof that the workspace was deleted.

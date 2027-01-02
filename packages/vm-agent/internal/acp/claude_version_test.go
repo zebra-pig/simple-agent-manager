@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,7 +40,7 @@ func TestClaudeInstalledCheckRejectsStaleRuntime(t *testing.T) {
 					if output == "" {
 						continue
 					}
-					if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nprintf '%s\\n' '"+output+"'\n"), 0700); err != nil {
+					if err := writeExecFixture(filepath.Join(dir, name), []byte("#!/bin/sh\nprintf '%s\\n' '"+output+"'\n"), 0700); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -80,7 +81,7 @@ func TestAgentInstallBootstrapsSupportedNode(t *testing.T) {
 				"n":       "echo node-upgrade >> '" + log + "'",
 			}
 			for name, body := range scripts {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+				if err := writeExecFixture(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -117,15 +118,23 @@ func TestOtherHarnessInstalledChecksRejectStaleVersions(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			info := getAgentCommandInfo(tt.agent, "api-key")
-			for _, output := range []string{tt.current, tt.stale, "", tt.current + "0"} {
-				if err := os.WriteFile(filepath.Join(dir, info.command), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			if tt.agent == "amp" { // a link into the tool's folder, with the corrected driver
+				driver := filepath.Join(dir, "tool/lib/python3.12/site-packages/acp_amp/driver")
+				if err := errors.Join(os.MkdirAll(driver, 0700), os.MkdirAll(filepath.Join(dir, "tool/bin"), 0700),
+					os.Symlink(filepath.Join(dir, "tool/bin/acp-amp"), filepath.Join(dir, "acp-amp")),
+					os.WriteFile(filepath.Join(driver, "python_sdk.py"), []byte("mcp_config=mcp_file,\n"), 0600)); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(dir, tt.bin), []byte("#!/bin/sh\nprintf '%s\\n' '"+output+"'\n"), 0700); err != nil {
+			}
+			for _, output := range []string{tt.current, tt.stale, "", tt.current + "0"} {
+				if err := writeExecFixture(filepath.Join(dir, info.command), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeExecFixture(filepath.Join(dir, tt.bin), []byte("#!/bin/sh\nprintf '%s\\n' '"+output+"'\n"), 0700); err != nil {
 					t.Fatal(err)
 				}
 				cmd := exec.Command(localShellPath, "-c", agentInstalledCheckScript(info))
-				cmd.Env = []string{"PATH=" + dir}
+				cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH")}
 				err := cmd.Run()
 				wantOK := output == tt.current
 				// Amp's human-readable release suffix is not part of its version token.

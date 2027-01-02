@@ -14,24 +14,15 @@ import (
 	"github.com/workspace/vm-agent/internal/acp"
 	"github.com/workspace/vm-agent/internal/agentsessions"
 	"github.com/workspace/vm-agent/internal/config"
-	"github.com/workspace/vm-agent/internal/pty"
 )
 
 // newContractTestServer builds a minimal Server suitable for contract tests.
 func newContractTestServer() *Server {
-	ptyManager := pty.NewManager(pty.ManagerConfig{
-		DefaultShell: "/bin/sh",
-		DefaultRows:  24,
-		DefaultCols:  80,
-		WorkDir:      "/tmp",
-		BufferSize:   1024,
-	})
 
 	return &Server{
 		config: &config.Config{
 			NodeID: "node-contract-test",
 		},
-		ptyManager: ptyManager,
 		workspaces: map[string]*WorkspaceRuntime{
 			"ws-existing": {
 				ID:         "ws-existing",
@@ -40,7 +31,6 @@ func newContractTestServer() *Server {
 				Status:     "running",
 				CreatedAt:  time.Now().UTC(),
 				UpdatedAt:  time.Now().UTC(),
-				PTY:        ptyManager,
 			},
 		},
 		nodeEvents:          make([]EventRecord, 0),
@@ -417,7 +407,11 @@ func TestStartAgentSessionSourceValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read workspaces.go: %v", err)
 	}
-	src := string(content)
+	additional, err := os.ReadFile("agent_session_start_helpers.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(content) + string(additional)
 
 	validationChecks := []string{
 		// Path param validation

@@ -12,7 +12,6 @@ import (
 	"github.com/workspace/vm-agent/internal/agentsessions"
 	"github.com/workspace/vm-agent/internal/config"
 	"github.com/workspace/vm-agent/internal/messagereport"
-	"github.com/workspace/vm-agent/internal/pty"
 
 	_ "modernc.org/sqlite"
 )
@@ -39,21 +38,12 @@ func newServerWithoutReporter(t *testing.T) (*Server, string) {
 	t.Helper()
 	dbPath, _ := openTestSQLiteDB(t)
 
-	ptyManager := pty.NewManager(pty.ManagerConfig{
-		DefaultShell: "/bin/sh",
-		DefaultRows:  24,
-		DefaultCols:  80,
-		WorkDir:      "/tmp",
-		BufferSize:   1024,
-	})
-
 	s := &Server{
 		config: &config.Config{
 			NodeID:            "node-test",
 			PersistenceDBPath: dbPath,
 			ControlPlaneURL:   "http://localhost:8787",
 		},
-		ptyManager:          ptyManager,
 		workspaces:          make(map[string]*WorkspaceRuntime),
 		nodeEvents:          make([]EventRecord, 0),
 		workspaceEvents:     map[string][]EventRecord{},
@@ -95,45 +85,21 @@ func TestGetOrCreateReporter_CreatesReporter(t *testing.T) {
 	r.Shutdown()
 }
 
-func TestGetOrCreateReporterReturnsNilAfterTerminalCallbacks(t *testing.T) {
+func TestGetOrCreateReporterRetainsReportersWhileNodeCallbacksPaused(t *testing.T) {
 	t.Parallel()
 	s, _ := newServerWithoutReporter(t)
 	s.callbacksTerminal.Store(true)
-
 	r := s.getOrCreateReporter("ws-terminal", "proj-1", "sess-1")
-	if r != nil {
-		r.Shutdown()
-		t.Fatal("expected no reporter after terminal callback state")
-	}
-	if len(s.messageReporters) != 0 {
-		t.Fatalf("expected no stored reporters after terminal callback state, got %d", len(s.messageReporters))
-	}
-}
-
-func TestGetOrCreateReporterDisablesExistingReporterAfterTerminalCallbacks(t *testing.T) {
-	t.Parallel()
-	s, _ := newServerWithoutReporter(t)
-
-	r := s.getOrCreateReporter("ws-existing-terminal", "proj-1", "sess-1")
 	if r == nil {
-		t.Fatal("expected reporter before terminal callback state")
+		t.Fatal("paused node must retain a reporter for queued messages")
 	}
-	s.callbacksTerminal.Store(true)
-
-	got := s.getOrCreateReporter("ws-existing-terminal", "proj-1", "sess-1")
-	if got != nil {
-		t.Fatal("expected existing reporter access to return nil after terminal callback state")
+	defer r.Shutdown()
+	if s.getOrCreateReporter("ws-terminal", "proj-1", "sess-1") != r {
+		t.Fatal("paused reporter was replaced")
 	}
-	if err := r.Enqueue(messagereport.Message{
-		MessageID: "m-after-terminal",
-		SessionID: "sess-1",
-		Role:      "assistant",
-		Content:   "after terminal",
-		Timestamp: "2024-01-01T00:00:00Z",
-	}); err != nil {
-		t.Fatalf("enqueue after terminal state should drop without error: %v", err)
+	if err := r.Enqueue(messagereport.Message{MessageID: "held", Role: "assistant", Content: "fixture"}); err != nil {
+		t.Fatal(err)
 	}
-	r.Shutdown()
 }
 
 func TestGetOrCreateReporter_SetsCallbackToken(t *testing.T) {

@@ -4,7 +4,7 @@
  * dispatch deadline. Split out of `workspace-steps.ts` (rule 18).
  */
 import { log } from '../../lib/logger';
-import type { DevcontainerCacheCredentials } from '../../services/devcontainer-cache';
+import { liveMachineSql } from '../../services/capacity-pool-precedence';
 import { SessionRecoveryAuthorityRevokedError } from '../../services/session-recovery-authority';
 import { computeBackoffMs, getRecoverySourceTaskGuard, isTransientError } from './helpers';
 import type { TaskRunnerContext, TaskRunnerState } from './types';
@@ -34,8 +34,11 @@ async function createWorkspaceOnVmAgent(
   const { signCurrentWorkspaceCallbackToken } = await import('../../services/jwt');
   const { createWorkspaceOnNode } = await import('../../services/node-agent');
   const { resolveWorkspaceGitSource } = await import('../../services/workspace-git-source');
-  const callbackToken = await signCurrentWorkspaceCallbackToken(workspaceId, rc.env);
-  const projectRepo = await loadTaskRunnerProjectRepo(state, rc);
+  // Two independent reads (the workspace's callback generation, the project's repository).
+  const [callbackToken, projectRepo] = await Promise.all([
+    signCurrentWorkspaceCallbackToken(workspaceId, rc.env),
+    loadTaskRunnerProjectRepo(state, rc),
+  ]);
   const { drizzle } = await import('drizzle-orm/d1');
   const schema = await import('../../db/schema');
   const gitSource = await resolveWorkspaceGitSource(drizzle(rc.env.DATABASE, { schema }), {
@@ -46,7 +49,6 @@ async function createWorkspaceOnVmAgent(
   const checkoutBranch = state.config.outputBranch || state.config.branch;
   const baseBranch =
     checkoutBranch === state.config.branch ? state.config.defaultBranch : state.config.branch;
-  const devcontainerCache = await getDevcontainerCacheForWorkspace(state, rc, workspaceId);
   const sourceTaskGuard = getRecoverySourceTaskGuard(state);
   await rc.assertRecoveryAuthority(state);
   const response = await createWorkspaceOnNode(
@@ -69,9 +71,9 @@ async function createWorkspaceOnVmAgent(
       githubId: state.config.githubId,
       lightweight: state.config.workspaceProfile === 'lightweight',
       devcontainerConfigName: state.config.devcontainerConfigName ?? undefined,
-      devcontainerCache,
       projectId: state.projectId,
       taskId: state.taskId,
+      continuesWorkspaceId: state.config.sleptIn?.workspaceId,
     },
     {
       sourceTaskGuard,
@@ -109,16 +111,23 @@ export async function handleWorkspaceDispatch(
     throw new Error('workspace_dispatch requires nodeId and workspaceId');
   }
 
+  // Whether this is an own machine is read here, with a row every start reads anyway, so that the
+  // agent launch needs no read of its own for it (`handleAgentSession`).
   const workspace = await rc.env.DATABASE.prepare(
-    `SELECT dispatched_at FROM workspaces WHERE id = ?`
+    `SELECT dispatched_at,
+            EXISTS (SELECT 1 FROM nodes n WHERE n.id = workspaces.node_id
+              AND ${liveMachineSql('n')}) AS own_machine
+       FROM workspaces WHERE id = ?`
   )
     .bind(workspaceId)
-    .first<{ dispatched_at: string | null }>();
+    .first<{ dispatched_at: string | null; own_machine: number }>();
   if (!workspace) {
     throw Object.assign(new Error(`Workspace ${workspaceId} not found for dispatch`), {
       permanent: true,
     });
   }
+
+  state.stepResults.ownMachine = workspace.own_machine === 1; // saved with the state below
 
   if (workspace.dispatched_at) {
     state.workspaceDispatchAckedAt ??= Date.now();
@@ -195,31 +204,5 @@ export async function handleWorkspaceDispatch(
       backoffMs: nextDelayMs,
       error: errorMessage,
     });
-  }
-}
-
-async function getDevcontainerCacheForWorkspace(
-  state: TaskRunnerState,
-  rc: TaskRunnerContext,
-  workspaceId: string
-): Promise<DevcontainerCacheCredentials | null> {
-  if (state.config.workspaceProfile === 'lightweight') {
-    return null;
-  }
-
-  try {
-    const { getDevcontainerCacheCredentials } = await import('../../services/devcontainer-cache');
-    return await getDevcontainerCacheCredentials(
-      rc.env,
-      state.config.repository,
-      state.config.devcontainerConfigName
-    );
-  } catch (err) {
-    log.warn('task_runner_do.devcontainer_cache_credentials_failed', {
-      taskId: state.taskId,
-      workspaceId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return null;
   }
 }

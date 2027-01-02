@@ -20,6 +20,12 @@ type codexACPManagedConfig struct {
 	SandboxMode    string `json:"sandbox_mode"`
 	ApprovalPolicy string `json:"approval_policy"`
 	Model          string `json:"model,omitempty"`
+	// ModelProvider, ModelProviders and McpServers carry this chat's own local addresses. Every
+	// Codex chat in a workspace writes the same ~/.codex/config.toml, so the file names the
+	// listener of whichever chat started last.
+	ModelProvider  string                              `json:"model_provider,omitempty"`
+	ModelProviders map[string]codexManagedProvider     `json:"model_providers,omitempty"`
+	McpServers     map[string]codexManagedMcpServerURL `json:"mcp_servers,omitempty"`
 	// BypassHookTrust lets a repository's own Codex hooks run, as Claude Code runs a
 	// repository's .claude/settings.json hooks. codex-acp already marks the session's roots
 	// as trusted projects, so Codex loads the repository's .codex/ layer; but Codex runs a
@@ -31,7 +37,25 @@ type codexACPManagedConfig struct {
 	BypassHookTrust bool `json:"bypass_hook_trust"`
 }
 
-func buildCodexACPManagedConfigEnv(settings *agentSettingsPayload) (string, error) {
+type codexManagedProvider struct {
+	Name    string `json:"name"`
+	BaseURL string `json:"base_url"`
+	EnvKey  string `json:"env_key"`
+	WireAPI string `json:"wire_api"`
+}
+
+type codexManagedMcpServerURL struct {
+	URL string `json:"url"`
+}
+
+// codexLocalRoutes is what one chat's Codex process reaches through its own local listener. Empty
+// fields are routes this chat does not use.
+type codexLocalRoutes struct {
+	aiBaseURL   string
+	samToolsURL string
+}
+
+func buildCodexACPManagedConfigEnv(settings *agentSettingsPayload, local codexLocalRoutes) (string, error) {
 	config := codexACPManagedConfig{
 		SandboxMode:     "danger-full-access",
 		ApprovalPolicy:  "never",
@@ -39,6 +63,14 @@ func buildCodexACPManagedConfigEnv(settings *agentSettingsPayload) (string, erro
 	}
 	if settings != nil {
 		config.Model = settings.Model
+	}
+	if local.aiBaseURL != "" {
+		config.ModelProvider = codexProxyProviderID
+		config.ModelProviders = map[string]codexManagedProvider{codexProxyProviderID: {
+			Name: codexProxyProviderName, BaseURL: local.aiBaseURL, EnvKey: codexProxyProviderEnvKey, WireAPI: codexProxyProviderWireAPI}}
+	}
+	if local.samToolsURL != "" {
+		config.McpServers = map[string]codexManagedMcpServerURL{SamMcpServerName: {URL: local.samToolsURL}}
 	}
 
 	encoded, err := json.Marshal(config)
@@ -67,7 +99,7 @@ func (h *SessionHost) writeAgentStartupConfig(ctx context.Context, agentType str
 }
 
 func (h *SessionHost) writeCodexStartupConfig(ctx context.Context, cred *agentCredential, startup *agentStartup) error {
-	managedConfigEnv, err := buildCodexACPManagedConfigEnv(startup.settings)
+	managedConfigEnv, err := buildCodexACPManagedConfigEnv(startup.settings, h.codexLocalRoutes(cred, startup.containerID))
 	if err != nil {
 		return fmt.Errorf("cannot start Codex: %w", err)
 	}
@@ -83,7 +115,8 @@ func (h *SessionHost) writeCodexStartupConfig(ctx context.Context, cred *agentCr
 	// carry the credential in the URL itself — and generateCodexMcpConfig already omits
 	// bearer_token_env_var for those. Failing closed on all of them would mean one no-auth
 	// connection blocks every Codex session for that user.
-	mcpServers := h.mcpServers() // one snapshot: validated, written and logged together
+	mcpServers := h.agentMcpServers() // one snapshot: validated, written and logged together
+	proxied := h.AgentUsesSamToolsProxy()
 	names := ResolveMcpServerNames(mcpServers)
 	for i, server := range mcpServers {
 		switch {
@@ -91,7 +124,7 @@ func (h *SessionHost) writeCodexStartupConfig(ctx context.Context, cred *agentCr
 			return fmt.Errorf("cannot start Codex with SAM MCP enabled: mcp server %d has a blank URL", i)
 		case strings.ContainsAny(server.URL, "\r\n"):
 			return fmt.Errorf("cannot start Codex with SAM MCP enabled: mcp server %d URL contains CR/LF characters", i)
-		case names[i] == SamMcpServerName && strings.TrimSpace(server.Token) == "":
+		case names[i] == SamMcpServerName && !proxied && strings.TrimSpace(server.Token) == "":
 			return fmt.Errorf("cannot start Codex with SAM MCP enabled: mcp server %d is missing its bearer token (SAM_MCP_TOKEN)", i)
 		case strings.ContainsAny(server.Token, "\r\n"):
 			return fmt.Errorf("cannot start Codex with SAM MCP enabled: mcp server %d bearer token contains CR/LF characters", i)
@@ -139,6 +172,20 @@ func (h *SessionHost) writeCodexStartupConfig(ctx context.Context, cred *agentCr
 	return nil
 }
 
+// codexLocalRoutes names this chat's own SAM addresses for Codex's config. The SAM tools address is
+// written for a rented VM's devcontainer (a container) and for Instant (the internal name). Own Linux
+// machines and own Macs have neither: their Codex config stays as it was until their own change.
+func (h *SessionHost) codexLocalRoutes(cred *agentCredential, containerID string) codexLocalRoutes {
+	var local codexLocalRoutes
+	if cred != nil && cred.inferenceConfig != nil && cred.inferenceConfig.APIKeySource == aiRouteKeySource {
+		local.aiBaseURL = cred.inferenceConfig.BaseURL
+	}
+	if url := h.samTools.agentURL.Load(); url != nil && (containerID != "" || IsSamToolsInternalURL(*url)) {
+		local.samToolsURL = *url
+	}
+	return local
+}
+
 func (h *SessionHost) writeOpenCodeStartupConfig(ctx context.Context, cred *agentCredential, startup *agentStartup) {
 	opencodeConfig := buildOpencodeConfig(startup.settings)
 	configJSON, err := json.Marshal(opencodeConfig)
@@ -164,7 +211,7 @@ func (h *SessionHost) writeOpenCodeStartupConfig(ctx context.Context, cred *agen
 
 func (h *SessionHost) writeVibeStartupConfig(ctx context.Context, startup *agentStartup) {
 	activeModel := resolveVibeActiveModel(startup.settings)
-	mcpServers := h.mcpServers()
+	mcpServers := h.agentMcpServers()
 	err := writeVibeConfigToContainer(ctx, startup.containerID, h.config.ContainerUser, activeModel, mcpServers)
 	if err != nil {
 		slog.Warn("Failed to write Vibe config.toml",

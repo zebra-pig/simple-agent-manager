@@ -2,19 +2,34 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/workspace/vm-agent/internal/config"
 	"github.com/workspace/vm-agent/internal/container"
+	"github.com/workspace/vm-agent/internal/machine"
 	"github.com/workspace/vm-agent/internal/resourcehistory"
 )
 
+const maxMachineUsageBytes = 4 << 10
+
 type resourceHistoryObserver struct {
-	server      *Server
-	workspaceID string
+	server        *Server
+	workspaceID   string
+	chatSessionID string
+}
+
+func (o resourceHistoryObserver) NetworkCollector() (*resourcehistory.Collector, string) {
+	if o.server == nil {
+		return nil, ""
+	}
+	return o.server.resourceHistoryCollector(o.workspaceID), o.chatSessionID
 }
 
 func (o resourceHistoryObserver) RecordACPToolCall(toolCallID string, status string, kind string, toolName string, at time.Time) {
@@ -35,10 +50,6 @@ func (o resourceHistoryObserver) ReconcileACPToolCalls(at time.Time) {
 	}
 }
 
-func (s *Server) resourceHistoryObserverForWorkspace(workspaceID string) resourceHistoryObserver {
-	return resourceHistoryObserver{server: s, workspaceID: strings.TrimSpace(workspaceID)}
-}
-
 func (s *Server) resourceHistoryCollector(workspaceID string) *resourcehistory.Collector {
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" {
@@ -53,7 +64,8 @@ func (s *Server) ensureResourceHistoryForRuntime(runtime *WorkspaceRuntime) {
 	if s == nil || s.config == nil || runtime == nil {
 		return
 	}
-	if s.config.Role != config.RoleWorkspace {
+	// An Instant container has nobody to measure it: it does not see its own cgroup.
+	if s.config.Role != config.RoleWorkspace && s.config.ResourceUsageURL == "" {
 		return
 	}
 	workspaceID := strings.TrimSpace(runtime.ID)
@@ -75,10 +87,7 @@ func (s *Server) ensureResourceHistoryForRuntime(runtime *WorkspaceRuntime) {
 	// telemetry). A stale runtime snapshot must not recreate a stopped collector.
 	s.workspaceMu.RLock()
 	current := s.workspaces[workspaceID]
-	inactive := current == nil
-	if current != nil {
-		inactive = current.Status == "stopped" || current.Status == "evicted" || current.Status == "stopping"
-	}
+	inactive := current == nil || current.Status == "stopped" || current.Status == "evicted" || current.Status == "stopping"
 	s.resourceHistoryMu.Lock()
 	s.workspaceMu.RUnlock()
 	if inactive || s.historyShutdown || s.resourceHistoryStops[workspaceID] != nil {
@@ -113,6 +122,8 @@ func (s *Server) ensureResourceHistoryForRuntime(runtime *WorkspaceRuntime) {
 		SpoolMaxBytes:   s.config.ResourceHistorySpoolMaxBytes,
 		MaxSamples:      s.config.ResourceHistoryMaxSamples,
 		ContainerID:     s.resourceHistoryContainerResolver(runtime.ContainerLabelValue),
+		ReadCounters:    s.machineUsageReader(),
+		OwnNetwork:      s.config.ResourceUsageURL != "" && machine.SlotHasOwnNetwork(),
 		CallbackToken: func() string {
 			return s.callbackTokenForWorkspace(workspaceID)
 		},
@@ -142,6 +153,31 @@ func (s *Server) resourceHistoryContainerResolver(labelValue string) func(contex
 	})
 	return func(ctx context.Context) (string, error) {
 		return discovery.GetContainerIDContext(ctx)
+	}
+}
+
+// machineUsageReader asks the service of a person's own machine, which alone sees the whole workspace:
+// on Linux it is the chat's container and its Docker, on a Mac every process of its user. Nil everywhere else.
+func (s *Server) machineUsageReader() func(context.Context) (resourcehistory.Counters, error) {
+	if s.config.ResourceUsageURL == "" {
+		return nil
+	}
+	client := config.NewControlPlaneClient(s.config.HTTPCallbackTimeout)
+	return func(ctx context.Context) (counters resourcehistory.Counters, err error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.config.ResourceUsageURL, nil)
+		if err != nil {
+			return counters, err
+		}
+		req.Header.Set("Authorization", "Bearer "+s.getCallbackToken())
+		resp, err := client.Do(req)
+		if err != nil {
+			return counters, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return counters, fmt.Errorf("the machine did not measure this workspace: status %d", resp.StatusCode)
+		}
+		return counters, json.NewDecoder(io.LimitReader(resp.Body, maxMachineUsageBytes)).Decode(&counters)
 	}
 }
 

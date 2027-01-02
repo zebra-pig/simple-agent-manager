@@ -10,17 +10,25 @@ import type {
 
 import type { Env } from '../env';
 import type { AppRouteDnsSettingName } from './admin-settings-app-route-dns-definitions';
+import type { ApprovedCommandSettingName } from './admin-settings-approved-commands-definitions';
 import type { DeploymentNodeExistenceSettingName } from './admin-settings-deployment-node-existence-definitions';
+import type { DevcontainerCacheSettingName } from './admin-settings-devcontainer-cache-definitions';
 import { type GcpCatalogSettingName } from './admin-settings-gcp-catalog-definitions';
 import { type InfomaniakSettingName } from './admin-settings-infomaniak-definitions';
 import { type InstructionBudgetSettingName } from './admin-settings-instructions-definitions';
-import type { LibraryMultipartSettingName } from './admin-settings-library-definitions';
+import type { LibrarySettingName } from './admin-settings-library-definitions';
+import type { MachineSettingName } from './admin-settings-machine-definitions';
 import type { NodeTunnelSettingName } from './admin-settings-node-tunnel-definitions';
 import type { OrchestratorSettingName } from './admin-settings-orchestrator-definitions';
 import { type OutboundSettingName } from './admin-settings-outbound-definitions';
+import type { SessionSnapshotSettingName } from './admin-settings-session-snapshot-definitions';
 import type { StallWatchSettingName } from './admin-settings-stall-watch-definitions';
+import type { TaskRunnerPlacementSettingName } from './admin-settings-task-runner-placement-definitions';
+import type { TwoFactorSettingName } from './admin-settings-two-factor-definitions';
+import type { VmDockerSettingName } from './admin-settings-vm-docker-definitions';
 import { type AgentEmailSettingName } from './agent-email/setting-definitions';
 import { type AgentModelSettingKey } from './agent-models/settings-definition';
+import type { AgentRestartSettingName } from './agent-restart-settings';
 import type { AiProxySettingName } from './ai-proxy-settings';
 import type { RepositorySettingName } from './artifacts/settings';
 import { type ConnectorReadSettingName } from './connector-read-settings-definition';
@@ -35,6 +43,7 @@ import { type LifecycleLatencySettingKey } from './lifecycle-latency/defaults';
 import type { LlmEndpointSettingName } from './llm-endpoint-settings';
 import { type OperationsTelemetrySettingName } from './operations-telemetry-defaults';
 import { type RuntimeSecretRequestSettingName } from './runtime-secret-request-settings-definition';
+import type { KeptSaveSettingName } from './session-kept-save-settings';
 import { type WORKFLOW_DEFAULTS } from './workflow-defaults';
 
 export type AdminSettingValue = boolean | number | string | readonly string[] | null;
@@ -42,10 +51,15 @@ export type AdminSettingValue = boolean | number | string | readonly string[] | 
 export type AdminSettingType = 'boolean' | 'integer' | 'string' | 'string-list' | 'enum';
 
 export type AdminSettingName =
+  | AgentRestartSettingName
+  | KeptSaveSettingName
+  | 'operations.providerOrphanListMaxAttempts'
   | 'operations.githubWebhookD1Attempts'
   | 'operations.githubWebhookD1RetryWindowMs'
-  | LibraryMultipartSettingName
+  | ApprovedCommandSettingName
+  | LibrarySettingName
   | 'security.accountLinkProofTtlSeconds'
+  | TwoFactorSettingName
   | LlmEndpointSettingName
   | AiProxySettingName
   | DeploymentPublishJobSettingName
@@ -58,6 +72,7 @@ export type AdminSettingName =
   | 'chat.messageMergeMaxRowBytes'
   | 'chat.messageMergeRecentIds'
   | 'chat.idleCleanupExtendIntervalMs'
+  | 'chat.instantSamToolsLocalAddressEnabled'
   | 'insights.runUsageMaxRowsPerSession'
   | `workflow.${keyof typeof WORKFLOW_DEFAULTS}`
   | `lifecycleLatency.${LifecycleLatencySettingKey}`
@@ -75,10 +90,15 @@ export type AdminSettingName =
   | AgentEmailSettingName
   | FleetOpsSettingName
   | NodeTunnelSettingName
+  | MachineSettingName
+  | SessionSnapshotSettingName
+  | DevcontainerCacheSettingName
+  | VmDockerSettingName
   | AppRouteDnsSettingName
   | DeploymentNodeExistenceSettingName
   | OrchestratorSettingName
   | StallWatchSettingName
+  | TaskRunnerPlacementSettingName
   | GcpCatalogSettingName
   | InfomaniakSettingName
   | InstructionBudgetSettingName
@@ -86,6 +106,7 @@ export type AdminSettingName =
   | RepositorySettingName
   | OutboundSettingName
   | 'operations.projectDataRowUsageIntervalMs'
+  | 'operations.memoryPredictionShadowEnabled'
   | 'chat.profileUsageWindowDays'
   | 'nodes.usageWindowMinutes'
   | 'nodes.usageChunkLookbackMinutes'
@@ -120,11 +141,18 @@ export type AdminSettingName =
   | 'operations.nodeProviderDeletionRequestTimeoutMs'
   | 'operations.nodeProviderDeletionConfirmMaxMs'
   | 'operations.nodeProvisioningAttemptDeadlineMs'
+  | 'operations.instantUnloadDelayMs'
   | 'operations.nodeLifetimeForceSleepAfterMs'
   | 'operations.runtimeCeilingRecentWorkWindowMinutes'
   | 'operations.runtimeCeilingActiveWorkMaxHours'
   | 'operations.vmProvisioningConcurrency'
+  | 'operations.mcpTokenExchangeReplayWindowSeconds'
+  | 'operations.mcpTokenRenewalLeadSeconds'
+  | 'operations.mcpTokenRenewalLimitPerHour'
+  | 'operations.mcpTokenRenewalMinAgeSeconds'
   | 'operations.sessionStaleTurnNoWorkMinutes'
+  | 'operations.networkAuditRetentionDays'
+  | 'operations.networkAuditMaxRows'
   | 'operations.projectDataArchiveMinStorageUsagePercent'
   | 'operations.projectDataArchiveStorageTelemetryMaxAgeHours'
   | 'operations.providerLimitResetWindowToleranceMs'
@@ -201,11 +229,24 @@ export interface AdminSettingDefinition {
   readonly type: AdminSettingType;
   readonly defaultValue: AdminSettingValue;
   readonly category:
-    'OAuth' | 'Connector' | 'Operations' | 'Collaboration' | 'Chat' | 'AI models' | 'Email';
+    | 'OAuth'
+    | 'Connector'
+    | 'Operations'
+    | 'Collaboration'
+    | 'Chat'
+    | 'AI models'
+    | 'Email'
+    | 'Security';
   readonly description: string;
   readonly secret: boolean;
   readonly risky: boolean;
   readonly legacyEnvironment?: keyof Env;
+  /**
+   * Converts the older variable when its unit differs from the setting's. The result is shown
+   * as the value in use and is not held to the setting's range, because the consumer applies
+   * the variable itself. Null means the variable is not usable.
+   */
+  readonly legacyEnvironmentValue?: (raw: string) => AdminSettingValue;
   readonly legacyKv?: 'cron' | 'alarms';
   readonly credential?: { readonly provider: string; readonly kind: string };
   readonly range?: { readonly min: number; readonly max: number };

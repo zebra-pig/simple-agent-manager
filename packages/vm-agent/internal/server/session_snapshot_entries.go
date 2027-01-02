@@ -5,13 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/workspace/vm-agent/internal/childenv"
+	"github.com/workspace/vm-agent/internal/config"
 )
 
 // defaultSnapshotJSONBodyMaxBytes mirrors the control plane's
@@ -40,9 +42,10 @@ func standaloneSnapshotGitWithInput(workDir string) snapshotGitInputCommand {
 	return func(ctx context.Context, env []string, input []byte, args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, standaloneGitBinaryPath, args...)
 		cmd.Dir = workDir
-		if len(env) > 0 {
-			cmd.Env = append(os.Environ(), env...)
-		}
+		cmd.WaitDelay = config.DefaultSessionSnapshotProgressReportTimeout
+		// Always set: git runs repository hooks and configured helpers.
+		// cmd.Environ() after Dir keeps PWD matching the working directory.
+		cmd.Env = append(childenv.Filter(cmd.Environ()), env...)
 		return runSnapshotGitWithInput(cmd, input, args)
 	}
 }
@@ -53,6 +56,7 @@ func (s *Server) containerSnapshotGitWithInput(target *containerSnapshotTarget) 
 		if err != nil {
 			return "", err
 		}
+		cmd.WaitDelay = s.sessionSnapshotProgressReportTimeout()
 		return runSnapshotGitWithInput(cmd, input, args)
 	}
 }

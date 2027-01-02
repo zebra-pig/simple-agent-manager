@@ -3,6 +3,16 @@
  */
 
 export const WORKSPACE_TOOLS = [
+  {
+    name: 'list_dispatch_accounts',
+    description:
+      "List the launching user's own agent accounts and visible profiles for dispatch. Returns opaque account ids, name, agent type/provider, kind, active status, recorded usage windows and profile attachments. Never returns tokens or credential references. Pass an account id as dispatch_task.agentConfigurationId.",
+    inputSchema: {
+      type: 'object' as const,
+      properties: { agentType: { type: 'string', description: 'Optional agent type filter.' } },
+      additionalProperties: false,
+    },
+  },
   // ─── Workspace tools (unified from workspace-mcp) ──────────────────────
   {
     name: 'get_workspace_info',
@@ -54,7 +64,7 @@ export const WORKSPACE_TOOLS = [
   {
     name: 'expose_port',
     description:
-      'Register a port and get a time-limited external URL. Use after starting a dev server. Present the URL to the user using markdown link syntax for readability: `[Open port {port}](url)`. The URL is valid for a limited time; call again for a fresh link if it expires.',
+      "Register a port and get a time-limited external URL. Use after starting a dev server. Present the URL to the user using markdown link syntax for readability: `[Open port {port}](url)`. The URL is valid for a limited time; call again for a fresh link if it expires. `listening` says whether something answers on the port. On a person's own Mac all chats share the ports, so it can be another chat's server.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -141,7 +151,7 @@ export const WORKSPACE_TOOLS = [
   {
     name: 'report_environment_issue',
     description:
-      'Report a structured environment issue to the observability dashboard. Use when you encounter workspace problems (network, credentials, disk, performance).',
+      'Store an environment report in the admin error dashboard (no automatic incident triage). Use for workspace problems (network, credentials, disk, performance). Returns reported only after storage is verified, otherwise report_failed. Description and diagnostics are redacted and bounded; omit secrets.',
     inputSchema: {
       type: 'object' as const,
       properties: {

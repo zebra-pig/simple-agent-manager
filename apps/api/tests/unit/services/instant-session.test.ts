@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
     signCurrentWorkspaceCallbackToken: vi.fn(),
     signNodeCallbackToken: vi.fn(),
     signCurrentNodeCallbackToken: vi.fn(),
-    signTerminalToken: vi.fn(),
+    signWorkspaceConnectionToken: vi.fn(),
   },
   mcp: {
     generateMcpToken: vi.fn(),
@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
     createWorkspaceOnNode: vi.fn(),
     fetchNodeAgent: vi.fn(),
     getCfContainerCreateWorkspaceTimeoutMs: vi.fn(),
+    nodeAgentRequest: vi.fn(async () => ({ samToolsLocalAddress: true })),
     startAgentSessionOnNode: vi.fn(),
     waitForNodeAgentReady: vi.fn(),
   },
@@ -29,11 +30,13 @@ const mocks = vi.hoisted(() => ({
     createSession: vi.fn(),
     getAcpSession: vi.fn(),
     persistMessage: vi.fn(),
+    recordInitialAttachmentDelivery: vi.fn(),
     transitionAcpSession: vi.fn(),
     failSession: vi.fn(),
   },
   container: {
     destroyVmAgentContainer: vi.fn(),
+    getVmAgentContainer: vi.fn(() => ({ recordSamToolsAuth: vi.fn() })),
     getVmAgentContainerConfig: vi.fn(),
     launchVmAgentContainer: vi.fn(),
     requireVmAgentContainer: vi.fn(),
@@ -78,7 +81,9 @@ function makeDb(selectResults: unknown[][] = []) {
       insert: vi.fn(() => ({
         values: vi.fn((value: unknown) => {
           inserts.push(value);
-          return Promise.resolve();
+          return Object.assign(Promise.resolve(), {
+            onConflictDoUpdate: vi.fn().mockResolvedValue(undefined),
+          });
         }),
       })),
       update: vi.fn(() => ({
@@ -137,7 +142,9 @@ describe('launchInstantSession', () => {
       .mockReturnValueOnce('agent-session-1');
     mocks.jwt.signCallbackToken.mockResolvedValue('workspace-callback-token');
     mocks.jwt.signNodeCallbackToken.mockResolvedValue('node-callback-token');
-    mocks.jwt.signTerminalToken.mockResolvedValue({ token: 'attachment-terminal-token' });
+    mocks.jwt.signWorkspaceConnectionToken.mockResolvedValue({
+      token: 'attachment-workspace-connection-token',
+    });
     mocks.nodeAgent.fetchNodeAgent.mockResolvedValue(new Response('{}'));
     mocks.mcp.generateMcpToken.mockReturnValue('mcp-token');
     mocks.mcp.revokeMcpToken.mockResolvedValue(undefined);
@@ -248,7 +255,8 @@ describe('launchInstantSession', () => {
         'chat-session-1',
         'user',
         buildVisibleInitialPrompt({ message: 'Look at this', attachments: [attachment] }),
-        null,
+        // The web shows cards from this metadata and cuts the generated list.
+        { attachments: [attachment] },
       ],
     ]);
     expect(userMessages[0]![4]).toContain(
@@ -258,15 +266,23 @@ describe('launchInstantSession', () => {
 
   it('keeps a forked first message plain, matching its plain agent prompt', async () => {
     const { db } = makeDb();
+    const attachment = {
+      uploadId: 'upload-1',
+      filename: 'a.png',
+      size: 1,
+      contentType: 'image/png',
+    };
     await acceptInstantSession(db as never, env, {
       ...(baseLaunchInput() as LaunchInstantSessionInput),
       displayMessage: 'Continue',
       historicalContext: 'Earlier context',
-      attachments: [{ uploadId: 'upload-1', filename: 'a.png', size: 1, contentType: 'image/png' }],
+      attachments: [attachment],
     });
     expect(
       mocks.projectData.persistMessage.mock.calls.filter((call) => call[3] === 'user')
-    ).toEqual([[env, 'project-1', 'chat-session-1', 'user', 'Continue', null]]);
+    ).toEqual([
+      [env, 'project-1', 'chat-session-1', 'user', 'Continue', { attachments: [attachment] }],
+    ]);
   });
 
   it('creates a linked cf-container workspace, ACP session, and running agent session', async () => {
@@ -406,7 +422,13 @@ describe('launchInstantSession', () => {
       'enriched prompt',
       expect.anything(),
       'user-1',
-      [{ url: 'https://api.example.com/mcp', token: 'mcp-token', name: 'sam-mcp' }],
+      [
+        {
+          url: 'http://sam-tools.internal/s/agent-session-1/mcp',
+          token: 'sam-slot-stand-in.internal',
+          name: 'sam-mcp',
+        },
+      ],
       expect.objectContaining({
         model: 'claude-sonnet-4-5-20250929',
         effort: 'auto',
@@ -424,8 +446,9 @@ describe('launchInstantSession', () => {
         urlsEnabled: false,
       })
     );
-    const persistedContractUpdate = updates.find((update) =>
-      Boolean((update as { runtimeContractJson?: string }).runtimeContractJson)
+    // The runtime contract is written by the agent-session row's upsert.
+    const persistedContractUpdate = inserts.find((row) =>
+      Boolean((row as { runtimeContractJson?: string }).runtimeContractJson)
     ) as { runtimeContractJson: string };
     const persistedContract = JSON.parse(persistedContractUpdate.runtimeContractJson);
     expect(mocks.nodeAgent.startAgentSessionOnNode.mock.calls[0][8]).toEqual(persistedContract);
@@ -470,7 +493,7 @@ describe('launchInstantSession', () => {
   });
 
   it('passes task mode through to task prompt and MCP token context exactly once', async () => {
-    const { db, updates } = makeDb();
+    const { db, inserts } = makeDb();
 
     await launchInstantSession(db as never, env, {
       ...baseLaunchInput(),
@@ -517,8 +540,9 @@ describe('launchInstantSession', () => {
       undefined,
       expect.objectContaining({ formsEnabled: false, urlsEnabled: false, protocolVersion: 1 })
     );
-    const persistedContractUpdate = updates.find((update) =>
-      Boolean((update as { runtimeContractJson?: string }).runtimeContractJson)
+    // The runtime contract is written by the agent-session row's upsert.
+    const persistedContractUpdate = inserts.find((row) =>
+      Boolean((row as { runtimeContractJson?: string }).runtimeContractJson)
     ) as { runtimeContractJson: string };
     const persistedContract = JSON.parse(persistedContractUpdate.runtimeContractJson);
     expect(persistedContract).toMatchObject({
@@ -653,14 +677,23 @@ describe('launchInstantSession', () => {
       const remove = vi.fn(async (objectKey: string) => {
         objects.delete(objectKey);
       });
-      const attachmentEnv = { ...env, R2: { get, delete: remove } } as never;
+      const kept = new Map<string, string>();
+      const head = vi.fn(async (objectKey: string) => (kept.has(objectKey) ? {} : null));
+      const put = vi.fn(async (objectKey: string, body: ReadableStream) => {
+        kept.set(objectKey, await new Response(body).text());
+      });
+      const attachmentEnv = { ...env, R2: { get, head, put, delete: remove } } as never;
       const attachment = {
         uploadId: 'upload-1',
         filename: 'debug.txt',
         size: 4,
         contentType: 'text/plain',
       };
-      mocks.nodeAgent.fetchNodeAgent.mockResolvedValue(new Response('{}', { status }));
+      let upload: FormData;
+      mocks.nodeAgent.fetchNodeAgent.mockImplementation(async (_node, _env, _url, request) => {
+        upload = await new Response(request.body, { headers: request.headers }).formData();
+        return new Response('{}', { status });
+      });
       const launch = launchInstantSession(db as never, attachmentEnv, {
         taskId: 'task-1',
         project,
@@ -675,6 +708,22 @@ describe('launchInstantSession', () => {
           workspaceId: 'workspace-1',
           chatSessionId: 'chat-session-1',
         });
+        // The person can open the file again from the chat: a copy is kept under the chat,
+        // and the first message says which files it carried.
+        expect([...kept]).toEqual([['chat-attachments/project-1/chat-session-1/upload-1', 'test']]);
+        // Before the message exists: its card reads the copy as soon as the message is shown.
+        expect(put.mock.invocationCallOrder[0]).toBeLessThan(
+          mocks.projectData.persistMessage.mock.invocationCallOrder[0]!
+        );
+        expect(mocks.projectData.persistMessage).toHaveBeenCalledWith(
+          attachmentEnv,
+          'project-1',
+          'chat-session-1',
+          'user',
+          // Fork: the stored text keeps the generated list too (native app, agent echo dedup).
+          buildVisibleInitialPrompt({ message: 'Read debug.txt', attachments: [attachment] }),
+          { attachments: [attachment] }
+        );
         expect(mocks.nodeAgent.fetchNodeAgent.mock.invocationCallOrder[0]).toBeLessThan(
           mocks.nodeAgent.startAgentSessionOnNode.mock.invocationCallOrder[0]!
         );
@@ -682,8 +731,7 @@ describe('launchInstantSession', () => {
         // staged upload must remain available until the R2 retention deadline.
         expect(remove).not.toHaveBeenCalled();
         expect(objects.get(key)).toBe('test');
-        const upload = mocks.nodeAgent.fetchNodeAgent.mock.calls[0]![3].body as FormData;
-        expect(await (upload.get('files') as File).text()).toBe('test');
+        expect(await (upload!.get('files') as File).text()).toBe('test');
         expect(mocks.nodeAgent.startAgentSessionOnNode.mock.calls[0]?.[9]).toMatchObject({
           freshWorkspace: true,
         });
@@ -723,7 +771,15 @@ describe('launchInstantSession', () => {
       const [nodeId, , url, request] = mocks.nodeAgent.fetchNodeAgent.mock.calls[0]!;
       expect(nodeId).toBe('node-1');
       expect(new URL(url).pathname).toBe('/workspaces/workspace-1/files/upload');
-      expect(await request.body.get('files').text()).toBe('test');
+      expect(request.body).toBeInstanceOf(ReadableStream);
+      expect(await (upload!.get('files') as File).text()).toBe('test');
+      expect(mocks.projectData.recordInitialAttachmentDelivery).toHaveBeenCalledWith(
+        attachmentEnv,
+        'project-1',
+        'chat-session-1',
+        'workspace-1',
+        status === 200 ? 'queued' : 'failed'
+      );
     }
   );
 

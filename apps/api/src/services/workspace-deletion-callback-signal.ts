@@ -8,6 +8,7 @@ import { log } from '../lib/logger';
 import * as projectDataService from './project-data';
 
 export type WorkspaceDeletionCallbackKind =
+  | 'approved_command'
   | 'acp_activity'
   | 'acp_interaction'
   | 'agent_credential_sync'
@@ -25,11 +26,12 @@ export type WorkspaceDeletionCallbackKind =
   | 'deployment_publish_job_event'
   | 'git_token'
   | 'mcp_token_rotation'
+  | 'mcp_token_renewal'
   | 'messages'
+  | 'network_audit'
   | 'node_acp_heartbeat'
   | 'provisioning_failed'
   | 'ready'
-  | 'registry_push_cred'
   | 'runtime'
   | 'runtime_assets'
   | 'session_snapshot'

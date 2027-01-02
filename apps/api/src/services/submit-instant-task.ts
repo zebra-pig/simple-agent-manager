@@ -1,6 +1,7 @@
 import type {
   AgentEffort,
   CredentialSource,
+  ResourceRequirements,
   TaskAttachment,
   TaskMode,
 } from '@simple-agent-manager/shared';
@@ -20,6 +21,7 @@ import { resolveProjectAgentDefault } from './project-agent-defaults';
 import { validateRunAgentConfiguration } from './run-agent-configuration';
 import type { SamDispatchReservation } from './sam-dispatch-reservation';
 import type { resolveSkillProfile } from './skills';
+import { instantTaskResourceFields } from './task-resource-layers';
 import { transitionTaskToTerminal } from './task-terminal-transition';
 import { getTaskTitleConfig, truncateTitle } from './task-title';
 
@@ -41,6 +43,7 @@ export async function submitInstantTask(input: {
   branchName: string;
   message: string;
   profile: Awaited<ReturnType<typeof resolveSkillProfile>> | null;
+  resourceRequirements?: ResourceRequirements;
   parentTaskId?: string;
   contextSummary?: string;
   historicalContext?: string;
@@ -58,6 +61,13 @@ export async function submitInstantTask(input: {
   sourceIdeaId?: string | null;
 }): Promise<{ taskId: string; sessionId: string; branchName: string; status: 'queued' }> {
   const { db, env, taskId, project, userId, profile, message } = input;
+  const resourceFields = instantTaskResourceFields({
+    project,
+    profile,
+    task: input.resourceRequirements,
+    taskId,
+    userId,
+  });
   const now = new Date().toISOString();
   const taskMode = input.taskMode ?? (profile?.taskMode === 'task' ? 'task' : 'conversation');
   const title =
@@ -102,6 +112,7 @@ export async function submitInstantTask(input: {
     priority: 0,
     parentTaskId: input.parentTaskId ?? null,
     agentProfileHint: profile?.profileId ?? null,
+    ...resourceFields,
     skillId: profile?.skillId ?? null,
     skillHint: profile?.skillId ?? null,
     agentConfigurationId,

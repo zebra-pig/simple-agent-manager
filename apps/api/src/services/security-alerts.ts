@@ -46,7 +46,28 @@ export type SecurityAlert =
       changes: PlatformIntegrationChange[];
     }
   | { kind: 'setup-completed'; changes: PlatformIntegrationChange[] }
-  | { kind: 'account-linked'; userId: string; providerId: string };
+  | { kind: 'account-linked'; userId: string; providerId: string }
+  | { kind: 'two-factor-changed'; userId: string; change: TwoFactorChange }
+  | { kind: 'machine-tool-update'; userId: string; nodeId: string; machine: string; tool: string };
+
+/** A change to an account's second factors, told to the account owner. */
+export type TwoFactorChange =
+  | 'authenticator-added'
+  | 'passkey-added'
+  | 'authenticator-removed'
+  | 'passkey-removed'
+  | 'recovery-codes-regenerated'
+  | 'reset-by-admin';
+
+const TWO_FACTOR_CHANGE_TEXT: Record<TwoFactorChange, string> = {
+  'authenticator-added': 'An authenticator app was added as a second factor.',
+  'passkey-added': 'A passkey was added as a second factor.',
+  'authenticator-removed': 'The authenticator app was removed.',
+  'passkey-removed': 'A passkey was removed.',
+  'recovery-codes-regenerated': 'New recovery codes were generated; the old ones no longer work.',
+  'reset-by-admin':
+    'An administrator reset two-factor authentication: every second factor and recovery code was removed.',
+};
 
 export interface SecurityAlertEmail {
   subject: string;
@@ -124,15 +145,23 @@ export async function deliverSecurityAlert(
     }
     const email = await buildSecurityAlertEmail(env, alert, now);
     if (!email) return;
-    const linkedOwner =
-      alert.kind === 'account-linked'
-        ? await env.DATABASE.prepare('SELECT email FROM users WHERE id = ?')
-            .bind(alert.userId)
-            .first<{ email: string }>()
+    // Account alerts go to the account's owner; installation alerts to the superadmins.
+    const accountUserId =
+      alert.kind === 'account-linked' ||
+      alert.kind === 'two-factor-changed' ||
+      alert.kind === 'machine-tool-update'
+        ? alert.userId
         : null;
-    const linkedRecipients = linkedOwner?.email ? [linkedOwner.email] : [];
-    const recipients =
-      alert.kind === 'account-linked' ? linkedRecipients : await ownerRecipients(env);
+    const accountOwner = accountUserId
+      ? await env.DATABASE.prepare('SELECT email FROM users WHERE id = ?')
+          .bind(accountUserId)
+          .first<{ email: string }>()
+      : null;
+    const recipients = accountUserId
+      ? accountOwner?.email
+        ? [accountOwner.email]
+        : []
+      : await ownerRecipients(env);
     if (recipients.length === 0) {
       log.error('security_alert.no_recipients', { kind: alert.kind });
       return;
@@ -179,6 +208,12 @@ async function ownerRecipients(env: Env): Promise<string[]> {
   return owner ? [owner] : [];
 }
 
+/** What was asked of a machine, unless it was the update of a tool. */
+const MACHINE_ACTION_TEXT: Record<string, string> = {
+  'docker-on': 'switching Docker on',
+  'docker-off': 'switching Docker off',
+};
+
 /** The email for an alert, or null when there is nothing to tell (e.g. a non-social link). */
 export async function buildSecurityAlertEmail(
   env: Env,
@@ -188,6 +223,41 @@ export async function buildSecurityAlertEmail(
   const appUrl = `https://app.${env.BASE_DOMAIN}`;
   const when = formatWhen(now);
   if (alert.kind === 'account-linked') return accountLinkedEmail(env, alert, appUrl, when);
+  if (alert.kind === 'two-factor-changed') {
+    return {
+      subject: 'SAM security alert: your two-factor authentication changed',
+      text: [
+        `Your two-factor authentication changed on SAM at ${appUrl}.`,
+        '',
+        `When: ${when}`,
+        `What changed: ${TWO_FACTOR_CHANGE_TEXT[alert.change]}`,
+        '',
+        `Review your second factors: ${appUrl}/settings/security`,
+        '',
+        'If you did not make this change, someone may be signed in to your account: sign in,',
+        'review your passkeys and authenticator app, and revoke unused tokens in Settings > Access.',
+      ].join('\n'),
+    };
+  }
+
+  if (alert.kind === 'machine-tool-update') {
+    const machine = sanitizeLabel(alert.machine);
+    const what = MACHINE_ACTION_TEXT[alert.tool] ?? `an update of ${alert.tool}`;
+    return {
+      subject: `SAM security alert: ${what} was requested for your machine`,
+      text: [
+        `For your machine "${machine}", ${what} was confirmed with your second factor,`,
+        `on SAM at ${appUrl}.`,
+        '',
+        `When: ${when}`,
+        `See how it went: ${appUrl}/nodes/${encodeURIComponent(alert.nodeId)}`,
+        '',
+        'If this was not you, someone is signed in to your account and has your second factor: change',
+        `your second factors at ${appUrl}/settings/security, which also takes back a request that has not`,
+        'begun, and revoke unused tokens in Settings > Access.',
+      ].join('\n'),
+    };
+  }
 
   const integrationsUrl = `${appUrl}/admin/integrations`;
   const lines = describeChanges(alert.changes);

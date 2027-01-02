@@ -18,6 +18,36 @@ Interrupted `stopping` teardown remains eligible for convergence under the origi
 
 Failed full-snapshot attempts are bounded by a persisted episode (`apps/api/src/services/session-sleep-episode.ts`): three failures or 15 minutes by default. The fallback rechecks canonical no-in-flight-work idleness and runtime ownership, retains the transcript and successful backups, records its decision and degraded-recovery notice durably, and releases compute through the shared sleep teardown and NodeLifecycle deletion paths. A verified Git recovery point permits restoring that point with a fresh harness. Without one, VM and Instant continuation start fresh from the transcript, without claiming an exact restore; partial backup keys remain retained. Legacy preservation-blocked episodes re-enter the same guarded cleanup. Stop and deletion failures remain retryable across restarts. Other workspaces and intentional warm-node retention are preserved. A changed runtime generation blocks only the obsolete intent.
 
+A wake whose restore comes back `degraded` keeps its save. Before the fresh agent starts, `keepSaveAfterFailedRestore()` (`apps/api/src/services/session-kept-saves.ts`) adds a `session_snapshot_kept_saves` row for that snapshot generation, called from `startSamAwareAgentSession()` on a VM and from `instantFailedRestoreStart()` on an Instant chat's last restore attempt. The row references the existing R2 objects; nothing is copied. While it exists, the next completed sleep (`completeSessionSnapshot()`) and the snapshot purge leave those objects alone. `purgeKeptSaves()` deletes them when the row expires or its project or user is gone, and `deleteKeptSavesForChat()` when the chat's owner archives it (`stopChat()`) or closes its task, or when the workspace that made the save is deleted (`deleteSessionSnapshotState()`). The VM agent reports which parts came back in `restoredParts`; an agent that does not is treated as if files may be missing. The `recover_saved_files` MCP tool (`apps/api/src/routes/mcp/kept-save-tools.ts`) sends the save to the chat's current workspace through the existing file-upload endpoint and never returns a storage key or URL.
+
+An expired save can also outlive a chat that woke and then ended before sleeping again.
+`purgeFinishedSnapshotCandidates()` (`apps/api/src/scheduled/finished-session-snapshot-purge.ts`)
+removes that storage without ending a chat or destroying a container. Its selection, claim and
+final deletion require a stopped/failed summary or no project (a present nonterminal summary always vetoes),
+no non-deleted workspace through the current chat binding, saved workspace, recovery workspace or session summary, no live linked task, and
+no sleep or wake in progress, including a NULL `sleep_after` deadline. Even `terminal_failed`
+can retain a deadline for durable blocked-stop reconciliation; that queued work keeps its save.
+A save changed by a capture or wake wins the compare-and-set;
+recent capture progress defers cleanup for the larger of `SESSION_SLEEP_CLAIM_LEASE_MS` and
+`SESSION_SNAPSHOT_UPLOAD_URL_TTL_SECONDS`. Unknown or contradictory states keep the save.
+Unfinished capture generations are held for reconciliation regardless of age. The final D1 batch transfers the completed save’s immutable object keys
+to `session_snapshot_purge_objects` while deleting the snapshot. `purgeSnapshotObjectIntents()`
+(`scheduled/session-snapshot-purge-objects.ts`) claims bounded cleanup work, checks `isSaveKept()`
+for the generation, and retains the intent across interruption or object-store failure.
+It removes the intent only after successful object deletion or confirmed kept-save ownership;
+no successor capture can overwrite that cleanup record. `purgeSnapshotObjectIntents()` sets
+the retry delay to `max(lease, min(intent age, cap))`, where the lease is
+`SESSION_SLEEP_CLAIM_LEASE_MS` and the cap is the Admin → Settings control
+`sessionSnapshots.objectCleanupMaxRetryDelayMs` (default `86400000` milliseconds, one day;
+range `600000`–`604800000`).
+New intents retry after the default ten-minute lease. As a persistent failure ages, its
+delay grows roughly doubling until it reaches one day at the default cap. Missing or unreadable age uses the
+cap, and the lease remains the floor even when configured above that cap. The keys remain
+durably queued for automatic retry; permanent D1/R2 failures have no finite completion guarantee.
+`runSessionSnapshotPurge()` shares its batch between sleeping and finished chats, reserves half
+for each when both have work, and lends unused capacity to the other. The operational cron
+records the new class in `sessionSnapshotFinishedPurgeDeleted` (`scheduled/handler.ts`). It also records unfinished-capture holds in `sessionSnapshotPurgeHeldCaptures` and nonterminal, unknown or contradictory lifecycle holds in `sessionSnapshotPurgeHeldState`.
+
 Task completion can occur before the final answer finishes streaming. Working activity reports retain the completion sleep intent while releasing any preparing claim. Terminal-session ledger cleanup independently protects the finishing response for the configured `SESSION_SLEEP_AFTER_MS` interval from completion (falling back to the task update time for legacy records), then checks canonical prompt and background-work activity. The D1 session summary follows the authoritative ProjectData session status, so cleanup cannot mark a protected conversation stopped in the UI. Automatic sleep and teardown also measure a completed prompt’s stale interval from the later real-work or task-completion time; an old, long-running prompt cannot become immediately sleep-eligible while its final answer streams. A confirmed idle report still releases the teardown safety gate immediately. Stale activity and absent state expire through these existing bounded intervals. A turn on a still-running task that has persisted no message and made no harness progress for `operations.sessionStaleTurnNoWorkMinutes` (30 minutes by default) no longer blocks sleep either (`classifySessionIdleness()` in `apps/api/src/services/session-idleness.ts`, reason `prompt_turn_stale`), because the VM keeps re-reporting a turn that never returns and the stale-activity probe confirms it as open.
 
 The cleanup cron tears managed VMs down in two phases when the provider deletes through a long-running operation (GCP). The stopped/destroying handoff phases and stranded-node retirement send the delete after a write-ahead record on the node row, and the node stays `destroying`. The first phase of the next cron run, `sweepProviderDeletionConfirmations()` (`apps/api/src/scheduled/node-cleanup/handoff-phases.ts`), writes termination proof only when the provider's own record shows that exact instance deleted (`services/node-provider-deletion.ts`). See [Security](/docs/architecture/security/) for the proof rules.
@@ -32,7 +62,7 @@ VM wake releases the old workspace's unique conversation binding in the same D1 
 
 The released workspace keeps its deletion authority. Its snapshot still names it, and while that snapshot holds the wake claim (`recovery_task_id` set and `recovery_status` `waking`, `failed` or `restored`; a completed sleep resets the status), the preservation check behind automatic workspace deletion (`findPreservationSnapshot()` in `apps/api/src/services/workspace-deletion-preservation.ts`) and whole-VM retirement (`snapshotConversationMatchesSql()` in `apps/api/src/services/preserved-vm-retirement.ts`) both treat it as preserved. An unbound workspace whose snapshot holds no wake claim, or that more than one snapshot names, stays unpreserved. So a slept workspace under a wake is deleted with proof, which releases the wake fence (`assertReplacementDeletionConfirmed`), and its stopped node retires on the first cleanup pass.
 
-Preservation is also recorded on the source workspace itself. The per-chat snapshot row moves to the replacement on its first capture, and that capture's completion deletes the previous generation's objects, after which the row can no longer say the source was preserved. So the writer that grants preservation also copies a receipt of the exact generation onto `workspaces.preservation_receipt_json` (`preservationReceiptStatement()` in `apps/api/src/services/workspace-preservation-receipt.ts`): the verified full sleep, and the eviction callback when the VM agent reported that generation's capture as quiesced. A live eviction capture is never granted. A receipt grants deletion only once a committed wake fully restored its exact generation. A `degraded` restore (any HOME, WIP or git failure the VM agent reports) releases nothing (`stepResults.snapshotRestoreComplete`). When a full restore completes, the TaskRunner keeps the generation it restored (`completeSessionSnapshotRecoveryGeneration()`, `stepResults.restoredSnapshotGeneration`). Its commit to `in_progress` stamps `restoredAt` on the receipt of that generation in the same D1 batch (`transitionToInProgress()` in `apps/api/src/durable-objects/task-runner/in-progress-transition.ts`, `restoredSourceReceiptStampStatement()`). A wake that fails after restoring therefore never releases its source, and the stamp survives a successor capture that replaces the row's live generation first. After the commit, the TaskRunner clears its eviction fence and calls `releaseRestoredSourceWorkspaces()` (`handleAgentSession()` in `agent-session-step.ts`) to queue the source for deletion; if that release is lost, the stopped-workspace sweep re-queues the source from its receipt (`sweepStaleStoppedWorkspaces()`). The fence requires the source to stay `evicted`, but it accepts this runner's own restore while the source keeps its fenced generation or its row is gone (`evictionRecoveryRestoredByRunner()`); an explicit Restart mints a new generation and still revokes the wake. The deletion check accepts a receipt only for the exact workspace, node, incarnation, owner, project and runtime generation. Before the restore is recorded, the snapshot row decides, and for an evicted source it also requires a complete restore (`restore_status = 'restored'`) whose wake committed (`evictionWakeCommittedSql()` in `workspace-deletion-preservation.ts`, shared with the sweep). Rows preserved before receipts existed fall back to the snapshot-row path, which also backfills the receipt.
+Preservation is also recorded on the source workspace itself. The per-chat snapshot row moves to the replacement on its first capture, and that capture's completion deletes the previous generation's objects unless a failed restore kept them, after which the row can no longer say the source was preserved. So the writer that grants preservation also copies a receipt of the exact generation onto `workspaces.preservation_receipt_json` (`preservationReceiptStatement()` in `apps/api/src/services/workspace-preservation-receipt.ts`): the verified full sleep, and the eviction callback when the VM agent reported that generation's capture as quiesced. A live eviction capture is never granted. A receipt grants deletion only once a committed wake fully restored its exact generation. A `degraded` restore (any HOME, WIP or git failure the VM agent reports) releases nothing (`stepResults.snapshotRestoreComplete`). When a full restore completes, the TaskRunner keeps the generation it restored (`completeSessionSnapshotRecoveryGeneration()`, `stepResults.restoredSnapshotGeneration`). Its commit to `in_progress` stamps `restoredAt` on the receipt of that generation in the same D1 batch (`transitionToInProgress()` in `apps/api/src/durable-objects/task-runner/in-progress-transition.ts`, `restoredSourceReceiptStampStatement()`). A wake that fails after restoring therefore never releases its source, and the stamp survives a successor capture that replaces the row's live generation first. After the commit, the TaskRunner clears its eviction fence and calls `releaseRestoredSourceWorkspaces()` (`handleAgentSession()` in `agent-session-step.ts`) to queue the source for deletion; if that release is lost, the stopped-workspace sweep re-queues the source from its receipt (`sweepStaleStoppedWorkspaces()`). The fence requires the source to stay `evicted`, but it accepts this runner's own restore while the source keeps its fenced generation or its row is gone (`evictionRecoveryRestoredByRunner()`); an explicit Restart mints a new generation and still revokes the wake. The deletion check accepts a receipt only for the exact workspace, node, incarnation, owner, project and runtime generation. Before the restore is recorded, the snapshot row decides, and for an evicted source it also requires a complete restore (`restore_status = 'restored'`) whose wake committed (`evictionWakeCommittedSql()` in `workspace-deletion-preservation.ts`, shared with the sweep). Rows preserved before receipts existed fall back to the snapshot-row path, which also backfills the receipt.
 
 A wake can release the source's chat binding while its deletion is queued or already claimed. The deletion identity accepts that release (`chatBindingAllowsDeletion()` in `apps/api/src/services/workspace-deletion-identity.ts`) but still refuses a different chat, or a binding appearing on a workspace that was queued unbound. Lifecycle closure reads the row's current binding, so it never stops the conversation that moved to the replacement.
 
@@ -202,12 +232,14 @@ Each node gets one `NodeLifecycle` Durable Object, accessed via `env.NODE_LIFECY
 stateDiagram-v2
     [*] --> active
     active --> warm : Task complete / idle
-    warm --> active : Claimed by new task
+    warm --> active : Claimed by new task, or a workspace placed on it
     warm --> destroying : Warm timeout elapsed
 ```
 
-- `markIdle(nodeId, userId)` — transitions to warm, schedules cleanup alarm
+- `markIdle(nodeId, userId)` — transitions to warm and schedules the cleanup alarm, but only while no workspace or live placement claim holds the node; the warm mark is written to D1 with the same emptiness check, so a placement that lands after the occupancy read keeps the node active
+- `markActive()` — ends a warm window because a workspace was placed on the node by a path other than `tryClaim`
 - `tryClaim(taskId)` — atomically claims a warm node for reuse (single-threaded, no races)
+- `releaseClaim(taskId)` — drops an unused claim, then decides like `markIdle`: the node goes warm again only if nothing holds it
 - `scheduleWorkspaceDeletion(...)` — retains the exact workspace/node/user/project/session/runtime incarnation and the next bounded retry time
 - `claimWorkspaceDeletionAttempt(...)` — atomically records the point of no return before VM network I/O; restart/rebuild cancellation is refused afterward
 - `confirmWorkspaceDeletion(...)` — removes queue state only after VM-confirmed absence/success or strict provider/container termination proof
@@ -221,12 +253,44 @@ Stop route. It keys on the node the workspace ran on, never on the task that pro
 it skips user-owned, deployment, Instant and occupied nodes, nodes that are already warm, and
 nodes the cleanup sweep could not later destroy. A failed handoff destroys nothing.
 
+Any workspace placed on a warm node ends its warm window, whichever path placed it. A warm claim
+(`tryClaim()`) does so itself. The other placement writes (`reserveWorkspacePlacement()`,
+`attachPrecreatedWorkspacePlacement()` and `reserveWorkspaceRestart()` in
+`apps/api/src/services/workspace-placement.ts`) clear `nodes.warm_since` in the same D1 batch and
+then call `markActive()` (`runPlacementEndingWarmWindow()` in
+`apps/api/src/services/node-warm-placement.ts`). So "already warm" means no workspace was placed
+since the window started, and the window restarts when the reused node's last workspace leaves.
+`markActive()` (`markActiveSerialized()` in
+`apps/api/src/durable-objects/node-lifecycle-warm-pool.ts`) only acts on a warm node that has an
+active workspace in D1; it never takes a claim or touches a destroying node. The call is best
+effort: if it fails, the alarm's D1 occupancy fence (`handoffIdleNode()`) still keeps the occupied
+node, and the cleared D1 mark lets the handoff restart the window.
+
+Every refused warm claim is recorded as a `claim_refused` row in `node_lifecycle_decisions`, with a
+reason naming the refusing check. NodeLifecycle records its own refusals (`refuseClaim()` in
+`node-lifecycle-warm-pool.ts`, with `explainWarmNodeClaimRefusal()` in
+`node-lifecycle-warm-claims.ts` naming a refused D1 claim write): `node_active`,
+`node_destroying`, `claimed_by_other_task`, `source_task_revoked`, `task_missing`,
+`task_terminal`, `node_not_running`, `incumbent_claim`, `recovery_guard_unmet` or
+`claim_write_refused`. The TaskRunner records the rest (`noteWarmClaimRefused()` in
+`apps/api/src/durable-objects/task-runner/warm-claim-refusals.ts`): warm nodes it drops before
+asking NodeLifecycle (`past_lifetime_cutoff`, `not_authoritative`, `agent_version_incompatible`,
+`insufficient_resources`, `selection_unresolved`, `startup_backlog`), a claim persisted by an
+earlier attempt that can no longer be used (`persisted_claim_node_gone`, `past_lifetime_cutoff`,
+`selection_unresolved`), `node_no_longer_warm`, `no_capacity_after_claim`, `claim_threw`, and
+`no_lifecycle_state` (NodeLifecycle held no state, so it had no node id to record against).
+`claim_refused_unnamed` is a fallback for a refusal that arrives without a reason. TaskRunner rows
+are deduplicated per node and reason within the operations telemetry window, because a waiting
+task re-runs selection on every admission retry. Recording is best effort and never blocks a start.
+
 The cron cleanup sweep backstops every path that still misses the handoff
 (`sweepEmptyNodeWarmHandoff()` in `apps/api/src/scheduled/node-cleanup/empty-node-warm-handoff.ts`).
 A running, healthy, managed workspace VM with no live workspace, no `warm_since`, no recent
 warm-node claim and no workspace activity for `NODE_EMPTY_WARM_HANDOFF_GRACE_MS` is handed to
 `markIdle()`, so the normal warm timeout, warm reuse and stopped-node teardown apply. Each
 handoff is recorded in observability with `recoveryType: 'empty_node_warm_handoff'`.
+For `stopping` workspaces, this backstop uses the confirmed runtime stop, last readiness,
+or creation time instead of the `updated_at` clock refreshed by deletion retries.
 
 A VM timeout, transport error, or unknown response is never deletion proof. The queue keeps
 the workspace quarantined in `stopping` and retries with bounded exponential backoff. Every
@@ -290,20 +354,26 @@ TaskRunner replans through node selection; after `operations.workspacePlacementM
 consecutive refusals (3 by default), an owned provisioned node gets one fallback to normal placement.
 The rejected host retains cleanup/lifetime provenance; an empty host enters warm retention and an
 occupied host stays active. Exhausting the refusal budget again fails the run with the refusal reasons (`handleWorkspacePlacementRefused()` in
-`durable-objects/task-runner/workspace-placement-rejection.ts`). Disk pressure remains a live overload veto. CPU saturation is one only for a node that already holds a workspace reservation: an empty node, warm ones included, is admitted on declared reservations alone, because bootstrap work can saturate a fresh host's CPU before any workspace exists. Exclusive requests require an empty
+`durable-objects/task-runner/workspace-placement-rejection.ts`). Disk pressure remains a live overload veto. CPU saturation is one only for a node that already holds a workspace reservation: an empty node, warm ones included, is admitted on declared reservations alone, because bootstrap work can saturate a fresh host's CPU before any workspace exists. A person's own machine (`node_class = 'user-owned'`) has no CPU ceiling at all. When only such machines can take a run and one still runs the previous agent version after an update of SAM, the run stays in `node_selection` and looks again on each alarm, for up to `machines.updateWaitMinutes` (`waitForMachineUpdate` in `durable-objects/task-runner/machine-selection.ts`). Exclusive requests require an empty
 node, and an active exclusive workspace prevents any additional placement. Legacy workspace-count
 and co-tenant settings remain compatible audit data but do not block placement.
 
-A node that is building another workspace is not refused. The VM agent builds one workspace at a
-time (`acquireBuildSlot()` in `packages/vm-agent/internal/server/workspaces.go`), so a placement
-there waits for every workspace still `creating` on that node. Node selection ranks admitted nodes
-by that startup backlog before the pool strategy (`compareReusableHosts()` in
-`durable-objects/task-runner/task-placement-strategy.ts`), reading the D1 `creating` count from the
-rows `loadActiveWorkspaceReservationUsage()` already loads. An explicit location ranks before
+A node that is building another workspace is not refused. The VM agent builds one devcontainer at
+a time (`acquireBuildSlot()` in `packages/vm-agent/internal/server/workspace_provision.go`), so a
+full-profile placement there waits for every full-profile workspace still `creating` on that node.
+A lightweight setup builds no image and does not take the slot (`provisionBuildsDevcontainer()`),
+so it does not queue and does not count. Node selection ranks admitted nodes by that startup
+backlog before the pool strategy (`compareReusableHosts()` in
+`durable-objects/task-runner/task-placement-strategy.ts`), reading the D1 count of `creating`
+workspaces whose profile is not `lightweight` (`startupQueueWorkspaceSql()` in
+`services/workspace-reservation-usage.ts`) from the rows `loadActiveWorkspaceReservationUsage()`
+already loads. An explicit location ranks before
 backlog; otherwise the resolved location (a woken session's previous region, else the provider
 or platform default) is only a tie-break after it. When another admitted node was available, the TaskRunner
 carries the chosen node's observed backlog into the final reservation, which refuses the claim if
-that node's backlog has grown since (`maxStartupBacklog` in `reserveWorkspacePlacement()`). Such a
+that node's backlog has grown since (`maxStartupBacklog` in `reserveWorkspacePlacement()`). A
+lightweight run carries no such guard (`resolveStartupBacklogGuard()`), because it waits for no
+build. Such a
 refusal replans without counting toward `operations.workspacePlacementMaxRejections`; after
 `operations.workspacePlacementBacklogConflictRetries` such conflicts (3 by default) since the run's last
 successful reservation, the next reservation omits only that guard; capacity refusals neither add to
@@ -312,7 +382,8 @@ even when its queue is long.
 
 Queued work is timed against its own budget (`workspace-creating-deadline.ts`). Every transition
 into `creating` starts a per-attempt clock (`workspaces.creating_started_at`), and the build-started
-callback records when the VM agent took the build slot (`workspaces.build_started_at`, first write
+callback records when the VM agent started provisioning: when it took the build slot, or at once
+for a lightweight setup, which skips it (`workspaces.build_started_at`, first write
 wins, in `routes/projects/build-started-callback.ts`). Before the build starts, the attempt has the
 queue budget (`operations.workspaceBuildQueueTimeoutMinutes`, 60 minutes by default, or the build
 budget if that is larger). After it starts, the attempt has the build budget from that moment. The

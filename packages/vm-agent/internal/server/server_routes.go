@@ -15,11 +15,6 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 	// Health check
 	register("GET /health", s.handleHealth)
 
-	// Terminal WebSocket (single-session and multi-session)
-	register("GET /terminal/ws", s.handleTerminalWS)
-	register("GET /terminal/ws/multi", s.handleMultiTerminalWS)
-	register("POST /terminal/resize", s.handleTerminalResize)
-
 	// Node/workspace management routes (control-plane authenticated).
 	register("GET /workspaces", s.handleListWorkspaces)
 	register("POST /workspaces", s.handleCreateWorkspace)
@@ -71,6 +66,7 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 
 	register("GET /debug-package", s.handleDebugPackage)
 	register("POST /admin/restart-agent", s.handleRestartAgent)
+	register("POST /admin/repair-callbacks", s.handleRepairCallbacks)
 	register("GET /events", s.handleListNodeEvents)
 	register("GET /events/export", s.handleExportEvents)
 	register("GET /metrics/export", s.handleExportMetrics)
@@ -95,6 +91,9 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 	register("POST /workspaces/{workspaceId}/mcp/build-and-publish-jobs/{jobId}/collect", s.handleMcpBuildContextCollect)
 	register("POST /workspaces/{workspaceId}/mcp/build-and-publish-jobs/{jobId}/cancel", s.handleMcpBuildAndPublishJobCancel)
 
+	register("POST /workspaces/{workspaceId}/mcp/approved-commands", s.handleApprovedCommandStart)
+	register("GET /workspaces/{workspaceId}/mcp/approved-commands/{runId}", s.handleApprovedCommandStatus)
+	register("POST /workspaces/{workspaceId}/mcp/approved-commands/{runId}/cancel", s.handleApprovedCommandCancel)
 	register("POST /workspaces/{workspaceId}/mcp/secret-exec", s.handleMcpSecretExecStart)
 	register("GET /workspaces/{workspaceId}/mcp/secret-exec/{jobId}", s.handleMcpSecretExecStatus)
 	register("POST /workspaces/{workspaceId}/mcp/secret-exec/{jobId}/cancel", s.handleMcpSecretExecCancel)
@@ -111,26 +110,7 @@ func (s *Server) setupRoutes(mux *http.ServeMux) {
 func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		allowed := false
-
-		for _, o := range allowedOrigins {
-			if o == "*" || o == origin {
-				allowed = true
-				break
-			}
-			// Support wildcard subdomain patterns like "https://*.example.com"
-			if strings.Contains(o, "*.") {
-				// Split pattern into scheme + wildcard domain
-				// e.g. "https://*.example.com" → prefix="https://", suffix=".example.com"
-				wildcardIdx := strings.Index(o, "*.")
-				prefix := o[:wildcardIdx]
-				suffix := o[wildcardIdx+1:] // includes the dot
-				if strings.HasPrefix(origin, prefix) && strings.HasSuffix(origin, suffix) {
-					allowed = true
-					break
-				}
-			}
-		}
+		allowed := corsOriginAllowed(origin, allowedOrigins)
 
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -146,4 +126,28 @@ func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func corsOriginAllowed(origin string, allowedOrigins []string) bool {
+	allowed := false
+
+	for _, o := range allowedOrigins {
+		if o == "*" || o == origin {
+			allowed = true
+			break
+		}
+		// Support wildcard subdomain patterns like "https://*.example.com"
+		if strings.Contains(o, "*.") {
+			// Split pattern into scheme + wildcard domain
+			// e.g. "https://*.example.com" → prefix="https://", suffix=".example.com"
+			wildcardIdx := strings.Index(o, "*.")
+			prefix := o[:wildcardIdx]
+			suffix := o[wildcardIdx+1:] // includes the dot
+			if strings.HasPrefix(origin, prefix) && strings.HasSuffix(origin, suffix) {
+				allowed = true
+				break
+			}
+		}
+	}
+	return allowed
 }

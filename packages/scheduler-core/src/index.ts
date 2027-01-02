@@ -68,6 +68,7 @@ export {
 } from './placement-resolver-capacity';
 export {
   hasNoCapacityPoolCandidates,
+  needsRegisteredMachine,
   resolveReusableNodeCapacitySnapshot,
 } from './placement-resolver-capacity-reuse';
 export {
@@ -164,12 +165,14 @@ export {
 } from './workspace-reservation-usage';
 export {
   cpuBudgetMillis,
+  DISK_PRESSURE_REASON,
   evaluateWorkspaceReservationCapacity,
   hasWorkspaceReservationCapacity,
   MEASURED_MEMORY_OVERRUN_REASON,
   normalizeLoadAverageToCpuPercent,
   parseWorkspaceAdmissionMetrics,
   resolveTrustedWorkspaceNodeCapacity,
+  STALE_TELEMETRY_REASON,
   usableMemoryMb,
   type WorkspaceResourceNode,
 } from './workspace-resource-capacity';

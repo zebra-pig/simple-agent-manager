@@ -149,7 +149,7 @@ func TestSelectAgentReturnsWhySelectionFailed(t *testing.T) {
 	host := newTestSessionHost(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := host.SelectAgent(ctx, "claude-code")
+	_, err := host.SelectAgent(ctx, "claude-code")
 	if err == nil {
 		t.Fatal("SelectAgent without a reachable credential source returned nil")
 	}

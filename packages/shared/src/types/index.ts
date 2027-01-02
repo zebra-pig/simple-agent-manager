@@ -326,6 +326,7 @@ export type {
   GitPushResult,
   ListTaskEventsResponse,
   ListTasksResponse,
+  ListTaskSummariesResponse,
   RequestAttachmentUploadRequest,
   RequestAttachmentUploadResponse,
   RunTaskRequest,
@@ -343,6 +344,7 @@ export type {
   TaskSortOrder,
   TaskStatus,
   TaskStatusEvent,
+  TaskSummary,
   TaskTerminalStatus,
   TaskTerminalTransitionEvent,
   TaskTriggerExecutionInfo,
@@ -413,6 +415,8 @@ export { PROJECT_EVENT_SUBSCRIPTION_CALLER_KINDS, PROJECT_EVENT_SUBSCRIPTION_OWN
 export { DEFAULT_PROJECT_EVENT_REQUESTED_DELIVERY, PROJECT_EVENT_AUDIENCE_SCOPES, PROJECT_EVENT_CONTRACT_VERSION, PROJECT_EVENT_DELIVERY_ADAPTER_ACTIONS, PROJECT_EVENT_DELIVERY_ADAPTER_KINDS, PROJECT_EVENT_DELIVERY_ATTEMPT_STATES, PROJECT_EVENT_DELIVERY_BATCH_STATES, PROJECT_EVENT_DELIVERY_CAPABILITY_MODES, PROJECT_EVENT_DELIVERY_RESOLUTION_REASONS, PROJECT_EVENT_DELIVERY_TARGET_STATES, PROJECT_EVENT_FILTER_FIELDS, PROJECT_EVENT_FILTER_VERSION, PROJECT_EVENT_REQUESTED_DELIVERY_MODES, PROJECT_EVENT_RESOLVED_DELIVERY_MODES, PROJECT_EVENT_SEVERITIES, PROJECT_EVENT_SUBSCRIPTION_OWNER_TYPES, PROJECT_EVENT_SUBSCRIPTION_STATES } from './project-events';
 export {
   AGENT_ACTIVITY_STATES,
+  ATTACHED_FILES_SECTION_END,
+  ATTACHED_FILES_SECTION_START,
   ATTACHMENT_DEFAULTS,
   COMPLETION_EVIDENCE_VERIFICATION_KINDS,
   EXECUTION_STEP_LABELS,
@@ -470,9 +474,9 @@ export type {
   SessionIdeaLink,
   SessionStateSnapshot,
   SessionSummary,
-  TerminalTokenRequest,
-  TerminalTokenResponse,
   UpdateAgentSessionRequest,
+  WorkspaceConnectionTokenRequest,
+  WorkspaceConnectionTokenResponse,
   WorkspaceTab,
   WorktreeInfo,
   WorktreeListResponse,
@@ -487,6 +491,25 @@ export {
 
 // Activity
 export type { ActivityActorType, ActivityEvent, ActivityEventType } from './activity';
+
+// Machines
+export type {
+  Machine,
+  MachineJoinCode,
+  MachineLock,
+  MachineLockAnswer,
+  MachinePool,
+  MachineSignature,
+  MachinesResponse,
+  MachineTool,
+  MachineToolAction,
+  MachineToolUpdate,
+  MachineToolUpdateStatus,
+  RequestMachineToolUpdate,
+  UpdatableMachineTool,
+  UpdateMachineRequest,
+} from './machine';
+export { MACHINE_TOOL_ACTIONS, UPDATABLE_MACHINE_TOOLS } from './machine';
 
 // Notification
 export type {
@@ -517,7 +540,16 @@ export type {
   WebPushSubscriptionResponse,
   WebPushSubscriptionsResponse,
 } from './notification';
-export { NOTIFICATION_CHANNELS, NOTIFICATION_TYPES, NOTIFICATION_URGENCIES } from './notification';
+export {
+  isUpdateNotification,
+  NOTIFICATION_CHANNELS,
+  NOTIFICATION_INBOX_ROLE,
+  NOTIFICATION_TYPES,
+  NOTIFICATION_URGENCIES,
+  NOTIFICATION_WS_PING,
+  NOTIFICATION_WS_PONG,
+  notificationTouchesInbox,
+} from './notification';
 export type {
   DecideOperationsActionApprovalRequest,
   DecideOperationsActionApprovalResponse,
@@ -998,6 +1030,7 @@ export type {
   VmSteerResponse,
 } from './mailbox';
 export {
+  answersPermissionRequest,
   canSteerMessageClass,
   DELIVERY_STATE_TRANSITIONS,
   DELIVERY_STATES,
@@ -1175,7 +1208,9 @@ export type {
 export type {
   LegacyVmSizeResolutionInput,
   PlacementExplanation,
+  RequiredOs,
   ResolvedResourceReservation,
+  ResourceDefaults,
   ResourceRequirementField,
   ResourceRequirementFieldProvenance,
   ResourceRequirementProvenance,
@@ -1183,6 +1218,7 @@ export type {
   ResourceRequirementsSource,
   ResourceResolutionInput,
 } from './resource';
+export { REQUIRED_OS_VALUES } from './resource';
 
 // Report Issue
 export type {
@@ -1231,6 +1267,7 @@ export type {
 export {
   buildSamNotice,
   CHAT_CONTEXT_SUMMARY_SOURCE,
+  CHAT_ENDED_SOURCE,
   parseSamNotice,
   SAM_NOTICE_LIMITS,
   SAM_NOTICE_METADATA_KEY,
@@ -1275,14 +1312,17 @@ export type {
   InboxAskAnswerShape,
   InboxContextMessage,
   InboxConversation,
+  InboxConversationResponse,
   InboxCountResponse,
   InboxErrorAction,
   InboxErrorActionOption,
   InboxFilter,
   InboxItem,
   InboxItemContext,
+  InboxItemFile,
   InboxItemKind,
   InboxItemResponse,
+  InboxItemUpdateNote,
   InboxLink,
   InboxListResponse,
   InboxReplyAttribution,
@@ -1303,11 +1343,15 @@ export {
   INBOX_AGENT_URL_LINK_KINDS,
   INBOX_ASK_ANSWER_SHAPES,
   INBOX_CONFIRM_OPTIONS,
+  INBOX_CONVERSATION_ENTRY_KINDS,
   INBOX_ERROR_ACTIONS,
+  INBOX_FILE_LINK_KINDS,
   INBOX_FILTERS,
   INBOX_ITEM_KINDS,
   INBOX_STORES,
   INBOX_WRITE_TOOL,
+  isInboxFileId,
+  isInboxFileLink,
   parseInboxRef,
 } from './inbox';
 export type {

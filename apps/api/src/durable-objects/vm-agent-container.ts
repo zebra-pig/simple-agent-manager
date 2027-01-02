@@ -6,11 +6,26 @@ import type { Env } from '../env';
 import { log } from '../lib/logger';
 import { parsePositiveInt } from '../lib/route-helpers';
 import { maybeJsonRecord } from '../lib/runtime-validation';
-import { getCfContainerCreateWorkspaceTimeoutMs } from '../services/cf-container-timeouts';
+import { resolveAdminSetting } from '../services/admin-settings-resolution';
+import {
+  DEFAULT_CF_CONTAINER_SLEEP_AFTER,
+  DEFAULT_CF_CONTAINER_UNLOAD_DELAY_MS,
+  getCfContainerCreateWorkspaceTimeoutMs,
+} from '../services/cf-container-timeouts';
 import { commitContainerWakeFromSleep } from '../services/container-wake-commit';
 import { loadInstantRestoreWorkspace } from '../services/instant-restore-workspace';
-import { instantTranscriptFallbackStart } from '../services/instant-transcript-fallback';
+import {
+  capabilityAdvertisesSamToolsLocalAddress,
+  isInstantSamToolsLocalAddressSwitchEnabled,
+} from '../services/instant-sam-tools-local-address';
+import {
+  instantFailedRestoreStart,
+  instantRecoveryPointStart,
+  instantStartWithQueuedPrompt,
+  instantTranscriptFallbackStart,
+} from '../services/instant-transcript-fallback';
 import { signCallbackToken, signNodeCallbackToken, signNodeManagementToken } from '../services/jwt';
+import { getNodeAgentBackgroundRequestTimeoutMs } from '../services/node-agent';
 import {
   findSessionRecoverySourceTaskGuardRefusal,
   SessionRecoveryAuthorityRevokedError,
@@ -32,6 +47,8 @@ import {
   startActiveWork,
 } from './vm-agent-container-active-work';
 import { loadLiveAgentResumeAuthority } from './vm-agent-container-agent-resume';
+import { startWithBootstrapRetry } from './vm-agent-container-bootstrap';
+import { vmAgentAnswers } from './vm-agent-container-health';
 import {
   inspectStoredVmAgentContainerLifecycle,
   type VmAgentContainerLifecycleInspection,
@@ -71,13 +88,21 @@ import {
   runtimeResultResponse as resultResponse,
 } from './vm-agent-container-runtime';
 import {
+  handleSamToolsOutboundForContainer,
+  hasSamToolsAuth,
+  recordSamToolsAuth,
+  resetSamToolsAuth,
+  SAM_TOOLS_AUTH_KEY,
+  samToolsLoopbackFrom,
+} from './vm-agent-container-sam-tools-forward';
+import {
   assertStartupSleepAdmission,
   type StartupSleepStopInput,
   stopContainerForStartupSleep,
   verifyStartupSleepMutationFence,
 } from './vm-agent-container-startup-sleep';
 
-export const DEFAULT_CF_CONTAINER_SLEEP_AFTER = '1h';
+export { DEFAULT_CF_CONTAINER_SLEEP_AFTER };
 export const DEFAULT_CF_CONTAINER_PORT_READY_TIMEOUT_MS = 30_000;
 export const DEFAULT_CF_CONTAINER_ACTIVE_WORK_MAX_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_CF_CONTAINER_KEEPALIVE_RENEW_INTERVAL_MS = 5 * 60 * 1000;
@@ -146,6 +171,17 @@ export class VmAgentContainer extends Container<Env> {
   private wakeChain: Promise<unknown> = Promise.resolve();
   private lifecycleChain: Promise<unknown> = Promise.resolve();
   private guardedSdkStart = false;
+  /** Set while a wake starts its container. An explicit stop or delete ends that start. */
+  private wakeStart: AbortController | null = null;
+  /** Set while the end of the container is stored after a stop or delete. */
+  private storingEnd: Promise<void> | null = null;
+  /** The alarm that runs now, or the last one. */
+  private latestAlarm: Promise<void> = Promise.resolve();
+  /**
+   * An unload failed, for example because the end could not be stored; the alarm that stores it
+   * unloads then. Memory is enough: only an object that stays loaded needs that, and it keeps this.
+   */
+  private unloadFailed = false;
 
   constructor(ctx: DurableObjectState<Record<string, never>>, env: Env) {
     super(ctx, env);
@@ -167,6 +203,7 @@ export class VmAgentContainer extends Container<Env> {
       await this.ctx.storage.delete(ACTIVE_WORK_KEY);
       await this.ctx.storage.delete(RECOVERY_STATE_KEY);
       await this.ctx.storage.delete(SOURCE_TASK_WAKE_GUARD_KEY);
+      await this.ctx.storage.delete(SAM_TOOLS_AUTH_KEY);
       await this.clearKeepaliveSchedule();
 
       try {
@@ -395,16 +432,35 @@ export class VmAgentContainer extends Container<Env> {
     return this.ensureAwake();
   }
 
+  /**
+   * A caller stopped waiting for its request. Its limit says how long that caller could wait, not
+   * whether the container is alive, so ask the vm-agent before retiring a runtime that may only be
+   * busy. The request itself keeps running, and the caller gets its own timeout error.
+   */
   async markRequestInterrupted(input: {
     method: string;
     errorName: string;
   }): Promise<VmAgentContainerRecoveryResult> {
+    let answers = false;
     const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(input.method.toUpperCase());
     const state = await this.beginUnexpectedRecovery({
       trigger: 'request',
       cause: { kind: 'transport_interrupted', errorName: input.errorName },
       promptDisposition: mutating ? 'manual_retry' : 'none',
+      unless: async () => {
+        answers = await vmAgentAnswers(
+          this.ctx.container,
+          this.defaultPort,
+          getNodeAgentBackgroundRequestTimeoutMs(this.env)
+        );
+        if (answers) return true;
+        // Sleep does not take the lifecycle lock, so it can begin while the agent is asked.
+        // As in onStop and onError, a container put to sleep has nothing to recover.
+        const status = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
+        return status === 'sleeping' || status === 'sleep-preparing';
+      },
     });
+    if (answers) return { ok: true, status: 'running' };
     if (!state) {
       const status = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
       if (status === 'stopped' || status === 'stopping') {
@@ -475,12 +531,68 @@ export class VmAgentContainer extends Container<Env> {
 
   async destroyForUser(): Promise<void> {
     await this.markActiveWorkEnded('user_destroy');
+    this.wakeStart?.abort();
     await this.withLifecycleLock(async () => {
       await this.ctx.storage.put('lifecycleStatus', 'stopping' satisfies LifecycleStatus);
       await this.ctx.storage.delete(RECOVERY_STATE_KEY);
       await this.ctx.storage.delete(SOURCE_TASK_WAKE_GUARD_KEY);
+      await this.ctx.storage.delete(SAM_TOOLS_AUTH_KEY);
     });
     await this.destroy();
+    this.unloadInBackground();
+  }
+
+  private unloadInBackground(): void {
+    this.unloadFailed = false;
+    this.ctx.waitUntil(
+      this.unloadAfterDestroy().catch(async (error: unknown) => {
+        this.unloadFailed = true;
+        log.warn('vm_agent_container_unload_failed', {
+          errorName: error instanceof Error ? error.name : 'unknown',
+        });
+        // A sleeping chat has no alarm that could store its end. Once it is stored, none is needed.
+        const status = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
+        if (status === 'stopping' && (await this.ctx.storage.getAlarm()) === null)
+          await this.ctx.storage.setAlarm(Date.now());
+      })
+    );
+  }
+
+  /**
+   * Cloudflare gives a loaded object of a container class a machine, which holds a container slot,
+   * also when its container was just destroyed (seen on a test installation). An ended chat needs
+   * none, so its object does not stay loaded. Requests that the container never answered can keep
+   * it loaded for good. Nothing is unloaded before the end is stored, or when the chat started again.
+   */
+  private async unloadAfterDestroy(): Promise<void> {
+    await this.waitBeforeUnload();
+    const status = () => this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
+    if ((await status()) === 'stopping') await this.onStop({ exitCode: 0, reason: 'exit' });
+    // Cloudflare runs an interrupted alarm again, which would load the object again.
+    await this.latestAlarm.catch(() => {});
+    if ((await status()) !== 'stopped') return;
+    // An alarm would load the object again.
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.sync();
+    if ((await status()) !== 'stopped') return;
+    log.info('vm_agent_container_unloaded_after_destroy', {});
+    this.ctx.abort('The container of this ended chat was destroyed');
+  }
+
+  /**
+   * Lets the answer to the teardown leave. The setting is read while this waits, and the default is
+   * also the limit of that read: a slow or failed one ends in the default, not in a later unload.
+   */
+  private async waitBeforeUnload(): Promise<void> {
+    const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const startedAt = Date.now();
+    const delayMs = await Promise.race([
+      resolveAdminSetting(this.env, 'operations.instantUnloadDelayMs')
+        .then(Number)
+        .catch(() => DEFAULT_CF_CONTAINER_UNLOAD_DELAY_MS),
+      pause(DEFAULT_CF_CONTAINER_UNLOAD_DELAY_MS).then(() => DEFAULT_CF_CONTAINER_UNLOAD_DELAY_MS),
+    ]);
+    await pause(delayMs - (Date.now() - startedAt));
   }
 
   async markActiveWorkStarted(input: {
@@ -508,8 +620,74 @@ export class VmAgentContainer extends Container<Env> {
     await renewActiveWork(this.activeWorkRuntime());
   }
 
+  /**
+   * Record the real SAM tools token of a session SAM is about to create in this container, so the
+   * outbound interception handler can attach it without the token ever entering the container.
+   * Called by the control plane; a wake records its own fresh token (`resetSamToolsAuth`).
+   */
+  async recordSamToolsAuth(agentSessionId: string, token: string): Promise<void> {
+    await recordSamToolsAuth(this.ctx.storage, agentSessionId, token);
+  }
+
+  /** Whether this container's sessions already reach SAM's tools through the internal address. */
+  async holdsSamToolsAuth(): Promise<boolean> {
+    return hasSamToolsAuth(this.ctx.storage);
+  }
+
+  /**
+   * Handle an intercepted Instant SAM tools request (`http://sam-tools.internal/s/<id>/mcp`):
+   * validate the address's session id against those recorded for this container, attach the
+   * token, and forward to the real control-plane MCP surface. See
+   * `vm-agent-container-sam-tools-forward.ts`.
+   */
+  async handleSamToolsOutbound(request: Request): Promise<Response> {
+    const startedAt = Date.now();
+    const result = await handleSamToolsOutboundForContainer(
+      request,
+      this.ctx.storage,
+      this.env.BASE_DOMAIN,
+      samToolsLoopbackFrom(this.ctx.exports)
+    );
+    // Identifiers only: never the token, headers or body.
+    const fields = {
+      containerId: this.ctx.id.toString(),
+      containerName: this.ctx.id.name ?? null,
+      outcome: result.outcome,
+      requestedSessionId: result.requestedSessionId,
+      method: request.method,
+      status: result.response.status,
+      headersMs: Date.now() - startedAt,
+    };
+    if (result.outcome === 'forwarded') {
+      log.info('sam_tools.outbound_forwarded', fields);
+    } else {
+      log.warn('sam_tools.outbound_refused', fields);
+    }
+    return result.response;
+  }
+
   override async onStart(): Promise<void> {
     log.info('vm_agent_container_runtime_started', {});
+  }
+
+  /**
+   * The SDK's alarm sets the next alarm before it handles the end of the container, and deletes it
+   * afterwards. Handling it takes long enough here for that next alarm to start, and
+   * `unloadAfterDestroy` waits for a running alarm. So for a chat that ended, SAM handles the end
+   * and sets no next alarm. If that fails, the alarm throws and Cloudflare tries it again.
+   */
+  override async alarm(...args: Parameters<Container['alarm']>): Promise<void> {
+    this.latestAlarm = this.runAlarm(...args);
+    return this.latestAlarm;
+  }
+
+  private async runAlarm(...args: Parameters<Container['alarm']>): Promise<void> {
+    const status = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
+    const ended = status === 'stopping' || status === 'stopped';
+    if (!ended || this.ctx.container?.running) return super.alarm(...args);
+    await this.onStop({ exitCode: 0, reason: 'exit' });
+    await this.ctx.storage.deleteAlarm();
+    if (this.unloadFailed) this.unloadInBackground();
   }
 
   override async onStop(params: {
@@ -532,11 +710,7 @@ export class VmAgentContainer extends Container<Env> {
     ) {
       return;
     }
-    if (status === 'stopping') {
-      await this.markRuntimeEnded('stopped', 'Container stopped by user request');
-      await this.ctx.storage.put('lifecycleStatus', 'stopped' satisfies LifecycleStatus);
-      return;
-    }
+    if (status === 'stopping') return this.storeRequestedEnd();
     if (status === 'launching') {
       await this.markRuntimeEnded('error', 'Instant runtime failed during initial launch.');
       await this.ctx.storage.put('lifecycleStatus', 'error' satisfies LifecycleStatus);
@@ -552,6 +726,20 @@ export class VmAgentContainer extends Container<Env> {
       },
       promptDisposition: 'none',
     });
+  }
+
+  /**
+   * The alarm and the teardown can both come here. They share one write, so neither takes the end
+   * for stored while the other still stores it.
+   */
+  private storeRequestedEnd(): Promise<void> {
+    this.storingEnd ??= (async () => {
+      await this.markRuntimeEnded('stopped', 'Container stopped by user request');
+      await this.ctx.storage.put('lifecycleStatus', 'stopped' satisfies LifecycleStatus);
+    })().finally(() => {
+      this.storingEnd = null;
+    });
+    return this.storingEnd;
   }
 
   override async onActivityExpired(): Promise<void> {
@@ -644,11 +832,7 @@ export class VmAgentContainer extends Container<Env> {
   override async onError(error: unknown): Promise<void> {
     if (this.guardedSdkStart) return;
     const status = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
-    if (status === 'stopping') {
-      await this.markRuntimeEnded('stopped', 'Container stopped by user request');
-      await this.ctx.storage.put('lifecycleStatus', 'stopped' satisfies LifecycleStatus);
-      return;
-    }
+    if (status === 'stopping') return this.storeRequestedEnd();
     if (status === 'launching') {
       await this.markRuntimeEnded('error', 'Instant runtime failed during initial launch.');
       await this.ctx.storage.put('lifecycleStatus', 'error' satisfies LifecycleStatus);
@@ -730,7 +914,7 @@ export class VmAgentContainer extends Container<Env> {
         return;
       }
       if (config) {
-        await persistRuntimeSleepingAfterRevokedWake(this.env, config).catch(() => undefined);
+        await persistRuntimeSleepingAfterRevokedWake(this.env, config);
       }
       await this.ctx.storage.delete(SOURCE_TASK_WAKE_GUARD_KEY);
       await this.ctx.storage.put('lifecycleStatus', 'sleeping' satisfies LifecycleStatus);
@@ -843,6 +1027,8 @@ export class VmAgentContainer extends Container<Env> {
     trigger: RuntimeRecoveryTrigger;
     cause: RuntimeRecoveryCause;
     promptDisposition: RuntimeRecoveryState['promptDisposition'];
+    /** Asked under the lifecycle lock, once no recovery is known to be in progress. */
+    unless?: () => Promise<boolean>;
   }): Promise<RuntimeRecoveryState | null> {
     return this.withLifecycleLock(async () => {
       const lifecycle = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
@@ -866,6 +1052,7 @@ export class VmAgentContainer extends Container<Env> {
         }
         return existing;
       }
+      if (await input.unless?.()) return null;
 
       const config = await this.ctx.storage.get<VmAgentContainerLaunchConfig>('launchConfig');
       if (!config) return null;
@@ -938,6 +1125,11 @@ export class VmAgentContainer extends Container<Env> {
     }
     if (!context) return this.degradeRecovery(recovery, 'unexpected');
     const target = toRuntimeRecoveryTarget(config, context);
+    const restoring = { ...recovery, phase: 'restoring' as const, updatedAt: Date.now() };
+    // Read before the start: SAM already sent the internal address to a container that is still
+    // running with a recorded token. A new container has to say itself that it takes one.
+    const runningOnInternalAddress =
+      this.ctx.container?.running === true && (await hasSamToolsAuth(this.ctx.storage));
 
     try {
       // The generations persistRuntimeRecovering rotated for this runtime: the previous
@@ -946,23 +1138,37 @@ export class VmAgentContainer extends Container<Env> {
         callbackGeneration: context.nodeCallbackGeneration,
       });
       await this.assertSourceTaskGuard(sourceTaskGuard);
-      await this.withLifecycleLock(async () => {
+      // The start holds the lifecycle lock, for minutes when a container accepts connections and
+      // never answers. Ending the chat needs that lock, so it ends the start first.
+      const start = new AbortController();
+      this.wakeStart = start;
+      const started = await this.withLifecycleLock(async () => {
         await assertStartupSleepAdmission(this.ctx.storage);
-        await this.startRuntime(config, { nodeCallbackToken });
+        const lifecycle = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
+        if (lifecycle === 'stopping' || lifecycle === 'stopped') return false;
+        await this.startRuntime(config, { nodeCallbackToken }, start.signal);
+        await this.ctx.storage.put(RECOVERY_STATE_KEY, restoring);
+        await this.ctx.storage.put('lifecycleStatus', 'restoring' satisfies LifecycleStatus);
+        return true;
       });
+      if (!started) return stoppedRecoveryResult();
     } catch (error) {
       if (error instanceof SessionRecoveryAuthorityRevokedError) throw error;
-      log.warn('vm_agent_container_recovery_launch_failed', {
-        nodeId: config.nodeId,
-        workspaceId: config.workspaceId,
-        errorName: error instanceof Error ? error.name : 'unknown',
-      });
+      const ended = this.wakeStart?.signal.aborted === true;
+      log.warn(
+        ended
+          ? 'vm_agent_container_recovery_launch_ended_by_teardown'
+          : 'vm_agent_container_recovery_launch_failed',
+        {
+          nodeId: config.nodeId,
+          workspaceId: config.workspaceId,
+          errorName: error instanceof Error ? error.name : 'unknown',
+        }
+      );
       return this.degradeRecovery(recovery, 'launch', target);
+    } finally {
+      this.wakeStart = null;
     }
-
-    const restoring = { ...recovery, phase: 'restoring' as const, updatedAt: Date.now() };
-    await this.ctx.storage.put(RECOVERY_STATE_KEY, restoring);
-    await this.ctx.storage.put('lifecycleStatus', 'restoring' satisfies LifecycleStatus);
 
     let restoreMcp: Awaited<ReturnType<typeof prepareSessionRestoreMcp>> | undefined;
     let retainRestoreMcp = false;
@@ -995,7 +1201,15 @@ export class VmAgentContainer extends Container<Env> {
       if (!capabilityResponse.ok) {
         return this.degradeRecovery(restoring, 'restore_http', target, capabilityResponse.status);
       }
-      assertSessionRuntimeContractCapability(await capabilityResponse.json());
+      const capabilities = await capabilityResponse.json();
+      assertSessionRuntimeContractCapability(capabilities);
+      // Wake the SAM tools through the token-less internal address only when the kill switch is on
+      // AND this live container (which may predate the capability during a rollout) advertises it,
+      // or was already sent it before this recovery. Both halves are re-evaluated here against this
+      // exact container, never assumed from a deploy.
+      const samToolsInternalAddress =
+        (runningOnInternalAddress || capabilityAdvertisesSamToolsLocalAddress(capabilities)) &&
+        (await isInstantSamToolsLocalAddressSwitchEnabled(this.env));
       await this.assertSourceTaskGuard(sourceTaskGuard);
       const restoreWorkspace = await loadInstantRestoreWorkspace(this.env, {
         workspaceId: config.workspaceId,
@@ -1036,7 +1250,18 @@ export class VmAgentContainer extends Container<Env> {
         agentSessionId: context.agentSessionId,
         runtimeContract: context.runtimeContract,
         callbackGeneration: context.workspaceCallbackGeneration,
+        samToolsInternalAddress,
       });
+      // Record the fresh token to this container's own DO storage BEFORE the agent session is
+      // created, so the outbound interception handler can attach it to the token-less internal
+      // address the moment the woken agent makes its first SAM tools call. The real token never
+      // enters the container.
+      await resetSamToolsAuth(
+        this.ctx.storage,
+        samToolsInternalAddress
+          ? { agentSessionId: context.agentSessionId, token: restoreMcp.token }
+          : null
+      );
       // A fresh Instant process has no session MCP map or SQLite credentials.
       // Reuse authenticated session creation without starting a new agent context.
       await this.assertSourceTaskGuard(sourceTaskGuard);
@@ -1066,7 +1291,7 @@ export class VmAgentContainer extends Container<Env> {
       if (!createResponse.ok) {
         return this.degradeRecovery(restoring, 'restore_http', target, createResponse.status);
       }
-      const freshStart = await instantTranscriptFallbackStart(this.env, {
+      const freshStartInput = {
         workspaceId: config.workspaceId,
         nodeId: config.nodeId,
         projectId: config.projectId,
@@ -1076,34 +1301,9 @@ export class VmAgentContainer extends Container<Env> {
         startedAt: recovery.startedAt,
         contract: context.runtimeContract,
         mcpServers: restoreMcp.mcpServers,
-      });
-      if (freshStart) {
-        const started = await this.withLifecycleLock(async () => {
-          const lifecycle = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
-          if (lifecycle === 'stopping' || lifecycle === 'stopped') return null;
-          await this.assertSourceTaskGuard(sourceTaskGuard);
-          return this.containerFetch(
-            new Request(
-              `http://localhost:${config.vmAgentPort}/workspaces/${config.workspaceId}/agent-sessions/${context.agentSessionId}/start`,
-              {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${token}`,
-                  'Content-Type': 'application/json',
-                  'X-SAM-Node-Id': config.nodeId,
-                  'X-SAM-Workspace-Id': config.workspaceId,
-                },
-                body: JSON.stringify(freshStart),
-                signal: AbortSignal.timeout(this.getRuntimeSettings().portReadyTimeoutMs),
-              }
-            ),
-            config.vmAgentPort
-          );
-        });
-        if (!started) return stoppedRecoveryResult();
-        if (!started.ok)
-          return this.degradeRecovery(restoring, 'restore_http', target, started.status);
-      } else {
+      };
+      let freshStart = await instantTranscriptFallbackStart(this.env, freshStartInput);
+      if (!freshStart) {
         const restoreUrl = new URL(
           `http://localhost:${config.vmAgentPort}/workspaces/${config.workspaceId}/agent-sessions/${context.agentSessionId}/restore`
         );
@@ -1131,17 +1331,55 @@ export class VmAgentContainer extends Container<Env> {
         if (!restoreResponse.ok) {
           return this.degradeRecovery(restoring, 'restore_http', target, restoreResponse.status);
         }
-        let restoreStatus = '';
+        let restored: Record<string, unknown> | null = null;
         try {
-          const parsedRaw = JSON.parse(restoreBody) as unknown;
-          const parsed = maybeJsonRecord(parsedRaw);
-          restoreStatus = parsed && typeof parsed.status === 'string' ? parsed.status : '';
+          restored = maybeJsonRecord(JSON.parse(restoreBody)) ?? null;
         } catch {
           // An explicit restored status is required before D1 can become running.
         }
-        if (restoreStatus !== 'restored') {
-          return this.degradeRecovery(restoring, 'restore_status', target);
+        if (restored?.status === 'degraded')
+          freshStart = await instantRecoveryPointStart(this.env, freshStartInput, restored);
+        if (restored?.status !== 'restored' && !freshStart) {
+          const lastAttempt = restoring.attempts >= this.getRuntimeSettings().recoveryMaxAttempts;
+          if (restored?.status !== 'degraded' || !lastAttempt)
+            return this.degradeRecovery(restoring, 'restore_status', target);
+          await this.assertSourceTaskGuard(sourceTaskGuard);
+          freshStart = await instantFailedRestoreStart(this.env, freshStartInput, restored);
         }
+      }
+      if (freshStart) {
+        // The person's queued message that woke this chat is the fresh agent's first prompt.
+        const start = await instantStartWithQueuedPrompt(
+          this.env,
+          freshStartInput,
+          freshStart,
+          capabilities
+        );
+        const started = await this.withLifecycleLock(async () => {
+          const lifecycle = await this.ctx.storage.get<LifecycleStatus>('lifecycleStatus');
+          if (lifecycle === 'stopping' || lifecycle === 'stopped') return null;
+          await this.assertSourceTaskGuard(sourceTaskGuard);
+          return this.containerFetch(
+            new Request(
+              `http://localhost:${config.vmAgentPort}/workspaces/${config.workspaceId}/agent-sessions/${context.agentSessionId}/start`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'application/json',
+                  'X-SAM-Node-Id': config.nodeId,
+                  'X-SAM-Workspace-Id': config.workspaceId,
+                },
+                body: JSON.stringify(start),
+                signal: AbortSignal.timeout(this.getRuntimeSettings().portReadyTimeoutMs),
+              }
+            ),
+            config.vmAgentPort
+          );
+        });
+        if (!started) return stoppedRecoveryResult();
+        if (!started.ok)
+          return this.degradeRecovery(restoring, 'restore_http', target, started.status);
       }
 
       await this.assertSourceTaskGuard(sourceTaskGuard);
@@ -1282,13 +1520,10 @@ export class VmAgentContainer extends Container<Env> {
       }
       return true;
     });
-    if (!applied) {
-      // A stop crossed exhaustion. If a fresh container was launched earlier in
-      // this wake, tear it down before returning terminal. Idempotent/safe if
-      // stopForUser() already stopped it.
-      await this.stop().catch(() => undefined);
-      return stoppedRecoveryResult();
-    }
+    // The container may still run: a stop crossed exhaustion, or this object restarted during the
+    // last attempt. Nothing can use it any more. Safe when it was already stopped.
+    await this.stop().catch(() => undefined);
+    if (!applied) return stoppedRecoveryResult();
     return {
       ok: false,
       status: 'degraded',
@@ -1316,7 +1551,14 @@ export class VmAgentContainer extends Container<Env> {
   ): Promise<void> {
     this.guardedSdkStart = true;
     try {
-      await super.startAndWaitForPorts(...args);
+      await startWithBootstrapRetry({
+        start: () => super.startAndWaitForPorts(...args),
+        isStopped: () => this.ctx.container?.running === false,
+        onRetry: () =>
+          log.warn('vm_agent_container_bootstrap_retry', {
+            reason: 'baked_artifact_missing',
+          }),
+      });
       if (!this.ctx.container?.running) throw new Error('Container exited during guarded startup');
     } finally {
       this.guardedSdkStart = false;
@@ -1325,7 +1567,8 @@ export class VmAgentContainer extends Container<Env> {
 
   private async startRuntime(
     config: VmAgentContainerLaunchConfig,
-    secrets: VmAgentContainerLaunchSecrets
+    secrets: VmAgentContainerLaunchSecrets,
+    abort?: AbortSignal
   ): Promise<void> {
     await this.startConfiguredContainer({
       ports: config.vmAgentPort,
@@ -1380,7 +1623,10 @@ export class VmAgentContainer extends Container<Env> {
           runtime: 'cf-container',
         },
       },
-      cancellationOptions: { portReadyTimeoutMS: this.getRuntimeSettings().portReadyTimeoutMs },
+      cancellationOptions: {
+        portReadyTimeoutMS: this.getRuntimeSettings().portReadyTimeoutMs,
+        ...(abort ? { abort } : {}),
+      },
     });
   }
 
@@ -1476,7 +1722,10 @@ export class VmAgentContainer extends Container<Env> {
     }
     const snapshotGeneration = snapshot.snapshotGeneration;
     const claimId = crypto.randomUUID();
-    let pointOfNoReturn = snapshot.sleepStatus === 'sleeping' && Boolean(snapshot.sleepingAt);
+    // A wake that never committed left these markers; no grant runs, so the row write retires.
+    const sleepAlreadyCommitted =
+      snapshot.sleepStatus === 'sleeping' && Boolean(snapshot.sleepingAt);
+    let pointOfNoReturn = sleepAlreadyCommitted;
     if (!pointOfNoReturn) {
       // Another owner (normally the scheduled VM-neutral sleep transaction) is
       // already preparing/stopping this runtime. It will call sleepForUser()
@@ -1500,6 +1749,9 @@ export class VmAgentContainer extends Container<Env> {
         if (!(await verifySessionSnapshotArtifactsForSleep(this.env, snapshot))) {
           throw new Error('Container snapshot artifacts failed durable R2 verification');
         }
+        // `aborted` keeps the container awake and open to requests, so the question can arrive.
+        const { askInstantAgentBeforeSleep } = await import('../services/session-sleep-question');
+        if (await askInstantAgentBeforeSleep(this.env, { claimId, snapshot })) return 'aborted';
         if (
           !(await beginSessionSnapshotStopping(
             db,
@@ -1517,8 +1769,10 @@ export class VmAgentContainer extends Container<Env> {
       // Each write is idempotent. Once `stopping` is durable, any interruption
       // rolls forward from the scheduled sweeper; the request gate stays closed.
       await projectDataService.sleepSession(this.env, config.projectId, config.chatSessionId);
-      await persistRuntimeSleeping(this.env, config);
-      if (!(snapshot.sleepStatus === 'sleeping' && snapshot.sleepingAt)) {
+      await persistRuntimeSleeping(this.env, config, {
+        retireCredentials: sleepAlreadyCommitted,
+      });
+      if (!sleepAlreadyCommitted) {
         if (
           !(await finalizeSessionSnapshotSleeping(
             db,

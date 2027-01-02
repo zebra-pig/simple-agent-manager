@@ -2,9 +2,10 @@
  * Declared workspace reservation usage on a node, and the parsers that read persisted
  * reservation snapshots. Pure: the worker's D1 loader fills the usage shape.
  */
-import type {
-  ResolvedResourceReservation,
-  ResourceRequirementsSource,
+import {
+  isRequiredOs,
+  type ResolvedResourceReservation,
+  type ResourceRequirementsSource,
 } from '@simple-agent-manager/shared';
 
 /**
@@ -25,9 +26,10 @@ export const RESOURCE_REQUIREMENTS_SOURCES = [
 export interface ActiveWorkspaceReservationUsage {
   activeCount: number;
   /**
-   * Workspaces still starting on the node (`status = 'creating'`): reserved but not yet
-   * dispatched, building, or waiting for the node's single build slot. The node builds one
-   * workspace at a time, so this is the startup queue a new placement would join. Only
+   * Full-profile workspaces still starting on the node (`status = 'creating'`): reserved but
+   * not yet dispatched, building, or waiting for the node's single build slot. The node builds
+   * one devcontainer at a time, so this is the startup queue a new full build would join.
+   * Lightweight setups skip the build slot on the VM agent and are not counted. Only
    * `loadActiveWorkspaceReservationUsage` knows row status; other aggregations report 0.
    */
   startupBacklog: number;
@@ -51,6 +53,7 @@ export function isResolvedResourceReservation(
     positiveInteger(record.memoryMb) !== null &&
     nonNegativeInteger(record.diskMb) !== null &&
     typeof record.exclusiveNode === 'boolean' &&
+    (record.requiredOs === undefined || isRequiredOs(record.requiredOs)) &&
     typeof record.source === 'string' &&
     (RESOURCE_REQUIREMENTS_SOURCES as readonly string[]).includes(record.source)
   );
@@ -67,7 +70,10 @@ export function aggregateWorkspaceReservationRows(
   return usage;
 }
 
-export function addReservationUsage(usage: ActiveWorkspaceReservationUsage, value: string | null): void {
+export function addReservationUsage(
+  usage: ActiveWorkspaceReservationUsage,
+  value: string | null
+): void {
   const reservation = parseResolvedResourceReservation(value);
   if (!reservation) {
     usage.invalidCount += 1;

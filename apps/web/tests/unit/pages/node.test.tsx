@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // jsdom does not implement window.matchMedia — stub it for hooks that check media queries
 beforeAll(() => {
@@ -16,7 +16,7 @@ beforeAll(() => {
     })),
   });
 });
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 
 const mocks = vi.hoisted(() => ({
@@ -24,11 +24,19 @@ const mocks = vi.hoisted(() => ({
   listWorkspaces: vi.fn(),
   listNodeEvents: vi.fn(),
   stopNode: vi.fn(),
+  stopWorkspace: vi.fn(),
   deleteNode: vi.fn(),
   confirmNodeManualDeletion: vi.fn(),
   getNodeSystemInfo: vi.fn(),
   getNodeLogs: vi.fn().mockResolvedValue({ entries: [], nextCursor: null, hasMore: false }),
   getNodeLogStreamUrl: vi.fn().mockReturnValue('ws://localhost/logs/stream'),
+  listNodeContainers: vi.fn().mockResolvedValue({ containers: [] }),
+  webSocket: vi.fn(function () {
+    return { close: vi.fn() };
+  }),
+  listMachines: vi.fn(),
+  updateMachine: vi.fn(),
+  fetchUserDefaultCapacityPools: vi.fn(),
 }));
 
 let confirmSpy: ReturnType<typeof vi.spyOn>;
@@ -45,36 +53,28 @@ vi.mock('../../../src/lib/api', async (importOriginal) => ({
   listWorkspaces: mocks.listWorkspaces,
   listNodeEvents: mocks.listNodeEvents,
   stopNode: mocks.stopNode,
+  stopWorkspace: mocks.stopWorkspace,
   deleteNode: mocks.deleteNode,
   confirmNodeManualDeletion: mocks.confirmNodeManualDeletion,
   getNodeSystemInfo: mocks.getNodeSystemInfo,
   getNodeLogs: mocks.getNodeLogs,
   getNodeLogStreamUrl: mocks.getNodeLogStreamUrl,
+  listNodeContainers: mocks.listNodeContainers,
+}));
+
+vi.mock('../../../src/lib/api/machines', () => ({
+  listMachines: mocks.listMachines,
+  updateMachine: mocks.updateMachine,
+}));
+
+vi.mock('../../../src/lib/api/capacity-pools', () => ({
+  fetchUserDefaultCapacityPools: mocks.fetchUserDefaultCapacityPools,
+  fetchProjectDefaultCapacityPools: mocks.fetchUserDefaultCapacityPools,
+  fetchInstallationDefaultCapacityPools: vi.fn(),
 }));
 
 vi.mock('../../../src/hooks/useNodeSystemInfo', () => ({
   useNodeSystemInfo: () => ({ systemInfo: null, loading: false, isRefreshing: false, error: null }),
-}));
-
-vi.mock('../../../src/hooks/useNodeLogs', () => ({
-  useNodeLogs: () => ({
-    entries: [],
-    loading: false,
-    error: null,
-    hasMore: false,
-    streaming: false,
-    paused: false,
-    containers: [],
-    containersLoading: false,
-    filter: { source: 'all', level: 'info', container: '', search: '' },
-    setSource: vi.fn(),
-    setLevel: vi.fn(),
-    setContainer: vi.fn(),
-    setSearch: vi.fn(),
-    loadMore: vi.fn(),
-    togglePause: vi.fn(),
-    refresh: vi.fn(),
-  }),
 }));
 
 vi.mock('../../../src/components/UserMenu', () => ({
@@ -100,8 +100,11 @@ function renderNode(path: string) {
 }
 
 describe('Node page', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubGlobal('WebSocket', mocks.webSocket);
     confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     mocks.getNode.mockResolvedValue({
       id: 'node-1',
@@ -171,6 +174,15 @@ describe('Node page', () => {
       expect(mocks.listNodeEvents).toHaveBeenCalled();
     });
     expect(await screen.findByText('Node started')).toBeInTheDocument();
+  });
+
+  it('keeps logs and their live connection for a running rented node', async () => {
+    const node = await mocks.getNode();
+    mocks.getNode.mockResolvedValue({ ...node, nodeClass: 'managed' });
+    renderNode('/nodes/node-1');
+    expect(await screen.findByText('Logs', { exact: true })).toBeInTheDocument();
+    await waitFor(() => expect(mocks.webSocket).toHaveBeenCalledWith('ws://localhost/logs/stream'));
+    expect(mocks.getNodeLogs).toHaveBeenCalled();
   });
 
   it('does not offer manual workspace creation from node detail', async () => {
@@ -316,6 +328,311 @@ describe('Node page', () => {
       expect(screen.getByText('Node started')).toBeInTheDocument();
     });
     expect(screen.queryByText(/Failed to load events/)).not.toBeInTheDocument();
+  });
+
+  describe('a machine of your own', () => {
+    const machine = {
+      id: 'join-1',
+      nodeId: 'node-1',
+      name: 'studio',
+      poolScope: 'user',
+      projectId: null,
+      projectName: null,
+      codeExpiresAt: null,
+      status: 'running',
+      healthStatus: 'healthy',
+      lastHeartbeatAt: '2026-01-01T00:00:00.000Z',
+      agentVersion: 'v1',
+      os: 'linux',
+      arch: 'amd64',
+    };
+
+    beforeEach(async () => {
+      const node = await mocks.getNode();
+      mocks.getNode.mockResolvedValue({
+        ...node,
+        name: 'studio',
+        nodeClass: 'user-owned',
+        cloudProvider: null,
+        lastHeartbeatAt: '2026-01-01T00:00:00.000Z',
+        healthStatus: 'unhealthy',
+      });
+      mocks.listWorkspaces.mockResolvedValue([]);
+      mocks.updateMachine.mockReset().mockResolvedValue(undefined);
+      mocks.deleteNode.mockReset().mockResolvedValue({ success: true });
+      mocks.fetchUserDefaultCapacityPools.mockResolvedValue({
+        effectiveSummary: { scope: 'project' },
+      });
+      mocks.listMachines.mockResolvedValue({
+        machines: [machine],
+        toolUpdates: { enabled: true, secondFactor: true, waitHours: 24, waitUntil: null },
+        registrationEnabled: true,
+        maxMachines: 5,
+        poolProjects: [{ id: 'proj-web', name: 'Website' }],
+      });
+    });
+
+    it('is described in its own words, and SAM offers no server actions for it', async () => {
+      renderNode('/nodes/node-1');
+      expect(await screen.findByText('Offline')).toBeInTheDocument();
+      expect(await screen.findByText('All your chats')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Remove machine' })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: /stop node|delete node/i })).toBeNull();
+      expect(screen.queryByText(/unhealthy|type unknown|compatibility estimate/i)).toBeNull();
+    });
+
+    it.each([
+      [{ keptChats: 3, keptBytes: 4_509_715_661 }, '3 · 4.2 GB on disk'],
+      [{ keptChats: 1, keptBytes: 0 }, '1'], // not measured yet
+      [{ keptChats: 0, keptBytes: 0 }, 'None'],
+      [{}, null], // an earlier release of SAM on the machine
+    ])('says how many chats sleep there: %o', async (lastMetrics, text) => {
+      const node = await mocks.getNode();
+      mocks.getNode.mockResolvedValue({ ...node, lastMetrics });
+      renderNode('/nodes/node-1');
+      expect(await screen.findByText('Offline')).toBeInTheDocument();
+      const label = screen.queryByText('Sleeping chats');
+      expect(label?.nextElementSibling?.textContent ?? null).toBe(text);
+    });
+
+    it.each(['darwin', 'linux'])(
+      'does not offer host logs or open a live log connection on an own machine: %s',
+      async (os) => {
+        const node = await mocks.getNode();
+        mocks.getNode.mockResolvedValue({ ...node, status: 'running' });
+        const listed = await mocks.listMachines();
+        mocks.listMachines.mockResolvedValue({ ...listed, machines: [{ ...machine, os }] });
+        renderNode('/nodes/node-1');
+        expect(await screen.findByText('All your chats')).toBeInTheDocument();
+        expect(screen.queryByText('Logs', { exact: true })).not.toBeInTheDocument();
+        expect(mocks.getNodeLogs).not.toHaveBeenCalled();
+        expect(mocks.webSocket).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(['darwin', 'linux'])(
+      'shows Docker information only for a Linux machine: %s',
+      async (os) => {
+        const node = await mocks.getNode();
+        mocks.getNode.mockResolvedValue({ ...node, status: 'running' });
+        const listed = await mocks.listMachines();
+        mocks.listMachines.mockResolvedValue({ ...listed, machines: [{ ...machine, os }] });
+        renderNode('/nodes/node-1');
+        expect(await screen.findByText('All your chats')).toBeInTheDocument();
+        await waitFor(() => expect(mocks.listMachines).toHaveBeenCalled());
+        if (os === 'linux')
+          expect(await screen.findByText('Docker info unavailable.')).toBeInTheDocument();
+        else expect(screen.queryByText('Docker info unavailable.')).not.toBeInTheDocument();
+      }
+    );
+
+    it('says how many open chats an update of Docker interrupts', async () => {
+      const node = await mocks.getNode();
+      mocks.getNode.mockResolvedValue({
+        ...node,
+        healthStatus: 'healthy',
+        lastHeartbeatAt: new Date().toISOString(),
+      });
+      const tools = [
+        { id: 'docker', version: '27.3.1', latest: '29.1.2', old: true, canUpdate: true },
+      ];
+      const listed = await mocks.listMachines();
+      mocks.listMachines.mockResolvedValue({
+        ...listed,
+        machines: [
+          { ...machine, lastHeartbeatAt: new Date().toISOString(), tools, toolUpdate: null },
+        ],
+      });
+      const statuses = [
+        'running',
+        'creating',
+        'recovery',
+        'sleeping',
+        'stopped',
+        'deleted',
+        'error',
+      ];
+      mocks.listWorkspaces.mockResolvedValue(
+        statuses.map((status) => ({ id: status, nodeId: 'node-1', name: status, status }))
+      );
+      renderNode('/nodes/node-1');
+      fireEvent.click(await screen.findByRole('button', { name: 'Update Docker' }));
+      expect(await screen.findByText(/The 3 chats that are open on this machine/)).toBeVisible();
+    });
+
+    it('can be renamed, which leaves its pool alone', async () => {
+      renderNode('/nodes/node-1');
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Rename or move' })).toBeEnabled()
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Rename or move' }));
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+      fireEvent.change(screen.getByLabelText('Name'), { target: { value: '  attic  ' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() =>
+        expect(mocks.updateMachine).toHaveBeenCalledWith('node-1', { name: 'attic' })
+      );
+      await waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull());
+      expect(await screen.findByText('Machine saved')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Rename or move' })).toHaveFocus();
+    });
+
+    it('can be moved to a project, and a refusal keeps the form open', async () => {
+      mocks.updateMachine.mockRejectedValueOnce(new Error('Try again.'));
+      renderNode('/nodes/node-1');
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Rename or move' })).toBeEnabled()
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Rename or move' }));
+      fireEvent.change(screen.getByLabelText('Use it for'), { target: { value: 'proj-web' } });
+      expect(screen.getByText('Chats that are open on it keep running.')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await screen.findByText('Try again.')).toBeInTheDocument();
+      expect(mocks.updateMachine).toHaveBeenCalledWith('node-1', {
+        pool: { scope: 'project', projectId: 'proj-web' },
+      });
+      expect(screen.getByLabelText('Use it for')).toHaveValue('proj-web');
+    });
+
+    it('can be moved from one project to another, without a button to remove it in reach', async () => {
+      mocks.listMachines.mockResolvedValue({
+        machines: [
+          { ...machine, poolScope: 'project', projectId: 'proj-web', projectName: 'Website' },
+        ],
+        toolUpdates: { enabled: true, secondFactor: true, waitHours: 24, waitUntil: null },
+        registrationEnabled: true,
+        maxMachines: 5,
+        poolProjects: [
+          { id: 'proj-web', name: 'Website' },
+          { id: 'proj-shop', name: 'Shop' },
+        ],
+      });
+      renderNode('/nodes/node-1');
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Rename or move' })).toBeEnabled()
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Rename or move' }));
+      expect(screen.getByRole('heading', { name: 'Rename or move' })).toHaveFocus();
+      expect(screen.queryByRole('button', { name: 'Remove machine' })).toBeNull();
+      expect(screen.getByLabelText('Use it for')).toHaveValue('proj-web');
+      fireEvent.change(screen.getByLabelText('Use it for'), { target: { value: 'proj-shop' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() =>
+        expect(mocks.updateMachine).toHaveBeenCalledWith('node-1', {
+          pool: { scope: 'project', projectId: 'proj-shop' },
+        })
+      );
+    });
+
+    it.each([
+      ['Website', 'Your chats in Website'],
+      [null, 'Your chats in a project you cannot open'],
+    ])(
+      'can still be renamed in a project where its owner may no longer add machines (%s)',
+      async (projectName, use) => {
+        mocks.listMachines.mockResolvedValue({
+          machines: [{ ...machine, poolScope: 'project', projectId: 'proj-web', projectName }],
+          toolUpdates: { enabled: true, secondFactor: true, waitHours: 24, waitUntil: null },
+          registrationEnabled: true,
+          maxMachines: 5,
+          poolProjects: [{ id: 'proj-shop', name: 'Shop' }],
+        });
+        renderNode('/nodes/node-1');
+        await waitFor(() =>
+          expect(screen.getByRole('button', { name: 'Rename or move' })).toBeEnabled()
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Rename or move' }));
+        const select = screen.getByLabelText('Use it for');
+        expect(select).toHaveValue('proj-web');
+        expect(select).toBeValid();
+        expect(within(select).getByRole('option', { name: use })).toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'attic' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+        await waitFor(() =>
+          expect(mocks.updateMachine).toHaveBeenCalledWith('node-1', { name: 'attic' })
+        );
+      }
+    );
+
+    it('says why it cannot be changed when its details do not load', async () => {
+      mocks.listMachines.mockRejectedValue(new Error('down'));
+      renderNode('/nodes/node-1');
+      expect(await screen.findByText(/Could not load this machine's name and pool/)).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Remove machine' })).toBeEnabled();
+    });
+
+    it('is removed only after a confirmation', async () => {
+      renderNode('/nodes/node-1');
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove machine' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('stay on the machine until you uninstall SAM');
+      expect(mocks.deleteNode).not.toHaveBeenCalled();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Remove machine' }));
+      await waitFor(() => expect(mocks.deleteNode).toHaveBeenCalledWith('node-1'));
+    });
+  });
+
+  // On a person's own machine Stop saves the chat as sleeping and starts ending the workspace;
+  // the row can still be listed (as sleeping) when the answer arrives, or already be gone.
+  const SLEEPING_STOP_ANSWER = {
+    status: 'sleeping',
+    workspaceId: 'ws-1',
+    chatSessionId: 'chat-1',
+    snapshotExpiresAt: '2026-01-08T00:00:00.000Z',
+  } as const;
+
+  it('shows a workspace whose Stop kept the chat as sleeping, and says the chat was saved', async () => {
+    mocks.stopWorkspace.mockImplementation(async () => {
+      // The deletion is queued but not done: the list still holds the row, now sleeping.
+      mocks.listWorkspaces.mockResolvedValue([
+        {
+          id: 'ws-1',
+          nodeId: 'node-1',
+          name: 'Workspace 1',
+          displayName: 'Workspace 1',
+          status: 'sleeping',
+        },
+      ]);
+      return SLEEPING_STOP_ANSWER;
+    });
+    renderNode('/nodes/node-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Workspace 1' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Stop' }));
+
+    expect(
+      await screen.findByText('Chat saved. It sleeps until you send it a message.')
+    ).toBeInTheDocument();
+    expect(mocks.stopWorkspace).toHaveBeenCalledWith('ws-1');
+    expect(await screen.findAllByText(/sleeping/i)).not.toHaveLength(0);
+    expect(screen.queryByText('Workspace stopping')).toBeNull();
+  });
+
+  it('drops the workspace once the list no longer holds it', async () => {
+    mocks.stopWorkspace.mockImplementation(async () => {
+      mocks.listWorkspaces.mockResolvedValue([]);
+      return SLEEPING_STOP_ANSWER;
+    });
+    renderNode('/nodes/node-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Workspace 1' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Stop' }));
+
+    expect(
+      await screen.findByText('Chat saved. It sleeps until you send it a message.')
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Actions for Workspace 1' })).toBeNull()
+    );
+  });
+
+  it('control: an ordinary workspace Stop still shows the workspace stopping', async () => {
+    mocks.stopWorkspace.mockResolvedValue({ status: 'stopping' });
+    renderNode('/nodes/node-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Workspace 1' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Stop' }));
+
+    expect(await screen.findByText('Workspace stopping')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Actions for Workspace 1' })).toBeInTheDocument();
+    expect(screen.queryByText(/Chat saved/)).toBeNull();
   });
 
   it('optimistically shows node as stopping when stop is clicked', async () => {

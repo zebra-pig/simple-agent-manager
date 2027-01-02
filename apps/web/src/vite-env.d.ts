@@ -4,6 +4,15 @@ interface ImportMetaEnv {
   readonly VITE_API_URL?: string;
   readonly VITE_FILE_PREVIEW_INLINE_MAX_BYTES?: string;
   readonly VITE_FILE_PREVIEW_LOAD_MAX_BYTES?: string;
+  readonly VITE_PDF_COVER_WIDTH_PX?: string;
+  readonly VITE_PDF_COVER_CACHE_ENTRIES?: string;
+  readonly VITE_PDF_COVER_CACHE_TTL_MS?: string;
+  readonly VITE_PDF_COVER_DRAW_TIMEOUT_MS?: string;
+  readonly VITE_FILE_STILL_READ_TIMEOUT_MS?: string;
+  readonly VITE_GALLERY_LANDING_MS?: string;
+  readonly VITE_FILE_STILL_MAX_BYTES?: string;
+  readonly VITE_FILE_STILL_MAX_CONCURRENT_READS?: string;
+  readonly VITE_FILE_STILL_RETRY_DELAY_MS?: string;
   readonly VITE_ATTACHMENT_SNIFF_BYTES?: string;
   readonly VITE_ATTACHMENT_PREVIEW_TEXT_MAX_BYTES?: string;
   readonly VITE_ATTACHMENT_PREVIEW_TEXT_MAX_LINES?: string;
@@ -33,6 +42,10 @@ interface ImportMetaEnv {
   readonly VITE_QUERY_PERSIST_MAX_AGE_MS?: string;
   readonly VITE_QUERY_PERSIST_THROTTLE_MS?: string;
   readonly VITE_QUERY_PERSIST_RESTORE_TIMEOUT_MS?: string;
+  readonly VITE_CHAT_PAINT_BEFORE_AUTH?: string;
+  readonly VITE_IDENTITY_HINT_MAX_AGE_MS?: string;
+  readonly VITE_SESSION_CONFIRM_NOTICE_MS?: string;
+  readonly VITE_SESSION_CONFIRM_RETRY_MS?: string;
   readonly VITE_CHAT_TRANSCRIPT_CACHE_TTL_MS?: string;
   readonly VITE_CHAT_TRANSCRIPT_CACHE_MAX_SESSIONS?: string;
   readonly VITE_CHAT_TRANSCRIPT_PERSIST_MAX_ROWS?: string;
@@ -41,6 +54,7 @@ interface ImportMetaEnv {
   readonly VITE_PROVIDER_CATALOG_STALE_TIME_MS?: string;
   readonly VITE_TRIAL_STATUS_STALE_TIME_MS?: string;
   readonly VITE_CACHED_COMMANDS_STALE_TIME_MS?: string;
+  readonly VITE_SENT_ATTACHMENT_CHECK_STALE_TIME_MS?: string;
   readonly VITE_ACP_PERMISSION_POLL_MS?: string;
   readonly VITE_ACP_PERMISSION_RECOVERY_POLL_MS?: string;
   readonly VITE_ACP_PERMISSION_QUERY_RETRY_COUNT?: string;
